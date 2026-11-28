@@ -1,11 +1,15 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, Search, Clock } from 'lucide-react';
+import { ArrowRight, Search, Clock, Trash2, Layers, PlusCircle } from 'lucide-react';
 import { PRODUCTION_STAGES, type Project, type ProjectStatus, type WorkspaceView } from '../types/studio';
+import type { CanvasProjectSummary } from '../lib/yoyoCanvasClient';
 
 interface ProjectsWorkspaceProps {
   projects: Project[];
   activeProjectId: string;
+  canvasProjects?: CanvasProjectSummary[];
+  onAdoptCanvasProject?: (cp: CanvasProjectSummary) => void;
   onOpenProject: (projectId: string, targetView?: WorkspaceView) => void;
+  onDeleteProject: (projectId: string, deleteCanvasToo?: boolean) => void;
   onOpenNewProject: () => void;
 }
 
@@ -22,11 +26,24 @@ function formatShortTime(iso: string): string {
 export function ProjectsWorkspace({
   projects,
   activeProjectId,
+  canvasProjects = [],
+  onAdoptCanvasProject,
   onOpenProject,
+  onDeleteProject,
   onOpenNewProject,
 }: ProjectsWorkspaceProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'全部' | ProjectStatus>('全部');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const boundCanvasIds = useMemo(
+    () => new Set(projects.map((p) => p.canvasBinding?.canvasProjectId).filter(Boolean)),
+    [projects]
+  );
+  const unboundCanvasProjects = useMemo(
+    () => canvasProjects.filter((cp) => !boundCanvasIds.has(cp.id)),
+    [canvasProjects, boundCanvasIds]
+  );
 
   const filteredProjects = useMemo(() => {
     return projects.filter((p) => {
@@ -185,6 +202,11 @@ export function ProjectsWorkspace({
                       <div className="min-w-0">
                         <div className="flex items-baseline gap-2.5 flex-wrap">
                           <h3 className="text-base font-bold text-[#111827]">{project.title}</h3>
+                          {(project.id === 'proj-midnight-broadcast' || project.id === 'proj-obsidian-tea') && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[11px] font-medium text-[#475569]">
+                              示例
+                            </span>
+                          )}
                           {project.englishTitle && (
                             <span className="text-xs text-[#64748B] font-medium">
                               {project.englishTitle}
@@ -219,14 +241,62 @@ export function ProjectsWorkspace({
                       </div>
 
                       <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onOpenProject(project.id, 'overview')}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#18181B] hover:text-white hover:border-[#18181B] transition-colors whitespace-nowrap"
-                        >
-                          <span>进入工作台</span>
-                          <ArrowRight className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex items-center gap-2">
+                          {confirmDeleteId === project.id ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteId(null);
+                                  onDeleteProject(project.id, false);
+                                }}
+                                className="px-2.5 py-1.5 rounded-md bg-[#DC2626] text-white text-xs font-medium hover:bg-[#B91C1C] transition-colors whitespace-nowrap"
+                              >
+                                {project.canvasBinding?.canvasProjectId ? '仅删导演台' : '确认删除'}
+                              </button>
+                              {project.canvasBinding?.canvasProjectId && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDeleteId(null);
+                                    onDeleteProject(project.id, true);
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-md bg-[#7F1D1D] text-white text-xs font-medium hover:bg-[#991B1B] transition-colors whitespace-nowrap"
+                                >
+                                  双端删除
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2.5 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#475569] hover:text-[#111827] transition-colors whitespace-nowrap"
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onOpenProject(project.id, 'overview')}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#18181B] hover:text-white hover:border-[#18181B] transition-colors whitespace-nowrap"
+                              >
+                                <span>进入工作台</span>
+                                <ArrowRight className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={projects.length <= 1}
+                                onClick={() => setConfirmDeleteId(project.id)}
+                                aria-label={`删除项目 ${project.title}`}
+                                title={projects.length <= 1 ? '至少保留一个项目' : `删除项目 ${project.title}`}
+                                className="p-1.5 rounded-md border border-[#DCE1E8] bg-white text-[#64748B] hover:text-[#DC2626] hover:border-[#FCA5A5] disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-[#64748B] disabled:hover:border-[#DCE1E8] transition-colors"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                         <span className="text-[11px] text-[#94A3B8] font-mono tabular-nums">
                           更新 {formatShortTime(project.updatedAt)}
                         </span>
@@ -282,8 +352,39 @@ export function ProjectsWorkspace({
           )}
         </div>
 
-        {/* Traceability Activity Log */}
-        <div className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
+        {/* Traceability Activity Log & Optional Unbound Canvas Projects */}
+        <div className="space-y-6">
+          {unboundCanvasProjects.length > 0 && onAdoptCanvasProject && (
+            <div className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-[#ECEEF2] flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Layers className="h-4 w-4 text-[#C2410C]" />
+                  <h2 className="text-sm font-semibold text-[#111827]">画布历史项目（按需纳入）</h2>
+                </div>
+                <span className="text-xs text-[#64748B]">{unboundCanvasProjects.length} 个</span>
+              </div>
+              <div className="divide-y divide-[#ECEEF2] max-h-64 overflow-y-auto">
+                {unboundCanvasProjects.map((cp) => (
+                  <div key={cp.id} className="px-5 py-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#111827] truncate">{cp.name}</div>
+                      <div className="text-[11px] text-[#64748B]">{cp.nodeCount} 个节点</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onAdoptCanvasProject(cp)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#DCE1E8] bg-white text-[11px] font-medium text-[#111827] hover:bg-[#18181B] hover:text-white shrink-0"
+                    >
+                      <PlusCircle className="h-3 w-3" />
+                      <span>纳入导演台</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#ECEEF2] flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[#111827]">最近创作与可追溯活动</h2>
             <Clock className="h-4 w-4 text-[#94A3B8]" />
@@ -303,6 +404,7 @@ export function ProjectsWorkspace({
               </div>
             ))}
           </div>
+        </div>
         </div>
       </div>
     </div>

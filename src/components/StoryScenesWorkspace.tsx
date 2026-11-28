@@ -1,9 +1,16 @@
-import { useState } from 'react';
-import { Plus, Trash2, Play, ArrowUpRight } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Plus, Trash2, Sparkles, ArrowUpRight, Cpu, Upload, FileText } from 'lucide-react';
 import type { Project, Scene, SkillId } from '../types/studio';
+import {
+  hasUploadedScriptDraft,
+  parseScenesFromScriptDraft,
+  readUploadedScriptFile,
+} from '../engine/studioGeneration';
 
 interface StoryScenesWorkspaceProps {
   project: Project;
+  genBusy?: boolean;
+  onGenerateStoryScenes?: () => void;
   onUpdateProject: (updater: (prev: Project) => Project, logSummary?: string) => void;
   onRunSkill: (skillId: SkillId, useGemini: boolean) => void;
   onJumpToSceneShots: (sceneId: string) => void;
@@ -11,6 +18,8 @@ interface StoryScenesWorkspaceProps {
 
 export function StoryScenesWorkspace({
   project,
+  genBusy = false,
+  onGenerateStoryScenes,
   onUpdateProject,
   onRunSkill,
   onJumpToSceneShots,
@@ -21,6 +30,32 @@ export function StoryScenesWorkspace({
   const [newTime, setNewTime] = useState('午夜 00:22');
   const [newGoal, setNewGoal] = useState('');
   const [sceneErr, setSceneErr] = useState('');
+  const [scriptOpen, setScriptOpen] = useState(() => hasUploadedScriptDraft(project));
+  const scriptInputRef = useRef<HTMLInputElement | null>(null);
+  const usingUploadedScript = hasUploadedScriptDraft(project);
+
+  const handleImportScriptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = await readUploadedScriptFile(file);
+      const preSplit = parseScenesFromScriptDraft(parsed.content, project.bible.lightingRules);
+      onUpdateProject(
+        (prev) => ({
+          ...prev,
+          story: { ...prev.story, scriptDraft: parsed.content },
+          scenes: prev.shots.length === 0 && preSplit.length > 0 ? preSplit : prev.scenes,
+        }),
+        `导入自有剧本《${file.name}》（${parsed.content.length} 字）`
+      );
+      if (preSplit[0]) setSelectedSceneId(preSplit[0].id);
+      setScriptOpen(true);
+      setSceneErr('');
+    } catch (err) {
+      setSceneErr(err instanceof Error ? err.message : '导入剧本文件失败。');
+    }
+  };
 
   const activeScene =
     project.scenes.find((s) => s.id === selectedSceneId) ?? project.scenes[0] ?? null;
@@ -92,14 +127,46 @@ export function StoryScenesWorkspace({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <input
+            ref={scriptInputRef}
+            type="file"
+            accept=".txt,.md,.markdown,.fountain,.srt,.csv,text/plain,text/markdown"
+            onChange={(e) => void handleImportScriptFile(e)}
+            className="hidden"
+          />
           <button
             type="button"
-            onClick={() => onRunSkill('director', false)}
+            onClick={() => scriptInputRef.current?.click()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[#DCE1E8] bg-white text-[13px] font-medium text-[#111827] hover:bg-[#F8FAFC] whitespace-nowrap"
           >
-            <Play className="h-3.5 w-3.5 text-[#C2410C]" />
-            <span>导演 Skill 拆场分析</span>
+            <Upload className="h-3.5 w-3.5 text-[#C2410C]" />
+            <span>上传剧本 (.txt / .md)</span>
+          </button>
+          {onGenerateStoryScenes && (
+            <button
+              type="button"
+              disabled={genBusy}
+              onClick={onGenerateStoryScenes}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[#DCE1E8] bg-white text-[13px] font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#C2410C]" />
+              <span>
+                {genBusy
+                  ? 'AI 拆场中...'
+                  : usingUploadedScript
+                  ? 'AI 按原剧本拆场'
+                  : 'AI 自由扩写并拆场'}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onRunSkill('director', true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[#DCE1E8] bg-white text-[13px] font-medium text-[#475569] hover:text-[#111827] hover:bg-[#F8FAFC] whitespace-nowrap"
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            <span>AI 导演审查</span>
           </button>
           <button
             type="button"
@@ -114,7 +181,67 @@ export function StoryScenesWorkspace({
 
       {/* Story Architecture & Three-Act Beats */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg p-6 space-y-5">
-        <h2 className="text-sm font-semibold text-[#111827]">故事结构、主题与人物张力</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-[#111827]">故事结构、主题与人物张力</h2>
+            <span
+              className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                usingUploadedScript
+                  ? 'bg-[#F0FDF4] text-[#166534] border border-[#BBF7D0]'
+                  : 'bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA]'
+              }`}
+            >
+              {usingUploadedScript ? '自有剧本 · 忠实拆场模式' : '无剧本 · AI 自由发挥模式'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setScriptOpen((v) => !v)}
+            className="inline-flex items-center gap-1 text-xs font-medium text-[#475569] hover:text-[#111827]"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            <span>{scriptOpen ? '收起自有剧本初稿' : '查看/粘贴自有剧本初稿'}</span>
+          </button>
+        </div>
+
+        {sceneErr && <p className="text-xs text-[#DC2626]">{sceneErr}</p>}
+
+        {scriptOpen && (
+          <div className="rounded-md border border-[#E2E8F0] bg-[#FAFBFD] p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="story-script-draft" className="text-xs font-medium text-[#334155]">
+                自有剧本全文（填写或上传后，AI 拆场将严格忠于此文本；清空则恢复 AI 按梗概自由发挥）
+              </label>
+              {project.story.scriptDraft.trim() && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateProject(
+                      (prev) => ({ ...prev, story: { ...prev.story, scriptDraft: '' } }),
+                      '清空自有剧本，切回 AI 自由发挥模式'
+                    )
+                  }
+                  className="text-xs text-[#64748B] hover:text-[#DC2626]"
+                >
+                  清空剧本
+                </button>
+              )}
+            </div>
+            <textarea
+              id="story-script-draft"
+              rows={6}
+              value={project.story.scriptDraft}
+              onChange={(e) =>
+                onUpdateProject((prev) => ({
+                  ...prev,
+                  story: { ...prev.story, scriptDraft: e.target.value },
+                }))
+              }
+              placeholder="在此粘贴或上传完整剧本正文..."
+              className="w-full rounded-md border border-[#DCE1E8] bg-white px-3 py-2 text-xs text-[#111827] leading-relaxed focus:border-[#18181B] focus:outline-none"
+            />
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div>

@@ -6,3 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+src-tauri/target/
+src-tauri/gen/
+canvas/node_modules/
+canvas/data/
+canvas/recordings/
+canvas/.bun-cache/
+canvas/runtime/
+

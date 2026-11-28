@@ -10,23 +10,31 @@ import {
   AlertCircle,
   Send,
 } from 'lucide-react';
-import type { Project, PromptVersion } from '../types/studio';
+import type { MediaConfig, MediaGenerationJob, Project, PromptVersion } from '../types/studio';
+import { DEFAULT_MEDIA_CONFIG, type MediaGenSubmitInput } from '../lib/mediaClient';
 import {
   computePromptDiff,
+  computePromptSourceHash,
   evaluatePromptCompleteness,
   getActivePromptVersion,
   getLinkedAssets,
+  isPromptStale,
   synthesizeMasterPrompt,
 } from '../engine/promptEngine';
 import {
   VIDEO_PROVIDER_ADAPTERS,
   createMockGenerationJob,
   getProviderAdapter,
+  loadPreferredProviderId,
+  savePreferredProviderId,
 } from '../providers/providerRegistry';
 
 interface PromptWorkspaceProps {
   project: Project;
   initialShotId?: string;
+  mediaJobs?: MediaGenerationJob[];
+  mediaConfig?: MediaConfig;
+  onGenerateMedia?: (req: MediaGenSubmitInput) => Promise<void>;
   onUpdateProject: (updater: (prev: Project) => Project, logSummary?: string) => void;
   onExportMarkdown: (providerId: string) => void;
   onExportJSON: () => void;
@@ -36,6 +44,9 @@ interface PromptWorkspaceProps {
 export function PromptWorkspace({
   project,
   initialShotId,
+  mediaJobs = [],
+  mediaConfig = DEFAULT_MEDIA_CONFIG,
+  onGenerateMedia,
   onUpdateProject,
   onExportMarkdown,
   onExportJSON,
@@ -44,7 +55,11 @@ export function PromptWorkspace({
   const [selectedShotId, setSelectedShotId] = useState<string>(
     initialShotId || project.shots[0]?.id || ''
   );
-  const [providerId, setProviderId] = useState<string>('universal');
+  const [providerId, setProviderId] = useState<string>(() => loadPreferredProviderId());
+  const updateProviderId = (nextId: string) => {
+    setProviderId(nextId);
+    savePreferredProviderId(nextId);
+  };
   const [copied, setCopied] = useState(false);
 
   const activeShot =
@@ -123,6 +138,11 @@ export function PromptWorkspace({
     onNotify(`已从 ${activeShot.code} 结构化规格重新合成草稿（请点击「保存为新版本」存档）`);
   };
 
+  const activeShotStale = useMemo(
+    () => (activeShot ? isPromptStale(project, activeShot, activeVersion) : false),
+    [project, activeShot, activeVersion]
+  );
+
   const handleSaveNewVersion = () => {
     if (!activeShot || !draftPrompt.trim()) {
       onNotify('主提示词不能为空，请先填写或合成 Prompt。');
@@ -139,6 +159,7 @@ export function PromptWorkspace({
       masterPrompt: draftPrompt.trim(),
       negativeConstraints: draftNegative.trim(),
       continuityConstraints: draftContinuity.trim(),
+      sourceHash: computePromptSourceHash(project, activeShot),
     };
 
     onUpdateProject(
@@ -245,7 +266,7 @@ export function PromptWorkspace({
             <button
               key={adapter.config.id}
               type="button"
-              onClick={() => setProviderId(adapter.config.id)}
+              onClick={() => updateProviderId(adapter.config.id)}
               className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
                 providerId === adapter.config.id
                   ? 'bg-white text-[#111827] shadow-xs'
@@ -271,9 +292,16 @@ export function PromptWorkspace({
             <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-[#111827]">
-                    通用模型无关 Master Prompt（{activeShot.code} · v{activeShot.activePromptVersion}）
-                  </h2>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-semibold text-[#111827]">
+                      通用模型无关 Master Prompt（{activeShot.code} · v{activeShot.activePromptVersion}）
+                    </h2>
+                    {activeShotStale && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                        规格已变更 · 建议重新合成
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-[#64748B] mt-0.5">
                     编辑并版本化管理核心提示词，不绑定具体视频模型语法。
                   </p>
@@ -521,6 +549,79 @@ export function PromptWorkspace({
                       .join(' · ')}
                   </div>
                 </div>
+
+                {onGenerateMedia && (() => {
+                  const activeImgJob = mediaJobs.find(
+                    (j) =>
+                      j.targetType === 'shot' &&
+                      j.targetId === activeShot.id &&
+                      j.kind === 'image' &&
+                      (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
+                  );
+                  const activeVidJob = mediaJobs.find(
+                    (j) =>
+                      j.targetType === 'shot' &&
+                      j.targetId === activeShot.id &&
+                      j.kind === 'video' &&
+                      (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
+                  );
+                  const refAssets = linkedAssets.filter((a) => Boolean(a.referenceStorageKey));
+                  return (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={Boolean(activeImgJob)}
+                        onClick={() =>
+                          void onGenerateMedia({
+                            projectId: project.id,
+                            targetType: 'shot',
+                            targetId: activeShot.id,
+                            kind: 'image',
+                            engine: mediaConfig.defaultImageEngine,
+                            prompt: adaptedPreview.adaptedPrompt,
+                            ratio: project.aspectRatio,
+                            refStorageKeys: refAssets.map((a) => a.referenceStorageKey!),
+                            refTitles: refAssets.map((a) => a.name),
+                          })
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-[#C2410C] text-xs font-medium text-white hover:bg-[#9A3412] disabled:opacity-50"
+                      >
+                        <span>{activeImgJob ? '生成分镜图中...' : '生成分镜图'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(activeVidJob)}
+                        onClick={() =>
+                          void onGenerateMedia({
+                            projectId: project.id,
+                            targetType: 'shot',
+                            targetId: activeShot.id,
+                            kind: 'video',
+                            engine: 'muse',
+                            prompt: adaptedPreview.adaptedPrompt,
+                            ratio: project.aspectRatio,
+                            durationSec: activeShot.durationSec,
+                            refStorageKeys: [
+                              ...(activeShot.previewImageStorageKey
+                                ? [activeShot.previewImageStorageKey]
+                                : []),
+                              ...refAssets.map((a) => a.referenceStorageKey!),
+                            ],
+                            refTitles: [
+                              ...(activeShot.previewImageStorageKey
+                                ? [`${activeShot.code} 分镜首帧`]
+                                : []),
+                              ...refAssets.map((a) => a.name),
+                            ],
+                          })
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50"
+                      >
+                        <span>{activeVidJob ? '生成视频中...' : '生成镜头视频'}</span>
+                      </button>
+                    </div>
+                  );
+                })()}
 
                 <button
                   type="button"

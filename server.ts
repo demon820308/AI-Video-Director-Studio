@@ -183,6 +183,47 @@ async function startServer() {
     }
   });
 
+  app.post('/api/studio/generate', async (req, res) => {
+    try {
+      const { kind, systemInstruction, prompt } = req.body ?? {};
+      if (!kind || !systemInstruction || !prompt) {
+        res.status(400).json({ error: '缺少必填参数 kind、systemInstruction 或 prompt。' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error: '尚未配置 GEMINI_API_KEY，请在设置中配置或切换到桌面端模型后使用 AI 生成。',
+          code: 'API_KEY_MISSING',
+        });
+        return;
+      }
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+        },
+      });
+
+      const raw = (response.text ?? '{}').trim();
+      res.json({
+        mode: 'gemini',
+        kind,
+        result: raw,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'AI 结构化生成失败';
+      res.status(502).json({
+        error: `AI 结构化生成遇到上游错误：${message}`,
+        code: 'UPSTREAM_ERROR',
+      });
+    }
+  });
+
   if (!isProduction) {
     const vite = await createViteServer({
       server: { middlewareMode: true },

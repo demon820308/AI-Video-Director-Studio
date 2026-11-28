@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Clapperboard } from 'lucide-react';
 
 interface ResilientImageProps {
@@ -19,6 +19,10 @@ export function ResilientImage({
   aspectClass = 'aspect-video',
 }: ResilientImageProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   if (!src || failed) {
     return (

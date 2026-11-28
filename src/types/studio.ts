@@ -54,9 +54,16 @@ export interface AssetAttachment {
   id: string;
   name: string;
   url: string;
+  storageKey?: string;
   kind: 'image' | 'document';
   uploadedAt: string;
 }
+
+export type ReferenceAuthority =
+  | 'lighting_and_color_master'
+  | 'structure_only'
+  | 'appearance_only'
+  | 'character_sheet_ignore_studio_bg';
 
 export interface Asset {
   id: string;
@@ -67,8 +74,13 @@ export interface Asset {
   status: AssetStatus;
   tags: string[];
   summary: string;
+  shortAnchor?: string;
+  imagePrompt?: string;
   attributes: Record<string, string>;
   referenceImageUrl?: string;
+  referenceStorageKey?: string;
+  referenceAuthority?: ReferenceAuthority;
+  stateTag?: string;
   attachments: AssetAttachment[];
   updatedAt: string;
 }
@@ -118,6 +130,8 @@ export interface StoryData {
   scriptDraft: string;
 }
 
+export type ScreenPosition = '画左' | '画中' | '画右';
+
 export interface Scene {
   id: string; // Stable ID e.g. SC-01
   order: number;
@@ -129,6 +143,7 @@ export interface Scene {
   lightingNote: string;
   dramaticGoal: string;
   spatialLayout: string;
+  screenMap?: Record<string, ScreenPosition>;
   scriptSegment: string;
   referencedAssetIds: string[];
 }
@@ -145,7 +160,14 @@ export type CameraMovement =
   | '升降俯拍';
 
 export type AxisSide = 'A侧（标准轴线内）' | 'B侧（跨轴反转）' | '中性轴线';
-export type EyelineDirection = '向画面右侧' | '向画面左侧' | '直视镜头' | '向下凝视' | '向上仰望';
+export type EyelineDirection =
+  | '向画面右侧'
+  | '向画面左侧'
+  | '双人对视'
+  | '直视镜头'
+  | '向下凝视'
+  | '向上仰望'
+  | '无人物';
 export type ShotStatus = '规划中' | '待审' | '已锁定';
 
 export interface BlockingDiagramData {
@@ -167,12 +189,21 @@ export interface PromptVersion {
   masterPrompt: string;
   negativeConstraints: string;
   continuityConstraints: string;
+  sourceHash?: string;
+}
+
+export interface ShotAudioPlan {
+  dialogue?: string;
+  ambience?: string;
+  sfx?: string;
+  musicPolicy?: 'none' | 'diegetic' | 'score';
 }
 
 export interface Shot {
   id: string;
   code: string; // e.g. S01-SH01
   sceneId: string; // references Scene.id
+  clipGroupId?: string; // optional: group 1-4 shots into a single 15s/30s CLIP
   order: number;
   title: string;
   narrativePurpose: string;
@@ -186,6 +217,7 @@ export interface Shot {
   performance: string;
   emotion: string;
   spatialRelation: string;
+  handScreenMapping?: string;
   axisSide: AxisSide;
   eyelineDirection: EyelineDirection;
   lighting: string;
@@ -196,11 +228,55 @@ export interface Shot {
   durationSec: number;
   editTransition: string;
   continuityNotes: string;
+  audioPlan?: ShotAudioPlan;
   linkedAssetIds: string[];
+  assetStates?: Record<string, string>;
   status: ShotStatus;
   blocking: BlockingDiagramData;
   promptVersions: PromptVersion[];
   activePromptVersion: number;
+  previewImageUrl?: string;
+  previewImageStorageKey?: string;
+  generatedVideoUrl?: string;
+  generatedVideoStorageKey?: string;
+  takes?: ShotTake[];
+  selectedTakeNodeId?: string;
+  normalizationWarnings?: string[];
+}
+
+export interface ShotTake {
+  nodeId: string;
+  title: string;
+  videoUrl?: string;
+  storageKey?: string;
+  canvasFilePath?: string;
+  genSize?: string;
+  durationSec?: number;
+  createdAt: string;
+}
+
+export interface DeliverableItem {
+  id: string;
+  version: number;
+  title: string;
+  canvasNodeId?: string;
+  videoUrl?: string;
+  storageKey?: string;
+  canvasFilePath?: string;
+  genSize?: string;
+  durationSec?: number;
+  shotIds: string[];
+  createdAt: string;
+}
+
+export interface CanvasBinding {
+  canvasProjectId: string;
+  canvasWorkspaceDir?: string;
+  assetNodeMap: Record<string, string>;
+  shotNodeMap: Record<string, string>;
+  lastSyncedPromptHash?: Record<string, string>;
+  lastSyncedAssetMediaKey?: Record<string, string>;
+  lastSyncedAt?: string;
 }
 
 export type QACategory =
@@ -211,7 +287,9 @@ export type QACategory =
   | 'axis_eyeline_issue'
   | 'shot_contradiction'
   | 'prompt_incomplete'
-  | 'unresolved_decision';
+  | 'unresolved_decision'
+  | 'model_risk_lexicon'
+  | 'density_and_ref_conflict';
 
 export type QASeverity = 'high' | 'warning' | 'info';
 
@@ -292,7 +370,7 @@ export interface ProviderAdapterConfig {
   id: string;
   name: string;
   vendor: string;
-  status: 'ready_mock' | 'standard' | 'disabled';
+  status: 'ready_mock' | 'standard' | 'prompt_compiler' | 'disabled';
   supportedAspectRatios: string[];
   maxDurationSec: number;
   promptFormatNote: string;
@@ -313,6 +391,63 @@ export interface MockGenerationJob {
   createdAt: string;
 }
 
+export type MediaEngineId = 'muse' | 'gemini-web' | 'agy';
+
+export interface MediaConfig {
+  defaultImageEngine: MediaEngineId;
+  defaultVideoEngine: 'muse';
+  agyImageModel: string;
+  geminiWebEnabled: boolean;
+}
+
+export interface BridgeProfilePublic {
+  id: string;
+  label: string;
+  tokenPreview: string;
+  isActive: boolean;
+  createdAt: number;
+  everConnectedAt: number | null;
+  lastSeenAt: number | null;
+}
+
+export interface BridgeStatus {
+  port: number;
+  listening: boolean;
+  listenError: string | null;
+  activeProfileId: string | null;
+  profiles: BridgeProfilePublic[];
+  tunnelHostname: string | null;
+}
+
+export interface GeminiWebStatus {
+  browserFound: boolean;
+  browserName: string | null;
+  browserPath: string | null;
+  loggedIn: boolean;
+  lastError: string | null;
+}
+
+export interface MediaGenerationJob {
+  jobId: string;
+  projectId: string;
+  targetType: 'asset' | 'shot';
+  targetId: string;
+  kind: 'image' | 'video';
+  engine: MediaEngineId;
+  bridgeKind: string | null;
+  status: 'queued' | 'claimed' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  prompt: string;
+  ratio: string;
+  durationSec: number | null;
+  refPaths: string[];
+  refTitles: string[];
+  outputStorageKey: string | null;
+  outputFileName: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface ActivityLogEntry {
   id: string;
   timestamp: string;
@@ -328,6 +463,7 @@ export interface Project {
   synopsis: string;
   genre: string;
   targetDurationSec: number;
+  maxClipDurationSec?: number;
   aspectRatio: '16:9' | '2.39:1' | '9:16' | '4:3';
   visualStyle: string;
   status: ProjectStatus;
@@ -343,4 +479,6 @@ export interface Project {
   skillHistory: SkillExecutionRecord[];
   mockJobs: MockGenerationJob[];
   activityLog: ActivityLogEntry[];
+  canvasBinding?: CanvasBinding;
+  deliverables?: DeliverableItem[];
 }

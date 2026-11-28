@@ -13,19 +13,28 @@ import type {
   AxisSide,
   CameraMovement,
   EyelineDirection,
+  MediaConfig,
+  MediaGenerationJob,
   Project,
+  Scene,
   Shot,
   ShotScale,
   ShotStatus,
   SkillId,
 } from '../types/studio';
 import { ResilientImage } from './ResilientImage';
+import { DEFAULT_MEDIA_CONFIG, type MediaGenSubmitInput } from '../lib/mediaClient';
 import { synthesizeMasterPrompt } from '../engine/promptEngine';
 
 interface StoryboardShotsWorkspaceProps {
   project: Project;
   initialSceneFilter?: string;
   initialShotId?: string;
+  genBusy?: boolean;
+  mediaJobs?: MediaGenerationJob[];
+  mediaConfig?: MediaConfig;
+  onGenerateMedia?: (req: MediaGenSubmitInput) => Promise<void>;
+  onGenerateShots?: (scene?: Scene) => void;
   onUpdateProject: (updater: (prev: Project) => Project, logSummary?: string) => void;
   onRunSkill: (skillId: SkillId, useGemini: boolean, shot?: Shot) => void;
   onOpenPromptStudio: (shotId: string) => void;
@@ -46,9 +55,11 @@ const AXIS_OPTIONS: AxisSide[] = ['A侧（标准轴线内）', 'B侧（跨轴反
 const EYELINE_OPTIONS: EyelineDirection[] = [
   '向画面右侧',
   '向画面左侧',
+  '双人对视',
   '直视镜头',
   '向下凝视',
   '向上仰望',
+  '无人物',
 ];
 
 function OverheadBlockingSVG({ shot }: { shot: Shot }) {
@@ -148,6 +159,11 @@ export function StoryboardShotsWorkspace({
   project,
   initialSceneFilter = 'all',
   initialShotId,
+  genBusy = false,
+  mediaJobs = [],
+  mediaConfig = DEFAULT_MEDIA_CONFIG,
+  onGenerateMedia,
+  onGenerateShots,
   onUpdateProject,
   onRunSkill,
   onOpenPromptStudio,
@@ -173,6 +189,7 @@ export function StoryboardShotsWorkspace({
     project.shots.find((s) => s.id === selectedShotId) ?? filteredShots[0] ?? null;
 
   const getShotPreviewImage = (shot: Shot): string | undefined => {
+    if (shot.previewImageUrl) return shot.previewImageUrl;
     for (const id of shot.linkedAssetIds) {
       const asset = project.assets.find((a) => a.id === id);
       if (asset?.referenceImageUrl) return asset.referenceImageUrl;
@@ -309,6 +326,24 @@ export function StoryboardShotsWorkspace({
               <span>镜头表</span>
             </button>
           </div>
+
+          {onGenerateShots && (
+            <button
+              type="button"
+              disabled={genBusy}
+              onClick={() => {
+                const target =
+                  sceneFilter !== 'all'
+                    ? project.scenes.find((s) => s.id === sceneFilter)
+                    : project.scenes[0];
+                onGenerateShots(target);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[#DCE1E8] bg-white text-[13px] font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#C2410C]" />
+              <span>{genBusy ? 'AI 生成中...' : 'AI 生成当前场次分镜'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -525,31 +560,137 @@ export function StoryboardShotsWorkspace({
 
               {/* Contextual Skill Actions for Staging / Shot / Cinematography */}
               <div className="flex flex-wrap items-center gap-2">
+                {onGenerateMedia && (() => {
+                  const activeImgJob = mediaJobs.find(
+                    (j) =>
+                      j.targetType === 'shot' &&
+                      j.targetId === activeShot.id &&
+                      j.kind === 'image' &&
+                      (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
+                  );
+                  const activeVidJob = mediaJobs.find(
+                    (j) =>
+                      j.targetType === 'shot' &&
+                      j.targetId === activeShot.id &&
+                      j.kind === 'video' &&
+                      (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
+                  );
+                  const linkedRefs = activeShot.linkedAssetIds
+                    .map((id) => project.assets.find((a) => a.id === id))
+                    .filter((a): a is NonNullable<typeof a> => Boolean(a?.referenceStorageKey));
+                  const shotPrompt =
+                    activeShot.promptVersions.find((v) => v.version === activeShot.activePromptVersion)
+                      ?.masterPrompt || synthesizeMasterPrompt(project, activeShot).masterPrompt;
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        disabled={Boolean(activeImgJob)}
+                        onClick={() =>
+                          void onGenerateMedia({
+                            projectId: project.id,
+                            targetType: 'shot',
+                            targetId: activeShot.id,
+                            kind: 'image',
+                            engine: mediaConfig.defaultImageEngine,
+                            prompt: shotPrompt,
+                            ratio: project.aspectRatio,
+                            refStorageKeys: linkedRefs.map((a) => a.referenceStorageKey!),
+                            refTitles: linkedRefs.map((a) => a.name),
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#C2410C] text-xs font-medium text-white hover:bg-[#9A3412] disabled:opacity-50"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>{activeImgJob ? '生成分镜图中...' : '生成分镜图'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(activeVidJob)}
+                        onClick={() => {
+                          const vidKeys = [
+                            ...(activeShot.previewImageStorageKey ? [activeShot.previewImageStorageKey] : []),
+                            ...linkedRefs.map((a) => a.referenceStorageKey!),
+                          ];
+                          const vidTitles = [
+                            ...(activeShot.previewImageStorageKey ? [`${activeShot.code} 分镜首帧`] : []),
+                            ...linkedRefs.map((a) => a.name),
+                          ];
+                          void onGenerateMedia({
+                            projectId: project.id,
+                            targetType: 'shot',
+                            targetId: activeShot.id,
+                            kind: 'video',
+                            engine: 'muse',
+                            prompt: shotPrompt,
+                            ratio: project.aspectRatio,
+                            durationSec: activeShot.durationSec,
+                            refStorageKeys: vidKeys,
+                            refTitles: vidTitles,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50"
+                      >
+                        <Video className="h-3.5 w-3.5" />
+                        <span>{activeVidJob ? '生成视频中...' : '生成镜头视频 (Muse)'}</span>
+                      </button>
+                    </>
+                  );
+                })()}
                 <button
                   type="button"
-                  onClick={() => onRunSkill('staging', false, activeShot)}
+                  onClick={() => onRunSkill('staging', true, activeShot)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] text-xs font-medium text-[#334155] hover:bg-[#F1F5F9]"
                 >
                   <Compass className="h-3.5 w-3.5 text-[#C2410C]" />
-                  <span>空间调度 Skill 核查</span>
+                  <span>AI 空间调度核查</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => onRunSkill('shot', false, activeShot)}
+                  onClick={() => onRunSkill('shot', true, activeShot)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] text-xs font-medium text-[#334155] hover:bg-[#F1F5F9]"
                 >
                   <Video className="h-3.5 w-3.5 text-[#C2410C]" />
-                  <span>镜头规划 Skill 建议</span>
+                  <span>AI 镜头语言建议</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => onRunSkill('cinematography', false, activeShot)}
+                  onClick={() => onRunSkill('cinematography', true, activeShot)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] text-xs font-medium text-[#334155] hover:bg-[#F1F5F9]"
                 >
                   <Sparkles className="h-3.5 w-3.5 text-[#C2410C]" />
-                  <span>电影摄影 Skill 润色</span>
+                  <span>AI 电影摄影润色</span>
                 </button>
               </div>
+
+              {(activeShot.previewImageUrl || activeShot.generatedVideoUrl) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {activeShot.previewImageUrl && (
+                    <div className="rounded-md overflow-hidden border border-[#E2E8F0]">
+                      <div className="px-2.5 py-1 bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-medium text-[#475569]">
+                        分镜参考图
+                      </div>
+                      <img
+                        src={activeShot.previewImageUrl}
+                        alt={`${activeShot.code} 分镜图`}
+                        className="w-full aspect-video object-cover"
+                      />
+                    </div>
+                  )}
+                  {activeShot.generatedVideoUrl && (
+                    <div className="rounded-md overflow-hidden border border-[#E2E8F0]">
+                      <div className="px-2.5 py-1 bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-medium text-[#475569]">
+                        生成成片视频
+                      </div>
+                      <video
+                        src={activeShot.generatedVideoUrl}
+                        controls
+                        className="w-full aspect-video bg-black"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Overhead Blocking Diagram */}
               <OverheadBlockingSVG shot={activeShot} />

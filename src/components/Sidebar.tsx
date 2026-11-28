@@ -7,6 +7,7 @@ import {
   TerminalSquare,
   ShieldCheck,
   SlidersHorizontal,
+  Download,
   X,
 } from 'lucide-react';
 import type { Project, WorkspaceView } from '../types/studio';
@@ -16,21 +17,23 @@ interface SidebarProps {
   activeProject: Project;
   activeView: WorkspaceView;
   openQACount: number;
+  aiConfigured?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onSelectView: (view: WorkspaceView) => void;
   onSelectProject: (projectId: string) => void;
+  onQuickExportMarkdown?: () => void;
 }
 
 const NAV_ITEMS: { id: WorkspaceView; label: string; icon: typeof FolderKanban }[] = [
-  { id: 'projects', label: '项目工作台', icon: FolderKanban },
-  { id: 'overview', label: '项目总览与 Bible', icon: BookOpen },
-  { id: 'assets', label: '资产管理中心', icon: Layers },
-  { id: 'story', label: '故事与场景', icon: FileText },
-  { id: 'storyboard', label: '分镜与镜头', icon: Film },
-  { id: 'prompts', label: 'Prompt 工作台', icon: TerminalSquare },
-  { id: 'qa', label: '制作 QA 中心', icon: ShieldCheck },
-  { id: 'settings', label: '设置与扩展', icon: SlidersHorizontal },
+  { id: 'projects', label: '项目库', icon: FolderKanban },
+  { id: 'overview', label: '① 立项与总纲', icon: BookOpen },
+  { id: 'story', label: '② 故事与拆场', icon: FileText },
+  { id: 'assets', label: '③ 角色与资产', icon: Layers },
+  { id: 'storyboard', label: '④ 分镜与调度', icon: Film },
+  { id: 'prompts', label: '⑤ Prompt 导出', icon: TerminalSquare },
+  { id: 'qa', label: '质检 QA', icon: ShieldCheck },
+  { id: 'settings', label: '模型与设置', icon: SlidersHorizontal },
 ];
 
 export function Sidebar({
@@ -38,10 +41,12 @@ export function Sidebar({
   activeProject,
   activeView,
   openQACount,
+  aiConfigured = false,
   mobileOpen,
   onCloseMobile,
   onSelectView,
   onSelectProject,
+  onQuickExportMarkdown,
 }: SidebarProps) {
   const sidebarBody = (
     <div className="flex h-full flex-col bg-[#FFFFFF] border-r border-[#E2E8F0]">
@@ -98,33 +103,57 @@ export function Sidebar({
           const Icon = item.icon;
           const isActive = activeView === item.id;
           return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                onSelectView(item.id);
-                onCloseMobile();
-              }}
-              aria-current={isActive ? 'page' : undefined}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-md text-[13px] transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C2410C] ${
-                isActive
-                  ? 'bg-[#F1F4F8] text-[#111827] font-semibold'
-                  : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#111827] font-medium'
-              }`}
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <Icon
-                  className={`h-4 w-4 shrink-0 ${isActive ? 'text-[#C2410C]' : 'text-[#64748B]'}`}
-                  strokeWidth={1.8}
-                />
-                <span className="truncate">{item.label}</span>
-              </span>
-              {item.id === 'qa' && openQACount > 0 && (
-                <span className="font-mono text-[11px] font-semibold text-[#C2410C] tabular-nums">
-                  {openQACount}
-                </span>
+            <div key={item.id}>
+              {item.id === 'settings' && onQuickExportMarkdown && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onQuickExportMarkdown();
+                    onCloseMobile();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2.5 rounded-md text-[13px] text-[#475569] hover:bg-[#F8FAFC] hover:text-[#111827] font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C2410C]"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Download className="h-4 w-4 shrink-0 text-[#64748B]" strokeWidth={1.8} />
+                    <span className="truncate">导出制作包</span>
+                  </span>
+                </button>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectView(item.id);
+                  onCloseMobile();
+                }}
+                aria-current={isActive ? 'page' : undefined}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-md text-[13px] transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C2410C] ${
+                  isActive
+                    ? 'bg-[#F1F4F8] text-[#111827] font-semibold'
+                    : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#111827] font-medium'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${isActive ? 'text-[#C2410C]' : 'text-[#64748B]'}`}
+                    strokeWidth={1.8}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.id === 'qa' && openQACount > 0 && (
+                  <span className="font-mono text-[11px] font-semibold text-[#C2410C] tabular-nums">
+                    {openQACount}
+                  </span>
+                )}
+                {item.id === 'settings' && (
+                  <span
+                    title={aiConfigured ? 'AI 模型已就绪' : 'AI 模型未配置'}
+                    className={`h-2 w-2 rounded-full shrink-0 ${
+                      aiConfigured ? 'bg-[#16A34A]' : 'bg-[#EA580C]'
+                    }`}
+                  />
+                )}
+              </button>
+            </div>
           );
         })}
       </nav>

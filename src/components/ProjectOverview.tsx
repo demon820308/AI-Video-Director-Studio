@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Play, CheckCircle2, Clock, Plus, Cpu } from 'lucide-react';
+import { CheckCircle2, Clock, Plus, Cpu, Sparkles, ChevronDown } from 'lucide-react';
 import {
   PRODUCTION_STAGES,
   type KeyDecision,
@@ -8,24 +8,32 @@ import {
   type ProjectStatus,
   type SkillDefinition,
   type SkillId,
+  type WorkspaceView,
 } from '../types/studio';
+import { NextStepGuide } from './NextStepGuide';
 
 interface ProjectOverviewProps {
   project: Project;
   skills: SkillDefinition[];
   skillBusyId: SkillId | null;
+  genBusy?: boolean;
   aiConfigured: boolean;
   onUpdateProject: (updater: (prev: Project) => Project, logSummary?: string) => void;
   onRunSkill: (skillId: SkillId, useGemini: boolean) => void;
+  onNavigate: (view: WorkspaceView) => void;
+  onGenerateBible: () => void;
 }
 
 export function ProjectOverview({
   project,
   skills,
   skillBusyId,
+  genBusy = false,
   aiConfigured,
   onUpdateProject,
   onRunSkill,
+  onNavigate,
+  onGenerateBible,
 }: ProjectOverviewProps) {
   const [newTopic, setNewTopic] = useState('');
   const [newDecision, setNewDecision] = useState('');
@@ -130,11 +138,20 @@ export function ProjectOverview({
         </div>
       </div>
 
+      {/* Dynamic Next-Step Guide */}
+      <NextStepGuide
+        project={project}
+        aiConfigured={aiConfigured}
+        busy={genBusy}
+        onNavigate={onNavigate}
+        onTriggerGenerate={() => onGenerateBible()}
+      />
+
       {/* 12-stage Core Production Pipeline (PRD 4.1) */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg p-5">
         <div className="flex items-center justify-between gap-4 mb-4">
           <h2 className="text-sm font-semibold text-[#111827]">
-            核心创作主流程（12 阶段 · 当前第 {activeStageIndex} 阶段）
+            制作里程碑（12 阶段 · 当前第 {activeStageIndex} 阶段）
           </h2>
           <span className="text-xs text-[#64748B]">点击任意阶段可切换当前制作里程碑</span>
         </div>
@@ -175,21 +192,26 @@ export function ProjectOverview({
         </div>
       </section>
 
-      {/* Five Independent Professional Skills Bar (PRD 1.2 & 1.3) */}
-      <section className="bg-white border border-[#E2E8F0] rounded-lg p-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+      {/* Collapsible Advanced Skills Bar */}
+      <details className="bg-white border border-[#E2E8F0] rounded-lg group">
+        <summary className="px-5 py-4 cursor-pointer list-none flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-[#111827]">五大专业 Skill 独立调用与交接</h2>
+            <h2 className="text-sm font-semibold text-[#111827]">
+              高级：五大专业 Skill 独立审校（点击展开）
+            </h2>
             <p className="text-xs text-[#64748B] mt-0.5">
-              每个专业模块独立维护规则契约，产出结构化提案并经创作者确认后才写入项目数据。
+              用于深度精修阶段的导演、资产、调度、镜头与摄影专业审查，提案经确认后写入项目。
             </p>
           </div>
-          <span className="text-xs text-[#64748B] shrink-0">
-            {aiConfigured ? '支持本地规则引擎与 Gemini 云端推演' : '本地规则引擎就绪'}
-          </span>
-        </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="text-xs text-[#64748B]">
+              {aiConfigured ? 'AI 推理已就绪' : '未配置模型'}
+            </span>
+            <ChevronDown className="h-4 w-4 text-[#64748B] transition-transform group-open:rotate-180" />
+          </div>
+        </summary>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3">
+        <div className="px-5 pb-5 pt-1 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3">
           {skills.map((skill) => {
             const busy = skillBusyId === skill.id;
             return (
@@ -207,41 +229,42 @@ export function ProjectOverview({
                   </p>
                 </div>
 
-                <div className="mt-3.5 pt-3 border-t border-[#ECEEF2] flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={!skill.enabled || Boolean(skillBusyId)}
-                    onClick={() => onRunSkill(skill.id, false)}
-                    className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F1F5F9] disabled:opacity-50 whitespace-nowrap"
-                  >
-                    <Play className="h-3 w-3" />
-                    <span>{busy ? '推演中...' : '规则推演'}</span>
-                  </button>
+                <div className="mt-3.5 pt-3 border-t border-[#ECEEF2]">
                   <button
                     type="button"
                     disabled={!skill.enabled || Boolean(skillBusyId)}
                     onClick={() => onRunSkill(skill.id, true)}
-                    title="调用服务端 Gemini API 执行深度分析"
-                    className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
                   >
                     <Cpu className="h-3 w-3" />
-                    <span>AI</span>
+                    <span>{busy ? 'AI 审查中...' : 'AI 专业审查'}</span>
                   </button>
                 </div>
               </div>
             );
           })}
         </div>
-      </section>
+      </details>
 
       {/* Project Specs + Project Bible Split */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-start">
         <section className="xl:col-span-2 bg-white border border-[#E2E8F0] rounded-lg p-6 space-y-5">
-          <div>
-            <h2 className="text-sm font-semibold text-[#111827]">Project Bible 统一创作规范</h2>
-            <p className="text-xs text-[#64748B] mt-0.5">
-              作为全片唯一事实源，指导资产建档、拆场分镜、电影摄影与 Prompt 合成。
-            </p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#111827]">Project Bible 统一创作规范</h2>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                作为全片唯一事实源，指导拆场、资产建档、分镜摄影与 Prompt 合成。
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={genBusy}
+              onClick={onGenerateBible}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#C2410C]" />
+              <span>{genBusy ? 'AI 生成中...' : 'AI 一键生成总纲'}</span>
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
