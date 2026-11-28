@@ -1,0 +1,8 @@
+{
+  "name": "AI Video Director Studio",
+  "description": "模型无关的 AI 视频创作与制作管理工作站，覆盖创意开发、Project Bible、资产建档、拆场分镜、空间调度、镜头规划、Prompt 版本管理与制作 QA 交付。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
