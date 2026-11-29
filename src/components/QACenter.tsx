@@ -6,6 +6,7 @@ import {
   ArrowUpRight,
   Wrench,
   RefreshCw,
+  Sparkles,
 } from 'lucide-react';
 import type { Episode, Project, QAIssue, QASeverity, SkillCartridge } from '../types/studio';
 import { validateStageArtifact } from '../machine/governanceEngine';
@@ -15,6 +16,9 @@ interface QACenterProps {
   episode: Episode | undefined;
   cartridge: SkillCartridge | null;
   onRunQA: () => void;
+  onRunAIQA: () => void;
+  isAIQARunning: boolean;
+  aiQAError: string | null;
   onApplyFix: (issueId: string) => void;
   onAcknowledgeIssue: (issueId: string) => void;
   onJumpToTarget: (issue: QAIssue) => void;
@@ -25,6 +29,9 @@ export function QACenter({
   episode,
   cartridge,
   onRunQA,
+  onRunAIQA,
+  isAIQARunning,
+  aiQAError,
   onApplyFix,
   onAcknowledgeIssue,
   onJumpToTarget,
@@ -86,16 +93,34 @@ export function QACenter({
                 : '裸机模式 · 通用机器防线'}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onRunQA}
-            className="mt-2 inline-flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            重新执行全量治理检查
-          </button>
+          <div className="mt-2 flex flex-col gap-1.5">
+            <button
+              type="button"
+              onClick={onRunQA}
+              className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              重新执行全量治理检查
+            </button>
+            <button
+              type="button"
+              disabled={isAIQARunning}
+              onClick={onRunAIQA}
+              className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium border border-zinc-300 bg-white text-zinc-800 rounded-md hover:bg-zinc-50 disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#C2410C]" />
+              {isAIQARunning ? 'AI 深度审查中…' : '运行 AI 深度连续性审查'}
+            </button>
+          </div>
         </div>
       </div>
+
+      {aiQAError && (
+        <div className="bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-[12px] text-red-800 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+          <span>{aiQAError}</span>
+        </div>
+      )}
 
       {/* Defense Line 1: Field-path Artifact Validation */}
       {artifactErrors.length > 0 && (

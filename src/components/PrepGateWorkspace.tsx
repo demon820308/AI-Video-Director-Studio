@@ -8,8 +8,10 @@ import {
   Plus,
   History,
   X,
+  Sparkles,
 } from 'lucide-react';
 import type {
+  AIPrepProposal,
   Project,
   RoutingTags,
   SkillCartridge,
@@ -25,6 +27,19 @@ interface PrepGateWorkspaceProps {
   cartridge: SkillCartridge | null;
   publishedCartridges: SkillCartridge[];
   onInsertOrSwapCartridge: (nextCartridge: SkillCartridge, reason: string) => void;
+  onUpdateSynopsis: (synopsis: string) => void;
+  onRunAIPrep: (directive?: string) => Promise<AIPrepProposal | null>;
+  isAIPrepRunning: boolean;
+  aiPrepError: string | null;
+  onApplyAIPrep: (
+    proposal: AIPrepProposal,
+    options: {
+      applyRouting: boolean;
+      applyConstitution: boolean;
+      applyProfiles: boolean;
+      applyAssets: boolean;
+    }
+  ) => void;
   onUpdateRoutingTags: (tags: RoutingTags) => void;
   onSelectTone: (toneId: string) => void;
   onLockTone: () => void;
@@ -48,6 +63,11 @@ export function PrepGateWorkspace({
   cartridge,
   publishedCartridges,
   onInsertOrSwapCartridge,
+  onUpdateSynopsis,
+  onRunAIPrep,
+  isAIPrepRunning,
+  aiPrepError,
+  onApplyAIPrep,
   onUpdateRoutingTags,
   onSelectTone,
   onLockTone,
@@ -75,6 +95,14 @@ export function PrepGateWorkspace({
   );
   const [swapReason, setSwapReason] = useState('');
   const [swapError, setSwapError] = useState('');
+
+  // AI Prep Analysis State (Proposal-Only)
+  const [aiDirective, setAiDirective] = useState('');
+  const [aiProposal, setAiProposal] = useState<AIPrepProposal | null>(null);
+  const [applyRouting, setApplyRouting] = useState(true);
+  const [applyConstitution, setApplyConstitution] = useState(true);
+  const [applyProfiles, setApplyProfiles] = useState(true);
+  const [applyAssets, setApplyAssets] = useState(true);
 
   const [newDecTopic, setNewDecTopic] = useState('');
   const [newDecContent, setNewDecContent] = useState('');
@@ -235,6 +263,214 @@ export function PrepGateWorkspace({
             </div>
           </div>
         </div>
+      </section>
+
+      {/* 1.5 AI-Driven Prep One-Click Structured Analysis (Proposal-Only) */}
+      <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[14px] font-semibold text-zinc-900 flex items-center gap-1.5">
+              <Sparkles className="w-4 h-4 text-[#C2410C]" />
+              AI 筹备一键解析（从原始剧情自动转译路由、宪法、人物档案与资产草案）
+            </h2>
+            <p className="text-[12px] text-zinc-500 mt-0.5">
+              严格基于下方你喂入的原始剧情/Brief 转译提取，绝不无中生有；所有产出均以提案形式展示，勾选确认后才落盘。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isAIPrepRunning || !project.synopsis.trim()}
+            onClick={async () => {
+              const res = await onRunAIPrep(aiDirective);
+              if (res) {
+                setAiProposal(res);
+                setApplyRouting(Boolean(cartridge && !project.selectedToneLocked));
+                setApplyConstitution(!project.visualConstitution.locked);
+                setApplyProfiles(res.characterProfiles.length > 0);
+                setApplyAssets(res.assetsDraft.length > 0);
+              }
+            }}
+            className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-md bg-zinc-900 text-white text-[12px] font-medium hover:bg-zinc-800 disabled:opacity-50 shrink-0"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+            {isAIPrepRunning ? 'AI 筹备解析中…' : '运行 AI 筹备解析'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+          <div className="lg:col-span-8">
+            <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+              喂入原始内容（原始剧情梗概 / 品牌 Brief · 筹备期唯一事实源）
+            </label>
+            <textarea
+              rows={3}
+              value={project.synopsis}
+              onChange={(e) => onUpdateSynopsis(e.target.value)}
+              placeholder="粘贴你的原始剧情、故事梗概或品牌需求 Brief…"
+              className="w-full p-2.5 text-[12px] border border-zinc-200 rounded-md focus:outline-none focus:border-zinc-400 leading-relaxed"
+            />
+          </div>
+          <div className="lg:col-span-4">
+            <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+              导演补充倾向（可选）
+            </label>
+            <textarea
+              rows={3}
+              value={aiDirective}
+              onChange={(e) => setAiDirective(e.target.value)}
+              placeholder="例如：偏写实低饱和冷峻影调，减少角色数量，突出核心道具特写…"
+              className="w-full p-2.5 text-[12px] border border-zinc-200 rounded-md focus:outline-none focus:border-zinc-400 leading-relaxed"
+            />
+          </div>
+        </div>
+
+        {aiPrepError && (
+          <div className="bg-red-50 border border-red-200 rounded-md px-3.5 py-2.5 text-[12px] text-red-800 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+            <span>{aiPrepError}</span>
+          </div>
+        )}
+
+        {aiProposal && (
+          <div className="border border-zinc-200 rounded-lg p-4 bg-zinc-50/70 space-y-3 text-[12px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-200">
+              <div className="font-semibold text-zinc-900">
+                AI 筹备结构化提案（模型：{aiProposal.model}）
+              </div>
+              <button
+                type="button"
+                onClick={() => setAiProposal(null)}
+                className="text-zinc-500 hover:text-zinc-900 text-[11px]"
+              >
+                收起提案
+              </button>
+            </div>
+            <p className="text-zinc-700">{aiProposal.summary}</p>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {aiProposal.routingRecommendation && cartridge && (
+                <label className="flex items-start gap-2 p-3 bg-white border border-zinc-200 rounded-md cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyRouting}
+                    disabled={project.selectedToneLocked}
+                    onChange={(e) => setApplyRouting(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-zinc-900">
+                      四维路由推荐
+                      {project.selectedToneLocked ? '（定调已锁定，需先解冻）' : ''}
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-600">
+                      {aiProposal.routingRecommendation.genrePrimary} ·{' '}
+                      {aiProposal.routingRecommendation.emotionPrimary} ·{' '}
+                      {aiProposal.routingRecommendation.formatPrimary}
+                    </div>
+                    <div className="text-[11px] text-zinc-500">
+                      {aiProposal.routingRecommendation.rationale}
+                    </div>
+                  </div>
+                </label>
+              )}
+
+              {aiProposal.visualConstitutionDraft && (
+                <label className="flex items-start gap-2 p-3 bg-white border border-zinc-200 rounded-md cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyConstitution}
+                    disabled={project.visualConstitution.locked}
+                    onChange={(e) => setApplyConstitution(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-zinc-900">
+                      视觉宪法初稿与项目扩展字段
+                      {project.visualConstitution.locked ? '（宪法已锁定，需先解冻）' : ''}
+                    </div>
+                    <div className="text-[11px] text-zinc-600">
+                      光比 {aiProposal.visualConstitutionDraft.lightingRatio || '-'} · 色温{' '}
+                      {aiProposal.visualConstitutionDraft.colorTempSpec || '-'} · 焦段{' '}
+                      {aiProposal.visualConstitutionDraft.focalLengthSpec || '-'}
+                    </div>
+                    <div className="text-[11px] text-zinc-500 line-clamp-2">
+                      {aiProposal.visualConstitutionDraft.colorScript}
+                    </div>
+                  </div>
+                </label>
+              )}
+
+              <label className="flex items-start gap-2 p-3 bg-white border border-zinc-200 rounded-md cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={applyProfiles}
+                  disabled={aiProposal.characterProfiles.length === 0}
+                  onChange={(e) => setApplyProfiles(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-zinc-900">
+                    提取的人物档案（{aiProposal.characterProfiles.length} 位 · 附原文出处）
+                  </div>
+                  <div className="text-[11px] text-zinc-600">
+                    {aiProposal.characterProfiles.length > 0
+                      ? aiProposal.characterProfiles
+                          .map((p) => `${p.name}（${p.roleInStory || '待补定位'}）`)
+                          .join('、')
+                      : '原文未提取到明确人物档案'}
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2 p-3 bg-white border border-zinc-200 rounded-md cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={applyAssets}
+                  disabled={aiProposal.assetsDraft.length === 0}
+                  onChange={(e) => setApplyAssets(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-zinc-900">
+                    导入资产草案到资产库（{aiProposal.assetsDraft.length} 项 · 草案待定版）
+                  </div>
+                  <div className="text-[11px] text-zinc-600">
+                    {aiProposal.assetsDraft.length > 0
+                      ? aiProposal.assetsDraft
+                          .map((a) => `${a.code} ${a.name}`)
+                          .join('、')
+                      : '未检出新增资产草案'}
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            <div className="pt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAiProposal(null)}
+                className="h-8 px-3 rounded-md border border-zinc-200 bg-white text-zinc-700 text-[12px] hover:bg-zinc-50"
+              >
+                放弃提案
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onApplyAIPrep(aiProposal, {
+                    applyRouting,
+                    applyConstitution,
+                    applyProfiles,
+                    applyAssets,
+                  });
+                  setAiProposal(null);
+                }}
+                className="h-8 px-3.5 rounded-md bg-zinc-900 text-white text-[12px] font-medium hover:bg-zinc-800"
+              >
+                人工确认并应用勾选提案
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 2. 4-Pillar Greenlight Gate */}

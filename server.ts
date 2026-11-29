@@ -3,7 +3,15 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import {
+  callStructuredLlmJson,
+  fetchProviderModels,
+  getProvidersSummary,
+  InvalidAIConfigError,
+  MissingApiKeyError,
+  testProviderConnection,
+} from './server/llmGateway';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,18 +19,26 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
+function handleLlmRouteError(res: express.Response, err: unknown, label: string): void {
+  if (err instanceof MissingApiKeyError) {
+    res.status(503).json({
+      error: err.message,
+      code: err.code,
+      provider: err.provider,
+    });
+    return;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
+  if (err instanceof InvalidAIConfigError) {
+    res.status(400).json({
+      error: err.message,
+      code: err.code,
+    });
+    return;
+  }
+  const message = err instanceof Error ? err.message : `${label}失败`;
+  res.status(502).json({
+    error: `${label}遇到上游错误：${message}`,
+    code: 'UPSTREAM_ERROR',
   });
 }
 
@@ -31,28 +47,50 @@ async function startServer() {
   app.use(express.json({ limit: '4mb' }));
 
   app.get('/api/health', (_req, res) => {
-    const ai = getGeminiClient();
+    const providers = getProvidersSummary();
+    const gemini = providers.find((p) => p.id === 'gemini');
     res.json({
       ok: true,
-      aiConfigured: Boolean(ai),
-      model: 'gemini-4-hydrogen',
+      aiConfigured: providers.some((p) => p.configured),
+      model: gemini?.defaultModel ?? 'gemini-4-hydrogen',
+      providers: providers.map((p) => ({
+        id: p.id,
+        configured: p.configured,
+        defaultModel: p.defaultModel,
+      })),
     });
+  });
+
+  app.get('/api/ai/providers', (_req, res) => {
+    res.json({
+      providers: getProvidersSummary(),
+    });
+  });
+
+  app.post('/api/ai/models', async (req, res) => {
+    try {
+      const result = await fetchProviderModels(req.body?.aiConfig);
+      res.json(result);
+    } catch (err: unknown) {
+      handleLlmRouteError(res, err, '拉取模型列表');
+    }
+  });
+
+  app.post('/api/ai/test', async (req, res) => {
+    try {
+      const result = await testProviderConnection(req.body?.aiConfig);
+      res.json(result);
+    } catch (err: unknown) {
+      handleLlmRouteError(res, err, '模型连通性测试');
+    }
   });
 
   app.post('/api/skills/execute', async (req, res) => {
     try {
-      const { skillId, skillName, systemInstruction, contextPayload, userDirective } = req.body ?? {};
+      const { skillId, skillName, systemInstruction, contextPayload, userDirective, aiConfig } =
+        req.body ?? {};
       if (!skillId || !systemInstruction) {
         res.status(400).json({ error: '缺少必填参数 skillId 或 systemInstruction。' });
-        return;
-      }
-
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: '尚未配置 GEMINI_API_KEY，请在 Settings > Secrets 中配置后再运行云端 AI 推演，或使用本地规则引擎进行结构化推演。',
-          code: 'API_KEY_MISSING',
-        });
         return;
       }
 
@@ -64,101 +102,223 @@ async function startServer() {
         `请严格输出结构化中文 JSON 提案，不要包含任何 Markdown 代码块包裹。`,
       ].join('\n\n');
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const { provider, model, data: parsed } = await callStructuredLlmJson({
+        aiConfig,
+        systemInstruction: String(systemInstruction),
         contents: prompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: {
-                type: Type.STRING,
-                description: '本次 Skill 专业分析的核心结论（1-2句话）',
-              },
-              rationale: {
-                type: Type.STRING,
-                description: '导演/专业视角的详细依据与推理说明',
-              },
-              recommendations: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    detail: { type: Type.STRING },
-                    targetField: { type: Type.STRING },
-                    suggestedValue: { type: Type.STRING },
-                  },
+        featureLabel: '专家 Skill 推理',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: {
+              type: Type.STRING,
+              description: '本次 Skill 专业分析的核心结论（1-2句话）',
+            },
+            rationale: {
+              type: Type.STRING,
+              description: '导演/专业视角的详细依据与推理说明',
+            },
+            recommendations: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  detail: { type: Type.STRING },
+                  targetField: { type: Type.STRING },
+                  suggestedValue: { type: Type.STRING },
                 },
               },
-              continuityWarnings: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
+            },
+            continuityWarnings: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
             },
           },
         },
       });
 
-      const raw = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(raw);
       res.json({
         mode: 'gemini',
-        model: 'gemini-4-hydrogen',
+        provider,
+        model,
         skillId,
         result: parsed,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'AI Skill 调用失败';
-      res.status(502).json({
-        error: `AI Skill 调用遇到上游错误：${message}`,
-        code: 'UPSTREAM_ERROR',
-      });
+      handleLlmRouteError(res, err, 'AI Skill 调用');
     }
   });
 
   app.post('/api/qa/analyze', async (req, res) => {
     try {
-      const { projectSnapshot } = req.body ?? {};
+      const { projectSnapshot, aiConfig } = req.body ?? {};
       if (!projectSnapshot) {
         res.status(400).json({ error: '缺少 projectSnapshot 参数。' });
         return;
       }
 
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: '尚未配置 GEMINI_API_KEY，当前可使用内置确定性 QA 规则引擎完成 8 大维度检查。',
-          code: 'API_KEY_MISSING',
-        });
+      const { provider, model, data: parsed } = await callStructuredLlmJson({
+        aiConfig,
+        featureLabel: 'AI 深度连续性审查',
+        contents: `请作为资深电影场记与 AI 视频制作监制，审查以下项目数据的连续性、资产一致性、轴线视线逻辑和 Prompt 完整性，返回 2-5 条高价值、具体可执行的问题（勿重复显而易见的空值错误）：\n\n${JSON.stringify(projectSnapshot)}`,
+        systemInstruction:
+          '你是 AI Video Director Studio 的连续性与制作 QA 审查员。你只提出可供人类导演确认的审查意见，绝不静默修改数据。severity 仅可取 critical / warning / suggestion；targetType 仅可取 project / asset / scene / shot / prompt / memory / take。输出严格遵循 JSON schema。',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            issues: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  category: { type: Type.STRING },
+                  severity: { type: Type.STRING },
+                  title: { type: Type.STRING },
+                  targetType: { type: Type.STRING },
+                  targetId: { type: Type.STRING },
+                  targetLabel: { type: Type.STRING },
+                  fieldPath: { type: Type.STRING },
+                  evidence: { type: Type.STRING },
+                  suggestedFix: { type: Type.STRING },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      res.json({
+        mode: provider,
+        provider,
+        model,
+        issues: Array.isArray(parsed.issues) ? parsed.issues : [],
+      });
+    } catch (err: unknown) {
+      handleLlmRouteError(res, err, 'AI QA 审查');
+    }
+  });
+
+  // ---------- AI-Driven Structured Pipeline Generation (Proposal-Only, Strictly Grounded) ----------
+
+  app.post('/api/generate/prep', async (req, res) => {
+    try {
+      const {
+        projectTitle,
+        synopsis,
+        aspectRatio,
+        targetDurationSec,
+        userDirective,
+        cartridge,
+        existingAssets,
+        aiConfig,
+      } = req.body ?? {};
+      if (!synopsis || typeof synopsis !== 'string' || !synopsis.trim()) {
+        res.status(400).json({ error: '请先喂入原始剧情梗概或品牌 Brief，机器绝不无中生有编造内容。' });
         return;
       }
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `请作为资深电影场记与 AI 视频制作监制，审查以下项目数据的连续性、资产一致性、轴线视线逻辑和 Prompt 完整性，返回 2-4 条高价值问题（勿重复显而易见的空值错误）：\n\n${JSON.stringify(projectSnapshot)}`,
-        config: {
-          systemInstruction:
-            '你是 AI Video Director Studio 的连续性与制作 QA 审查员。你只提出可供人类导演确认的审查意见，绝不静默修改数据。输出严格遵循 JSON schema。',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              issues: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    category: { type: Type.STRING },
-                    severity: { type: Type.STRING },
-                    title: { type: Type.STRING },
-                    targetType: { type: Type.STRING },
-                    targetId: { type: Type.STRING },
-                    targetLabel: { type: Type.STRING },
-                    evidence: { type: Type.STRING },
-                    suggestedFix: { type: Type.STRING },
+      const systemInstruction = [
+        '你是 AI Video Director Studio 的筹备期总导演与制片架构师。',
+        '铁律 1（严禁无中生有）：所有人物档案、视觉宪法和资产草案必须严格从用户提供的 synopsis（原始剧情/Brief）中提取与影视化转译。原内容未提及的人物背景或性格缺项留空字符串，每条人物档案必须附带原文摘录 sourceQuote。',
+        '铁律 2（卡带路由匹配）：若提供了 cartridge.routing，则 routingRecommendation 的 genrePrimary / emotionPrimary / formatPrimary / constraintTags 必须严格从 cartridge.routing 声明的 value 中挑选，严禁自造不存在的标签值。',
+        '铁律 3（资产规范）：assetsDraft 的 type 仅可取 character / location / prop，code 按 CHR-01、LOC-01、PRP-01 编号；仅提取原文真实出现的核心主体、场景与关键道具，每项给出具体可落地的参考权威描述与结构化视觉属性。',
+        '铁律 4（卡带专属字段）：若 cartridge.schema.fields 中存在 level="project" 的字段，请在 projectExtensionsDraft 中按对应 key 生成提案值。',
+      ].join('\n');
+
+      const contents = [
+        `项目名称：${projectTitle || '未命名影片'}`,
+        `目标画幅：${aspectRatio || '16:9'} · 单集/成片目标时长：${targetDurationSec || 90} 秒`,
+        userDirective ? `导演额外指令：${userDirective}` : '',
+        `用户喂入原始内容（唯一事实源）：\n${synopsis}`,
+        cartridge
+          ? `当前挂载卡带规格（routing / schema / budget）：\n${JSON.stringify(cartridge)}`
+          : '当前为裸机模式（未插卡带），routingRecommendation 可留空字符串。',
+        existingAssets?.length
+          ? `项目已有资产（避免重复造相同资产）：\n${JSON.stringify(existingAssets)}`
+          : '',
+        '请输出严格符合 JSON schema 的中文筹备提案。',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const { provider, model, data: parsed } = await callStructuredLlmJson({
+        aiConfig,
+        featureLabel: 'AI 筹备一键解析',
+        contents,
+        systemInstruction,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            routingRecommendation: {
+              type: Type.OBJECT,
+              properties: {
+                genrePrimary: { type: Type.STRING },
+                emotionPrimary: { type: Type.STRING },
+                formatPrimary: { type: Type.STRING },
+                constraintTags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                rationale: { type: Type.STRING },
+              },
+            },
+            visualConstitutionDraft: {
+              type: Type.OBJECT,
+              properties: {
+                coreTheme: { type: Type.STRING },
+                toneAndPacing: { type: Type.STRING },
+                visualGrammar: { type: Type.STRING },
+                colorScript: { type: Type.STRING },
+                lightingRatio: { type: Type.STRING },
+                colorTempSpec: { type: Type.STRING },
+                focalLengthSpec: { type: Type.STRING },
+                lightingRules: { type: Type.STRING },
+                cameraRules: { type: Type.STRING },
+                continuityRules: { type: Type.STRING },
+              },
+            },
+            projectExtensionsDraft: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  key: { type: Type.STRING },
+                  value: { type: Type.STRING },
+                },
+              },
+            },
+            characterProfiles: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  roleInStory: { type: Type.STRING },
+                  motivation: { type: Type.STRING },
+                  visualAnchor: { type: Type.STRING },
+                  sourceQuote: { type: Type.STRING },
+                },
+              },
+            },
+            assetsDraft: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  code: { type: Type.STRING },
+                  name: { type: Type.STRING },
+                  type: { type: Type.STRING },
+                  summary: { type: Type.STRING },
+                  referenceAuthority: { type: Type.STRING },
+                  tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  attributes: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        key: { type: Type.STRING },
+                        value: { type: Type.STRING },
+                      },
+                    },
                   },
                 },
               },
@@ -167,37 +327,238 @@ async function startServer() {
         },
       });
 
-      const raw = (response.text ?? '{"issues":[]}').trim();
-      const parsed = JSON.parse(raw);
       res.json({
-        mode: 'gemini',
-        model: 'gemini-4-hydrogen',
-        issues: Array.isArray(parsed.issues) ? parsed.issues : [],
+        provider,
+        model,
+        createdAt: new Date().toISOString(),
+        proposal: parsed,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'AI QA 审查失败';
-      res.status(502).json({
-        error: `AI QA 审查遇到上游错误：${message}`,
-        code: 'UPSTREAM_ERROR',
+      handleLlmRouteError(res, err, 'AI 筹备解析');
+    }
+  });
+
+  app.post('/api/generate/scenes', async (req, res) => {
+    try {
+      const {
+        projectTitle,
+        episodeId,
+        episodeTitle,
+        inputScript,
+        visualConstitution,
+        routingSheet,
+        continuitySheet,
+        assets,
+        cartridge,
+        userDirective,
+        aiConfig,
+      } = req.body ?? {};
+      if (!inputScript || typeof inputScript !== 'string' || !inputScript.trim()) {
+        res.status(400).json({ error: '请先在本集输入剧情原文后再执行 AI 智能拆场。' });
+        return;
+      }
+
+      const systemInstruction = [
+        '你是 AI Video Director Studio 的分集剧本统筹与物理拆场专家。',
+        '铁律 1（严格忠于原文）：仅基于本集 inputScript 拆解物理场次（SC-01、SC-02…），严禁无中生有增加未出现的剧情事件或角色。',
+        '铁律 2（场次预算与资产绑定）：场次数量尽量落在卡带 budget.recommendedScenesMin ~ recommendedScenesMax 区间内。locationAssetId、referencedAssetIds 与 recommendedCastAssetIds 必须严格使用提供的 assets[].id，找不到匹配资产时留空字符串或省略。',
+        '铁律 3（时空与空间布局）：intExt 仅可取 内景 / 外景 / 内外景；spatialLayout 必须给出明确的左右参照物布局（便于下游建立 180° 轴线）；lightingNote 必须对齐 visualConstitution 与 routingSheet。',
+        '铁律 4（卡带分集扩展字段）：若 cartridge.schema.fields 存在 level="episode" 的字段，请在 episodeExtensionsDraft 中逐一生成对应 key 的值。',
+      ].join('\n');
+
+      const contents = [
+        `项目：${projectTitle || '未命名影片'} · 分集：${episodeId || 'EP-01'} ${episodeTitle || ''}`,
+        userDirective ? `统筹额外指令：${userDirective}` : '',
+        `本集喂入剧情原文：\n${inputScript}`,
+        `视觉宪法：${JSON.stringify(visualConstitution ?? {})}`,
+        `路由单裁决：${JSON.stringify(routingSheet ?? {})}`,
+        `本集《场记单》（跨集连续性记忆）：${JSON.stringify(continuitySheet ?? [])}`,
+        `项目已建档资产（务必引用准确 id）：${JSON.stringify(assets ?? [])}`,
+        cartridge ? `卡带预算与分集扩展字段：${JSON.stringify(cartridge)}` : '',
+        '请输出严格符合 JSON schema 的中文拆场提案。',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const { provider, model, data: parsed } = await callStructuredLlmJson({
+        aiConfig,
+        featureLabel: 'AI 智能拆场',
+        contents,
+        systemInstruction,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            recommendedCastAssetIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+            episodeExtensionsDraft: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  key: { type: Type.STRING },
+                  value: { type: Type.STRING },
+                },
+              },
+            },
+            scenes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING },
+                  title: { type: Type.STRING },
+                  locationAssetId: { type: Type.STRING },
+                  intExt: { type: Type.STRING },
+                  timeOfDay: { type: Type.STRING },
+                  weather: { type: Type.STRING },
+                  lightingNote: { type: Type.STRING },
+                  dramaticGoal: { type: Type.STRING },
+                  spatialLayout: { type: Type.STRING },
+                  scriptSegment: { type: Type.STRING },
+                  referencedAssetIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+              },
+            },
+          },
+        },
       });
+
+      res.json({
+        provider,
+        model,
+        createdAt: new Date().toISOString(),
+        proposal: {
+          episodeId: episodeId || 'EP-01',
+          ...parsed,
+        },
+      });
+    } catch (err: unknown) {
+      handleLlmRouteError(res, err, 'AI 智能拆场');
+    }
+  });
+
+  app.post('/api/generate/shots', async (req, res) => {
+    try {
+      const {
+        projectTitle,
+        aspectRatio,
+        episodeId,
+        scene,
+        visualConstitution,
+        routingSheet,
+        continuitySheet,
+        assets,
+        cartridge,
+        targetShotCount,
+        userDirective,
+        aiConfig,
+      } = req.body ?? {};
+      if (!scene || !scene.id) {
+        res.status(400).json({ error: '缺少目标场次 scene 数据，无法执行 AI 拆镜。' });
+        return;
+      }
+
+      const systemInstruction = [
+        '你是 AI Video Director Studio 的首席导演与分镜调度专家。',
+        '铁律 1（枚举严格合规）：',
+        '- shotScale 仅可取: EWS / WS / MS / MCU / CU / ECU',
+        '- cameraMovement 仅可取: 固定机位 / 缓慢推轨 / 缓慢拉轨 / 横摇 / 纵摇 / 手持跟拍 / 侧移跟拍 / 升降俯拍',
+        '- axisSide 仅可取: A侧（标准轴线内） / B侧（跨轴反转） / 中性轴线',
+        '- eyelineDirection 仅可取: 向画面右侧 / 向画面左侧 / 直视镜头 / 向下凝视 / 向上仰望',
+        '铁律 2（180° 轴线与空间连贯）：同场相邻镜头默认保持「A侧（标准轴线内）」或「中性轴线」，严禁无动机跳到 B 侧；出入点（inPoint / outPoint）与剪辑衔接（editTransition）须前后咬合。',
+        '铁律 3（单镜单运镜与约束维否决）：严格遵守 routingSheet.activeVetoes 与 visualConstitution；每镜 durationSec 控制在 3–8 秒之间；linkedAssetIds 必须使用提供的 assets[].id。',
+        '铁律 4（忠于本场剧本段落）：每个镜头动作（action）严格从 scene.scriptSegment 与 scene.dramaticGoal 拆解，不得捏造新人物。',
+      ].join('\n');
+
+      const contents = [
+        `项目：${projectTitle || '未命名影片'}（画幅 ${aspectRatio || '16:9'}） · 分集 ${episodeId || 'EP-01'}`,
+        `期望为本场生成的镜头数参考：${targetShotCount || 4} 镜（可按叙事节拍微调为 3–6 镜）`,
+        userDirective ? `导演调度指令：${userDirective}` : '',
+        `目标拆镜场次：\n${JSON.stringify(scene)}`,
+        `视觉宪法：${JSON.stringify(visualConstitution ?? {})}`,
+        `路由单裁决与否决约束：${JSON.stringify(routingSheet ?? {})}`,
+        `本集《场记单》连续性事实：${JSON.stringify(continuitySheet ?? [])}`,
+        `可用定版资产（linkedAssetIds 务必使用准确 id）：${JSON.stringify(assets ?? [])}`,
+        cartridge ? `卡带预算与导演方法：${JSON.stringify(cartridge)}` : '',
+        '请输出严格符合 JSON schema 的中文分镜表提案。',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const { provider, model, data: parsed } = await callStructuredLlmJson({
+        aiConfig,
+        featureLabel: 'AI 批量拆镜',
+        contents,
+        systemInstruction,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            shots: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  narrativeGroupId: { type: Type.STRING },
+                  narrativePurpose: { type: Type.STRING },
+                  shotScale: { type: Type.STRING },
+                  cameraPosition: { type: Type.STRING },
+                  cameraAngle: { type: Type.STRING },
+                  cameraMovement: { type: Type.STRING },
+                  composition: { type: Type.STRING },
+                  subjectPlacement: { type: Type.STRING },
+                  action: { type: Type.STRING },
+                  performance: { type: Type.STRING },
+                  emotion: { type: Type.STRING },
+                  spatialRelation: { type: Type.STRING },
+                  axisSide: { type: Type.STRING },
+                  eyelineDirection: { type: Type.STRING },
+                  lighting: { type: Type.STRING },
+                  colorPalette: { type: Type.STRING },
+                  visualStyle: { type: Type.STRING },
+                  inPoint: { type: Type.STRING },
+                  outPoint: { type: Type.STRING },
+                  durationSec: { type: Type.NUMBER },
+                  editTransition: { type: Type.STRING },
+                  continuityNotes: { type: Type.STRING },
+                  linkedAssetIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      res.json({
+        provider,
+        model,
+        createdAt: new Date().toISOString(),
+        proposal: {
+          episodeId: episodeId || 'EP-01',
+          sceneId: scene.id,
+          ...parsed,
+        },
+      });
+    } catch (err: unknown) {
+      handleLlmRouteError(res, err, 'AI 批量拆镜');
     }
   });
 
   app.post('/api/cartridges/assist', async (req, res) => {
     try {
-      const { mode, cartridge, userPrompt, activePiece, clarifyingAnswers, validationErrors, trialReport } =
-        req.body ?? {};
+      const {
+        mode,
+        cartridge,
+        userPrompt,
+        activePiece,
+        clarifyingAnswers,
+        validationErrors,
+        trialReport,
+        aiConfig,
+      } = req.body ?? {};
       if (!mode || !cartridge) {
         res.status(400).json({ error: '缺少必填参数 mode 或 cartridge。' });
-        return;
-      }
-
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: '尚未配置 GEMINI_API_KEY，当前可使用内置卡带规格引擎完成本地提案生成。',
-          code: 'API_KEY_MISSING',
-        });
         return;
       }
 
@@ -223,47 +584,45 @@ async function startServer() {
         .filter(Boolean)
         .join('\n\n');
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const { provider, model, data: parsed } = await callStructuredLlmJson({
+        aiConfig,
+        featureLabel: 'AI 制带助手',
         contents: prompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              budgetPendingCalibration: { type: Type.BOOLEAN },
-              clarifyingQuestions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    question: { type: Type.STRING },
-                    placeholder: { type: Type.STRING },
-                  },
-                },
-              },
-              mountPointGap: {
+        systemInstruction,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            budgetPendingCalibration: { type: Type.BOOLEAN },
+            clarifyingQuestions: {
+              type: Type.ARRAY,
+              items: {
                 type: Type.OBJECT,
                 properties: {
-                  requestedCapability: { type: Type.STRING },
-                  missingMountPoint: { type: Type.STRING },
-                  explanation: { type: Type.STRING },
+                  id: { type: Type.STRING },
+                  question: { type: Type.STRING },
+                  placeholder: { type: Type.STRING },
                 },
               },
-              changes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    piece: { type: Type.STRING },
-                    action: { type: Type.STRING },
-                    title: { type: Type.STRING },
-                    detail: { type: Type.STRING },
-                  },
+            },
+            mountPointGap: {
+              type: Type.OBJECT,
+              properties: {
+                requestedCapability: { type: Type.STRING },
+                missingMountPoint: { type: Type.STRING },
+                explanation: { type: Type.STRING },
+              },
+            },
+            changes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING },
+                  piece: { type: Type.STRING },
+                  action: { type: Type.STRING },
+                  title: { type: Type.STRING },
+                  detail: { type: Type.STRING },
                 },
               },
             },
@@ -271,20 +630,15 @@ async function startServer() {
         },
       });
 
-      const raw = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(raw);
       res.json({
         mode,
         source: 'gemini',
-        model: 'gemini-4-hydrogen',
+        provider,
+        model,
         result: parsed,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'AI 制带助手调用失败';
-      res.status(502).json({
-        error: `AI 制带助手遇到上游错误：${message}`,
-        code: 'UPSTREAM_ERROR',
-      });
+      handleLlmRouteError(res, err, 'AI 制带助手');
     }
   });
 

@@ -1,6 +1,22 @@
 import React, { useState } from 'react';
-import { Plus, CheckCircle2, AlertTriangle, Trash2, ArrowRight, Flag } from 'lucide-react';
-import type { Episode, Project, Scene, SkillCartridge, WorkspaceView } from '../types/studio';
+import {
+  Plus,
+  CheckCircle2,
+  AlertTriangle,
+  Trash2,
+  ArrowRight,
+  Flag,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type {
+  AISceneBreakdownProposal,
+  Episode,
+  Project,
+  Scene,
+  SkillCartridge,
+  WorkspaceView,
+} from '../types/studio';
 import { evaluateGreenlightGate } from '../machine/greenlightGate';
 import { assembleContinuitySheet } from '../machine/memoryEngine';
 
@@ -16,6 +32,16 @@ interface EpisodeScenesWorkspaceProps {
   onAddScene: (episodeId: string, scene: Scene) => void;
   onUpdateScene: (episodeId: string, sceneId: string, patch: Partial<Scene>) => void;
   onDeleteScene: (episodeId: string, sceneId: string) => void;
+  onRunAIScenes: (episodeId: string, directive?: string) => Promise<AISceneBreakdownProposal | null>;
+  isAIScenesRunning: boolean;
+  aiScenesError: string | null;
+  onApplyAIScenes: (
+    episodeId: string,
+    proposal: AISceneBreakdownProposal,
+    mode: 'append' | 'replace',
+    applyCast: boolean,
+    applyExtensions: boolean
+  ) => void;
   onNavigate: (view: WorkspaceView) => void;
 }
 
@@ -31,10 +57,29 @@ export function EpisodeScenesWorkspace({
   onAddScene,
   onUpdateScene,
   onDeleteScene,
+  onRunAIScenes,
+  isAIScenesRunning,
+  aiScenesError,
+  onApplyAIScenes,
   onNavigate,
 }: EpisodeScenesWorkspaceProps) {
   const [newEpTitle, setNewEpTitle] = useState('');
   const [selectedSceneId, setSelectedSceneId] = useState<string>(episode.scenes[0]?.id ?? '');
+  const [aiDirective, setAiDirective] = useState('');
+  const [aiProposal, setAiProposal] = useState<AISceneBreakdownProposal | null>(null);
+  const [applyMode, setApplyMode] = useState<'append' | 'replace'>('append');
+  const [applyCast, setApplyCast] = useState(true);
+  const [applyExtensions, setApplyExtensions] = useState(true);
+
+  const handleRunAI = async () => {
+    const result = await onRunAIScenes(episode.id, aiDirective);
+    if (result) {
+      setAiProposal(result);
+      setApplyMode(episode.scenes.length === 0 ? 'replace' : 'append');
+      setApplyCast(result.recommendedCastAssetIds.length > 0);
+      setApplyExtensions((result.episodeExtensionsDraft ?? []).length > 0);
+    }
+  };
 
   const gate = evaluateGreenlightGate(project);
   const sheet = assembleContinuitySheet(project, episode.id);
@@ -210,6 +255,158 @@ export function EpisodeScenesWorkspace({
                 onChange={(e) => onUpdateEpisode(episode.id, { inputScript: e.target.value })}
                 className="w-full p-2.5 text-[12px] border border-zinc-200 rounded-md leading-relaxed"
               />
+              {/* AI Scene Breakdown Action Bar */}
+              <div className="mt-2 flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={aiDirective}
+                  onChange={(e) => setAiDirective(e.target.value)}
+                  placeholder="可选拆场指令（例如：控制在 4 场内、突出雨夜与室内光影反差）"
+                  className="flex-1 h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md bg-zinc-50/50 focus:bg-white"
+                />
+                <button
+                  type="button"
+                  disabled={isAIScenesRunning || !episode.inputScript.trim()}
+                  onClick={handleRunAI}
+                  className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-[#C2410C] text-white rounded-md hover:bg-[#9A3412] disabled:opacity-40 shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {isAIScenesRunning ? 'AI 拆场解析中…' : 'AI 智能拆场'}
+                </button>
+              </div>
+
+              {aiScenesError && (
+                <div className="mt-2 p-2.5 rounded-md border border-red-200 bg-red-50 text-[12px] text-red-800 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{aiScenesError}</span>
+                </div>
+              )}
+
+              {aiProposal && aiProposal.episodeId === episode.id && (
+                <div className="mt-3 border border-zinc-300 bg-zinc-50/80 rounded-md p-3.5 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-[12px] font-semibold text-zinc-900">
+                        AI 分集拆场提案（共 {aiProposal.scenes.length} 场 · 待人工确认）
+                      </div>
+                      <div className="text-[11px] text-zinc-500 mt-0.5">
+                        模型：{aiProposal.model} · {aiProposal.summary}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAiProposal(null)}
+                      aria-label="关闭拆场提案"
+                      className="p-1 text-zinc-400 hover:text-zinc-700 rounded"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                    {aiProposal.scenes.map((sc, idx) => {
+                      const locName = project.assets.find((a) => a.id === sc.locationAssetId)?.name;
+                      return (
+                        <div
+                          key={`${sc.id}-${idx}`}
+                          className="bg-white border border-zinc-200 rounded p-2.5 text-[11px] space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-zinc-900">
+                              <span className="font-mono text-zinc-500 mr-1.5">{sc.id}</span>
+                              {sc.title}
+                            </span>
+                            <span className="font-mono text-zinc-500 shrink-0">
+                              {sc.intExt} · {sc.timeOfDay} · {sc.weather}
+                            </span>
+                          </div>
+                          {sc.dramaticGoal && (
+                            <div className="text-zinc-600">推进目标：{sc.dramaticGoal}</div>
+                          )}
+                          <div className="text-zinc-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                            <span>空间布局：{sc.spatialLayout || '待细化'}</span>
+                            {locName && <span>匹配场景资产：{locName}</span>}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {(aiProposal.episodeExtensionsDraft ?? []).length > 0 && (
+                    <div className="bg-white border border-zinc-200 rounded p-2.5 text-[11px] space-y-1">
+                      <div className="font-medium text-zinc-800">卡带专属分集字段提案</div>
+                      {(aiProposal.episodeExtensionsDraft ?? []).map((ext) => (
+                        <div key={ext.key} className="text-zinc-600">
+                          <span className="font-mono text-zinc-500">{ext.key}</span>：{ext.value}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-zinc-200 space-y-2 text-[11px] text-zinc-700">
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="ai-scene-apply-mode"
+                          checked={applyMode === 'append'}
+                          onChange={() => setApplyMode('append')}
+                        />
+                        追加到现有场次后（当前 {episode.scenes.length} 场）
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="ai-scene-apply-mode"
+                          checked={applyMode === 'replace'}
+                          onChange={() => setApplyMode('replace')}
+                        />
+                        替换本集场次表
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={applyCast}
+                          disabled={aiProposal.recommendedCastAssetIds.length === 0}
+                          onChange={(e) => setApplyCast(e.target.checked)}
+                        />
+                        写入建议出场表（{aiProposal.recommendedCastAssetIds.length} 项，不自动锁定确认）
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={applyExtensions}
+                          disabled={(aiProposal.episodeExtensionsDraft ?? []).length === 0}
+                          onChange={(e) => setApplyExtensions(e.target.checked)}
+                        />
+                        写入分集专属字段（{(aiProposal.episodeExtensionsDraft ?? []).length} 项）
+                      </label>
+                    </div>
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setAiProposal(null)}
+                        className="h-8 px-3 rounded-md border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50"
+                      >
+                        暂不应用
+                      </button>
+                      <button
+                        type="button"
+                        disabled={aiProposal.scenes.length === 0}
+                        onClick={() => {
+                          onApplyAIScenes(episode.id, aiProposal, applyMode, applyCast, applyExtensions);
+                          setAiProposal(null);
+                        }}
+                        className="h-8 px-3.5 rounded-md bg-zinc-900 text-white font-medium hover:bg-zinc-800 disabled:opacity-40"
+                      >
+                        人工确认并应用拆场提案
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Dynamic Cartridge Episode Fields */}

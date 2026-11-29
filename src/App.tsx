@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type {
+  AIModelConfig,
+  AIPrepProposal,
+  AISceneBreakdownProposal,
+  AIShotStoryboardProposal,
   Asset,
+  CharacterProfile,
   Episode,
   MemoryProposal,
   MountPointGapReport,
@@ -61,6 +66,13 @@ import {
   exportProjectJSON,
   parseAndMigrateProjectJSON,
 } from './machine/exportEngine';
+import {
+  DEFAULT_AI_MODEL_CONFIG,
+  requestAIContinuityQA,
+  requestAIPrepProposal,
+  requestAISceneBreakdown,
+  requestAIShotStoryboard,
+} from './machine/aiGeneratorClient';
 
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
@@ -82,6 +94,33 @@ const STORAGE_KEY_PROJECTS = 'ai_video_director_studio_v1_1_projects';
 const STORAGE_KEY_EXPERT_OVERRIDES = 'ai_video_director_studio_v1_1_expert_overrides';
 const STORAGE_KEY_USER_POUCH = 'ai_video_director_studio_v1_3_user_pouch';
 const STORAGE_KEY_MOUNT_GAPS = 'ai_video_director_studio_v1_3_mount_gaps';
+const STORAGE_KEY_AI_MODEL = 'ai_video_director_studio_v1_3_ai_model';
+
+function loadAIModelConfig(): AIModelConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_AI_MODEL);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AIModelConfig>;
+      if (
+        (parsed.provider === 'gemini' ||
+          parsed.provider === 'openai' ||
+          parsed.provider === 'anthropic') &&
+        typeof parsed.model === 'string'
+      ) {
+        const baseUrl =
+          parsed.provider !== 'gemini' && typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim()
+            ? parsed.baseUrl.trim()
+            : undefined;
+        return baseUrl
+          ? { provider: parsed.provider, model: parsed.model, baseUrl }
+          : { provider: parsed.provider, model: parsed.model };
+      }
+    }
+  } catch {
+    // Fallback to default
+  }
+  return DEFAULT_AI_MODEL_CONFIG;
+}
 
 type ExpertOverridesByCartridge = Record<string, Record<string, ExpertMethodOverride>>;
 
@@ -186,6 +225,15 @@ export default function App() {
   );
   const [activeProposal, setActiveProposal] = useState<SkillProposal | null>(null);
   const [isSkillRunning, setIsSkillRunning] = useState(false);
+  const [isAIPrepRunning, setIsAIPrepRunning] = useState(false);
+  const [aiPrepError, setAiPrepError] = useState<string | null>(null);
+  const [isAIScenesRunning, setIsAIScenesRunning] = useState(false);
+  const [aiScenesError, setAiScenesError] = useState<string | null>(null);
+  const [isAIShotsRunning, setIsAIShotsRunning] = useState(false);
+  const [aiShotsError, setAiShotsError] = useState<string | null>(null);
+  const [isAIQARunning, setIsAIQARunning] = useState(false);
+  const [aiQAError, setAiQAError] = useState<string | null>(null);
+  const [aiModelConfig, setAiModelConfig] = useState<AIModelConfig>(() => loadAIModelConfig());
   const [toast, setToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -219,6 +267,21 @@ export default function App() {
       // Ignore quota errors
     }
   }, [expertOverrides]);
+
+  useEffect(() => {
+    try {
+      const persisted: Pick<AIModelConfig, 'provider' | 'model' | 'baseUrl'> = {
+        provider: aiModelConfig.provider,
+        model: aiModelConfig.model,
+        ...(aiModelConfig.provider !== 'gemini' && aiModelConfig.baseUrl?.trim()
+          ? { baseUrl: aiModelConfig.baseUrl.trim() }
+          : {}),
+      };
+      localStorage.setItem(STORAGE_KEY_AI_MODEL, JSON.stringify(persisted));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [aiModelConfig.provider, aiModelConfig.model, aiModelConfig.baseUrl]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -271,6 +334,13 @@ export default function App() {
       activeEpisode?.shots[0],
     [activeEpisode, selectedShotId]
   );
+
+  useEffect(() => {
+    setAiPrepError(null);
+    setAiScenesError(null);
+    setAiShotsError(null);
+    setAiQAError(null);
+  }, [activeProject.id, activeProject.activeEpisodeId]);
 
   const mutateActiveProject = (updater: (proj: Project) => Project, runQAAfter = false) => {
     setProjects((prev) =>
@@ -916,6 +986,7 @@ export default function App() {
           systemInstruction,
           contextPayload: payload,
           userDirective: `请基于投影字段 (${projectedKeys.join(', ')}) 输出可执行的结构化中文提案，目标字段仅限白名单：${expert.writableFields.join(', ')}。`,
+          aiConfig: aiModelConfig,
         }),
       });
       if (resp.ok) {
@@ -965,6 +1036,478 @@ export default function App() {
     showToast(
       `白名单应用完成：写入 ${report.appliedCount} 条，跳过 ${report.skippedCount} 条（详见审计记录）。`
     );
+  };
+
+  // ---------- AI-Driven Structured Generation (Prep / Scenes / Shots / Cloud QA) ----------
+  const handleUpdateSynopsis = (synopsis: string) => {
+    mutateActiveProject((p) => ({
+      ...p,
+      synopsis,
+      story: { ...p.story, synopsis, logline: synopsis },
+      updatedAt: new Date().toISOString(),
+    }));
+  };
+
+  const handleRunAIPrep = async (directive?: string): Promise<AIPrepProposal | null> => {
+    setIsAIPrepRunning(true);
+    setAiPrepError(null);
+    try {
+      const proposal = await requestAIPrepProposal({
+        project: activeProject,
+        cartridge: activeCartridge,
+        userDirective: directive,
+        aiConfig: aiModelConfig,
+      });
+      showToast(
+        `AI 筹备解析完成（${proposal.characterProfiles.length} 个人物档案，${proposal.assetsDraft.length} 项草案资产），请核对勾选后应用。`
+      );
+      return proposal;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI 筹备解析失败';
+      setAiPrepError(msg);
+      return null;
+    } finally {
+      setIsAIPrepRunning(false);
+    }
+  };
+
+  const handleApplyAIPrep = (
+    proposal: AIPrepProposal,
+    options: {
+      applyRouting: boolean;
+      applyConstitution: boolean;
+      applyProfiles: boolean;
+      applyAssets: boolean;
+    }
+  ) => {
+    const now = new Date().toISOString();
+    let appliedParts: string[] = [];
+
+    mutateActiveProject((p) => {
+      let next = { ...p, updatedAt: now };
+
+      if (
+        options.applyRouting &&
+        proposal.routingRecommendation &&
+        activeCartridge &&
+        !p.selectedToneLocked
+      ) {
+        const rec = proposal.routingRecommendation;
+        const genreValid = activeCartridge.routing.genreDim.some((d) => d.value === rec.genrePrimary);
+        const emoValid = activeCartridge.routing.emotionDim.some(
+          (d) => d.value === rec.emotionPrimary
+        );
+        const fmtValid = activeCartridge.routing.formatDim.some((d) => d.value === rec.formatPrimary);
+        const validConstraints = new Set(activeCartridge.routing.constraintDim.map((d) => d.value));
+
+        const nextTags: RoutingTags = {
+          genrePrimary: genreValid ? rec.genrePrimary : p.routingTags.genrePrimary,
+          emotionPrimary: emoValid ? rec.emotionPrimary : p.routingTags.emotionPrimary,
+          formatPrimary: fmtValid ? rec.formatPrimary : p.routingTags.formatPrimary,
+          constraintTags: rec.constraintTags.filter((c) => validConstraints.has(c)),
+          confidence: 'high',
+          userConfirmed: true,
+        };
+        const nextSheet = synthesizeRoutingSheet(nextTags, activeCartridge);
+        const nextToneOptions = buildToneProposalsFromRouting(
+          nextSheet,
+          activeCartridge,
+          p.targetDurationSec
+        );
+        next = {
+          ...next,
+          routingTags: nextTags,
+          routingSheet: nextSheet,
+          toneOptions: nextToneOptions,
+          selectedToneId: nextToneOptions[0]?.id ?? p.selectedToneId,
+        };
+        appliedParts.push('四维路由推荐');
+      }
+
+      if (options.applyConstitution && !p.visualConstitution.locked) {
+        const draft = proposal.visualConstitutionDraft;
+        if (draft) {
+          next = {
+            ...next,
+            visualConstitution: {
+              ...next.visualConstitution,
+              coreTheme: draft.coreTheme || next.visualConstitution.coreTheme,
+              toneAndPacing: draft.toneAndPacing || next.visualConstitution.toneAndPacing,
+              visualGrammar: draft.visualGrammar || next.visualConstitution.visualGrammar,
+              colorScript: draft.colorScript || next.visualConstitution.colorScript,
+              lightingRatio: draft.lightingRatio || next.visualConstitution.lightingRatio,
+              colorTempSpec: draft.colorTempSpec || next.visualConstitution.colorTempSpec,
+              focalLengthSpec: draft.focalLengthSpec || next.visualConstitution.focalLengthSpec,
+              lightingRules: draft.lightingRules || next.visualConstitution.lightingRules,
+              cameraRules: draft.cameraRules || next.visualConstitution.cameraRules,
+              continuityRules: draft.continuityRules || next.visualConstitution.continuityRules,
+            },
+          };
+        }
+        const projExtDrafts = proposal.projectExtensionsDraft ?? [];
+        if (projExtDrafts.length > 0) {
+          const nextExt = { ...next.typeExtensions };
+          for (const kv of projExtDrafts) {
+            nextExt[kv.key] = kv.value;
+          }
+          next = { ...next, typeExtensions: nextExt };
+        }
+        appliedParts.push('视觉宪法与项目字段');
+      }
+
+      if (options.applyProfiles && proposal.characterProfiles.length > 0) {
+        const existingMap = new Map(
+          next.characterProfiles.map((prof) => [prof.name.trim().toLowerCase(), prof])
+        );
+        const mergedProfiles: CharacterProfile[] = [...next.characterProfiles];
+        proposal.characterProfiles.forEach((draft, idx) => {
+          const key = draft.name.trim().toLowerCase();
+          const prev = existingMap.get(key);
+          if (prev) {
+            const idxInArr = mergedProfiles.findIndex((item) => item.id === prev.id);
+            if (idxInArr >= 0) {
+              mergedProfiles[idxInArr] = {
+                ...prev,
+                roleSummary: draft.roleInStory || prev.roleSummary,
+                motivationFromScript: draft.motivation || prev.motivationFromScript,
+                visualAnchorFromScript: draft.visualAnchor || prev.visualAnchorFromScript,
+                sourceQuote: draft.sourceQuote || prev.sourceQuote,
+              };
+            }
+          } else {
+            mergedProfiles.push({
+              id: `prof-${Date.now().toString(36)}-${idx}`,
+              name: draft.name,
+              roleSummary: draft.roleInStory,
+              motivationFromScript: draft.motivation,
+              visualAnchorFromScript: draft.visualAnchor,
+              sourceQuote: draft.sourceQuote,
+            });
+          }
+        });
+        next = { ...next, characterProfiles: mergedProfiles };
+        appliedParts.push(`${proposal.characterProfiles.length} 个人物档案`);
+      }
+
+      if (options.applyAssets && proposal.assetsDraft.length > 0) {
+        const existingNames = new Set(next.assets.map((a) => a.name.trim().toLowerCase()));
+        const addedAssets: Asset[] = [];
+        proposal.assetsDraft.forEach((draft, idx) => {
+          if (existingNames.has(draft.name.trim().toLowerCase())) return;
+          existingNames.add(draft.name.trim().toLowerCase());
+          const attrRecord: Record<string, string> = {};
+          for (const kv of draft.attributes) {
+            attrRecord[kv.key] = kv.value;
+          }
+          addedAssets.push({
+            id: `ast-${Date.now().toString(36)}-${idx}`,
+            code: draft.code,
+            name: draft.name,
+            type: draft.type,
+            status: '草稿',
+            humanConfirmed: false,
+            version: 1,
+            summary: draft.summary,
+            referenceAuthority: draft.referenceAuthority,
+            tags: draft.tags,
+            attributes: attrRecord,
+            attachments: [],
+            updatedAt: now,
+          });
+        });
+        next = { ...next, assets: [...next.assets, ...addedAssets] };
+        appliedParts.push(`${addedAssets.length} 项草案资产`);
+      }
+
+      next.activityLog = [
+        {
+          id: `act-${Date.now().toString(36)}`,
+          timestamp: now,
+          actor: '创作者',
+          category: 'project',
+          summary: `人工确认并应用 AI 筹备解析提案（${appliedParts.join('、') || '无变更'}）。`,
+        },
+        ...next.activityLog,
+      ];
+      return next;
+    }, true);
+
+    showToast(
+      `已人工确认并写入筹备提案（${appliedParts.join('、') || '已完成核对'}），草案资产可前往资产库定版。`
+    );
+  };
+
+  const handleRunAIScenes = async (
+    episodeId: string,
+    directive?: string
+  ): Promise<AISceneBreakdownProposal | null> => {
+    const ep = activeProject.episodes.find((e) => e.id === episodeId);
+    if (!ep) return null;
+    setIsAIScenesRunning(true);
+    setAiScenesError(null);
+    try {
+      const proposal = await requestAISceneBreakdown({
+        project: activeProject,
+        episode: ep,
+        cartridge: activeCartridge,
+        userDirective: directive,
+        aiConfig: aiModelConfig,
+      });
+      showToast(`AI 已从 ${episodeId} 原文拆解出 ${proposal.scenes.length} 个物理场次，请人工确认后写入。`);
+      return proposal;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI 智能拆场失败';
+      setAiScenesError(msg);
+      return null;
+    } finally {
+      setIsAIScenesRunning(false);
+    }
+  };
+
+  const handleApplyAIScenes = (
+    episodeId: string,
+    proposal: AISceneBreakdownProposal,
+    mode: 'append' | 'replace',
+    applyCast: boolean,
+    applyExtensions: boolean
+  ) => {
+    const now = new Date().toISOString();
+    mutateActiveProject((p) => {
+      return {
+        ...p,
+        updatedAt: now,
+        episodes: p.episodes.map((ep) => {
+          if (ep.id !== episodeId) return ep;
+          const baseOrder = mode === 'append' ? ep.scenes.length : 0;
+          const usedIds = new Set(mode === 'append' ? ep.scenes.map((s) => s.id) : []);
+          const builtScenes: Scene[] = proposal.scenes.map((draft, idx) => {
+            const order = baseOrder + idx + 1;
+            let sceneId = `SC-${String(order).padStart(2, '0')}`;
+            let bump = order;
+            while (usedIds.has(sceneId)) {
+              bump += 1;
+              sceneId = `SC-${String(bump).padStart(2, '0')}`;
+            }
+            usedIds.add(sceneId);
+            return {
+              id: sceneId,
+              order,
+              title: draft.title,
+              locationAssetId: draft.locationAssetId,
+              intExt: draft.intExt,
+              timeOfDay: draft.timeOfDay,
+              weather: draft.weather,
+              lightingNote: draft.lightingNote,
+              dramaticGoal: draft.dramaticGoal,
+              spatialLayout: draft.spatialLayout,
+              scriptSegment: draft.scriptSegment,
+              referencedAssetIds: draft.referencedAssetIds,
+            };
+          });
+
+          const nextExt = { ...ep.typeExtensions };
+          if (applyExtensions) {
+            for (const kv of proposal.episodeExtensionsDraft ?? []) {
+              nextExt[kv.key] = kv.value;
+            }
+          }
+
+          const nextCast =
+            applyCast && proposal.recommendedCastAssetIds.length > 0
+              ? Array.from(new Set([...ep.castAssetIds, ...proposal.recommendedCastAssetIds]))
+              : ep.castAssetIds;
+
+          return {
+            ...ep,
+            scenes: mode === 'append' ? [...ep.scenes, ...builtScenes] : builtScenes,
+            castAssetIds: nextCast,
+            castConfirmed: applyCast ? false : ep.castConfirmed,
+            typeExtensions: nextExt,
+          };
+        }),
+        activityLog: [
+          {
+            id: `act-${Date.now().toString(36)}`,
+            timestamp: now,
+            actor: '创作者',
+            category: 'project',
+            summary: `人工确认并${mode === 'append' ? '追加' : '替换'}了 ${episodeId} 的 ${proposal.scenes.length} 个 AI 拆场提案。`,
+          },
+          ...p.activityLog,
+        ],
+      };
+    }, true);
+    showToast(`已人工确认并写入 ${proposal.scenes.length} 个物理场次到 ${episodeId}。`);
+  };
+
+  const handleRunAIShots = async (
+    episodeId: string,
+    sceneId: string,
+    targetShotCount: number,
+    directive?: string
+  ): Promise<AIShotStoryboardProposal | null> => {
+    const ep = activeProject.episodes.find((e) => e.id === episodeId);
+    const sc = ep?.scenes.find((s) => s.id === sceneId);
+    if (!ep || !sc) return null;
+    setIsAIShotsRunning(true);
+    setAiShotsError(null);
+    try {
+      const proposal = await requestAIShotStoryboard({
+        project: activeProject,
+        episode: ep,
+        scene: sc,
+        cartridge: activeCartridge,
+        targetShotCount,
+        userDirective: directive,
+        aiConfig: aiModelConfig,
+      });
+      showToast(`AI 已为 ${sceneId} 生成 ${proposal.shots.length} 镜分镜提案，请勾选后确认写入。`);
+      return proposal;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI 批量拆镜失败';
+      setAiShotsError(msg);
+      return null;
+    } finally {
+      setIsAIShotsRunning(false);
+    }
+  };
+
+  const handleApplyAIShots = (
+    episodeId: string,
+    sceneId: string,
+    proposal: AIShotStoryboardProposal,
+    selectedIndices: number[]
+  ) => {
+    const selectedSet = new Set(selectedIndices);
+    const picked = proposal.shots.filter((_, idx) => selectedSet.has(idx));
+    if (picked.length === 0) return;
+
+    const now = new Date().toISOString();
+    const scNum = sceneId.replace(/\D/g, '') || '01';
+    let firstNewShotId = '';
+
+    mutateActiveProject((p) => {
+      const targetEp = p.episodes.find((e) => e.id === episodeId);
+      if (!targetEp) return p;
+
+      const baseOrder = targetEp.shots.length;
+      const newShots: Shot[] = picked.map((draft, idx) => {
+        const order = baseOrder + idx + 1;
+        const shotId = `sh-${Date.now().toString(36)}-${idx}`;
+        if (idx === 0) firstNewShotId = shotId;
+        const baseShot: Shot = {
+          id: shotId,
+          code: `S${scNum.padStart(2, '0')}-SH${String(order).padStart(2, '0')}`,
+          sceneId,
+          order,
+          title: draft.title,
+          narrativeGroupId: draft.narrativeGroupId,
+          narrativePurpose: draft.narrativePurpose,
+          shotScale: draft.shotScale,
+          cameraPosition: draft.cameraPosition,
+          cameraAngle: draft.cameraAngle,
+          cameraMovement: draft.cameraMovement,
+          composition: draft.composition,
+          subjectPlacement: draft.subjectPlacement,
+          action: draft.action,
+          performance: draft.performance,
+          emotion: draft.emotion,
+          spatialRelation: draft.spatialRelation,
+          axisSide: draft.axisSide,
+          eyelineDirection: draft.eyelineDirection,
+          lighting: draft.lighting,
+          colorPalette: draft.colorPalette,
+          visualStyle: draft.visualStyle,
+          inPoint: draft.inPoint,
+          outPoint: draft.outPoint,
+          durationSec: draft.durationSec,
+          editTransition: draft.editTransition,
+          continuityNotes: draft.continuityNotes,
+          linkedAssetIds: draft.linkedAssetIds,
+          status: '规划中',
+          blocking: {
+            cameraX: 50,
+            cameraY: draft.axisSide.includes('B侧') ? 22 : 76,
+            subjectX: 50,
+            subjectY: 44,
+            axisAngleDeg: 0,
+          },
+          promptVersions: [],
+          activePromptVersion: 1,
+        };
+        const compiled = compileShotPrompt(p, targetEp, baseShot, activeCartridge);
+        return {
+          ...baseShot,
+          promptVersions: [
+            {
+              id: `pv-${shotId}-v1`,
+              version: 1,
+              createdAt: now,
+              author: '确定性编译器',
+              note: 'AI 拆镜提案经人工确认写入后自动初始编译',
+              sourceHash: compiled.sourceHash,
+              isManualOverride: false,
+              masterPrompt: compiled.masterPrompt,
+              negativeConstraints: compiled.negativeConstraints,
+              continuityConstraints: compiled.continuityConstraints,
+            },
+          ],
+        };
+      });
+
+      return {
+        ...p,
+        updatedAt: now,
+        episodes: p.episodes.map((e) =>
+          e.id === episodeId ? { ...e, shots: [...e.shots, ...newShots] } : e
+        ),
+        activityLog: [
+          {
+            id: `act-${Date.now().toString(36)}`,
+            timestamp: now,
+            actor: '创作者',
+            category: 'shot',
+            summary: `人工确认写入 ${episodeId} / ${sceneId} 的 ${newShots.length} 个 AI 分镜并自动完成初始成词编译。`,
+          },
+          ...p.activityLog,
+        ],
+      };
+    }, true);
+
+    if (firstNewShotId) {
+      setSelectedShotId(firstNewShotId);
+    }
+    showToast(`已写入 ${picked.length} 个新镜头至 ${sceneId}，并自动编译了初始提示词版本。`);
+  };
+
+  const handleRunAIQA = async () => {
+    setIsAIQARunning(true);
+    setAiQAError(null);
+    try {
+      const { issues, model } = await requestAIContinuityQA({
+        project: activeProject,
+        episode: activeEpisode,
+        aiConfig: aiModelConfig,
+      });
+      mutateActiveProject((p) => {
+        const deterministicIssues = p.qaIssues.filter((i) => i.ruleId !== 'ai-continuity-audit');
+        return {
+          ...p,
+          qaIssues: [...issues, ...deterministicIssues],
+          updatedAt: new Date().toISOString(),
+        };
+      }, false);
+      showToast(
+        issues.length > 0
+          ? `云端 AI（${model}）深度审查完成，共检出 ${issues.length} 条连续性与镜头建议。`
+          : `云端 AI（${model}）深度审查完成，当前未发现明显跨镜连续性冲突。`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI 深度连续性审查失败';
+      setAiQAError(msg);
+    } finally {
+      setIsAIQARunning(false);
+    }
   };
 
   // ---------- Cartridge Pouch CRUD & Exports ----------
@@ -1153,6 +1696,11 @@ export default function App() {
               cartridge={activeCartridge}
               publishedCartridges={publishedCartridges}
               onInsertOrSwapCartridge={handleInsertOrSwapCartridge}
+              onUpdateSynopsis={handleUpdateSynopsis}
+              onRunAIPrep={handleRunAIPrep}
+              isAIPrepRunning={isAIPrepRunning}
+              aiPrepError={aiPrepError}
+              onApplyAIPrep={handleApplyAIPrep}
               onUpdateRoutingTags={handleUpdateRoutingTags}
               onSelectTone={(toneId) =>
                 mutateActiveProject((p) => ({ ...p, selectedToneId: toneId }))
@@ -1341,6 +1889,10 @@ export default function App() {
                   true
                 )
               }
+              onRunAIScenes={handleRunAIScenes}
+              isAIScenesRunning={isAIScenesRunning}
+              aiScenesError={aiScenesError}
+              onApplyAIScenes={handleApplyAIScenes}
               onNavigate={setActiveView}
             />
           )}
@@ -1396,6 +1948,10 @@ export default function App() {
                 )
               }
               onReviewTake={handleReviewTake}
+              onRunAIShots={handleRunAIShots}
+              isAIShotsRunning={isAIShotsRunning}
+              aiShotsError={aiShotsError}
+              onApplyAIShots={handleApplyAIShots}
             />
           )}
 
@@ -1461,6 +2017,9 @@ export default function App() {
                 mutateActiveProject((p) => p, true);
                 showToast('全量三道防线 QA 校验已刷新。');
               }}
+              onRunAIQA={handleRunAIQA}
+              isAIQARunning={isAIQARunning}
+              aiQAError={aiQAError}
               onApplyFix={(issueId) => {
                 mutateActiveProject((p) => applyConfirmedQAFix(p, activeCartridge, issueId));
                 showToast('已人工确认并应用该项 QA 修复。');
@@ -1487,6 +2046,7 @@ export default function App() {
               onDeleteUserCartridge={handleDeleteUserCartridge}
               onRecordMountPointGap={handleRecordMountPointGap}
               onNotify={showToast}
+              aiModelConfig={aiModelConfig}
             />
           )}
 
@@ -1504,6 +2064,8 @@ export default function App() {
               pouchCartridges={allPouchCartridges}
               hydratedExperts={hydratedExperts}
               redlineTamperNotices={redlineTamperDetected}
+              aiModelConfig={aiModelConfig}
+              onChangeAIModelConfig={setAiModelConfig}
               onNavigate={setActiveView}
               onUpdateExpertMethod={(expertId, method, enabled) => {
                 if (!activeCartridge) return;

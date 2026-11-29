@@ -8,8 +8,11 @@ import {
   Film,
   LayoutGrid,
   Table as TableIcon,
+  Sparkles,
+  X,
 } from 'lucide-react';
 import type {
+  AIShotStoryboardProposal,
   AxisSide,
   CameraMovement,
   Episode,
@@ -38,6 +41,20 @@ interface StoryboardShotsWorkspaceProps {
     episodeId: string,
     takeId: string
   ) => { status: 'approved' | 'rejected'; reasons: string[]; escalateToHuman: boolean };
+  onRunAIShots: (
+    episodeId: string,
+    sceneId: string,
+    targetShotCount: number,
+    directive?: string
+  ) => Promise<AIShotStoryboardProposal | null>;
+  isAIShotsRunning: boolean;
+  aiShotsError: string | null;
+  onApplyAIShots: (
+    episodeId: string,
+    sceneId: string,
+    proposal: AIShotStoryboardProposal,
+    selectedIndices: number[]
+  ) => void;
 }
 
 const SCALES: ShotScale[] = ['EWS', 'WS', 'MS', 'MCU', 'CU', 'ECU'];
@@ -76,9 +93,17 @@ export function StoryboardShotsWorkspace({
   onDeleteShot,
   onRegisterTake,
   onReviewTake,
+  onRunAIShots,
+  isAIShotsRunning,
+  aiShotsError,
+  onApplyAIShots,
 }: StoryboardShotsWorkspaceProps) {
   const [viewMode, setViewMode] = useState<'board' | 'table'>('board');
   const [sceneFilter, setSceneFilter] = useState<string>('all');
+  const [aiShotCount, setAiShotCount] = useState<number>(4);
+  const [aiDirective, setAiDirective] = useState('');
+  const [aiProposal, setAiProposal] = useState<AIShotStoryboardProposal | null>(null);
+  const [selectedProposalIndices, setSelectedProposalIndices] = useState<number[]>([]);
 
   // New Take registration state
   const [takeAxis, setTakeAxis] = useState<AxisSide>('A侧（标准轴线内）');
@@ -90,6 +115,26 @@ export function StoryboardShotsWorkspace({
     status: 'approved' | 'rejected';
     text: string;
   } | null>(null);
+
+  const aiTargetScene =
+    sceneFilter !== 'all'
+      ? episode.scenes.find((s) => s.id === sceneFilter) ?? episode.scenes[0]
+      : episode.scenes[0];
+
+  const handleRunAI = async () => {
+    if (!aiTargetScene) return;
+    const res = await onRunAIShots(episode.id, aiTargetScene.id, aiShotCount, aiDirective);
+    if (res) {
+      setAiProposal(res);
+      setSelectedProposalIndices(res.shots.map((_, i) => i));
+    }
+  };
+
+  const toggleProposalIndex = (idx: number) => {
+    setSelectedProposalIndices((prev) =>
+      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b)
+    );
+  };
 
   const sortedShots = [...episode.shots]
     .filter((s) => sceneFilter === 'all' || s.sceneId === sceneFilter)
@@ -267,7 +312,186 @@ export function StoryboardShotsWorkspace({
             新增镜头
           </button>
         </div>
+
+        {/* AI Scene-to-Shot Generation Row */}
+        <div className="w-full pt-3 mt-1 border-t border-zinc-100 flex flex-col lg:flex-row lg:items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-[12px] text-zinc-600 shrink-0">
+            <span className="font-medium text-zinc-800">AI 按场批量拆镜</span>
+            <span className="font-mono text-[11px] text-zinc-500">
+              目标：{aiTargetScene ? `${aiTargetScene.id} · ${aiTargetScene.title}` : '暂无物理场次'}
+            </span>
+            <select
+              aria-label="目标生成镜数"
+              value={aiShotCount}
+              onChange={(e) => setAiShotCount(Number(e.target.value))}
+              className="h-8 px-2 text-[12px] bg-zinc-50 border border-zinc-200 rounded-md"
+            >
+              <option value={3}>生成 3 镜</option>
+              <option value={4}>生成 4 镜</option>
+              <option value={5}>生成 5 镜</option>
+              <option value={6}>生成 6 镜</option>
+            </select>
+          </div>
+          <div className="flex-1 flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={aiDirective}
+              onChange={(e) => setAiDirective(e.target.value)}
+              placeholder="可选拆镜调度指令（例如：全程锁定 A 侧、末镜切道具特写并衔接下场）"
+              className="flex-1 h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md bg-zinc-50/50 focus:bg-white"
+            />
+            <button
+              type="button"
+              disabled={isAIShotsRunning || !aiTargetScene}
+              onClick={handleRunAI}
+              className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-[#C2410C] text-white rounded-md hover:bg-[#9A3412] disabled:opacity-40 shrink-0"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {isAIShotsRunning ? 'AI 生成分镜中…' : 'AI 按场生成分镜表'}
+            </button>
+          </div>
+        </div>
+
+        {aiShotsError && (
+          <div className="w-full p-2.5 rounded-md border border-red-200 bg-red-50 text-[12px] text-red-800 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+            <span>{aiShotsError}</span>
+          </div>
+        )}
       </div>
+
+      {/* AI Shot Storyboard Proposal Confirmation Panel */}
+      {aiProposal && aiProposal.episodeId === episode.id && (
+        <section className="bg-white border border-zinc-300 rounded-lg p-4 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[13px] font-semibold text-zinc-900">
+                AI 分镜表提案 · {aiProposal.sceneId}（共 {aiProposal.shots.length} 镜 · 待人工确认写入）
+              </div>
+              <div className="text-[11px] text-zinc-500 mt-0.5">
+                模型：{aiProposal.model} · {aiProposal.summary}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedProposalIndices(
+                    selectedProposalIndices.length === aiProposal.shots.length
+                      ? []
+                      : aiProposal.shots.map((_, i) => i)
+                  )
+                }
+                className="text-[11px] text-zinc-600 hover:text-zinc-900"
+              >
+                {selectedProposalIndices.length === aiProposal.shots.length ? '全不选' : '全选'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAiProposal(null)}
+                aria-label="关闭分镜提案"
+                className="p-1 text-zinc-400 hover:text-zinc-700 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto border border-zinc-200 rounded-md">
+            <table className="w-full text-left text-[12px]">
+              <thead className="bg-zinc-50 border-b border-zinc-200 text-[11px] text-zinc-500">
+                <tr>
+                  <th className="py-2 px-2.5 w-10">选用</th>
+                  <th className="py-2 px-2.5">标题与核心动作</th>
+                  <th className="py-2 px-2.5 w-36">景别 / 运镜 / 时长</th>
+                  <th className="py-2 px-2.5 w-40">180° 轴线 / 视线</th>
+                  <th className="py-2 px-2.5 w-44">出入点与衔接</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-100">
+                {aiProposal.shots.map((sh, idx) => {
+                  const checked = selectedProposalIndices.includes(idx);
+                  return (
+                    <tr key={idx} className={checked ? 'bg-white' : 'bg-zinc-50/50 opacity-60'}>
+                      <td className="py-2 px-2.5 align-top">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleProposalIndex(idx)}
+                        />
+                      </td>
+                      <td className="py-2 px-2.5 align-top">
+                        <div className="font-medium text-zinc-900">
+                          #{idx + 1} · {sh.title}
+                        </div>
+                        <div className="text-[11px] text-zinc-600 mt-0.5">{sh.action}</div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5">
+                          叙事目的：{sh.narrativePurpose}
+                        </div>
+                      </td>
+                      <td className="py-2 px-2.5 align-top font-mono text-[11px] text-zinc-700">
+                        <div>
+                          {sh.shotScale} · {sh.durationSec}s
+                        </div>
+                        <div className="font-sans text-zinc-500 mt-0.5">{sh.cameraMovement}</div>
+                      </td>
+                      <td className="py-2 px-2.5 align-top text-[11px]">
+                        <div
+                          className={
+                            sh.axisSide.includes('B侧')
+                              ? 'text-[#C2410C] font-medium'
+                              : 'text-zinc-700'
+                          }
+                        >
+                          {sh.axisSide}
+                        </div>
+                        <div className="text-zinc-500 mt-0.5">{sh.eyelineDirection}</div>
+                      </td>
+                      <td className="py-2 px-2.5 align-top text-[11px] text-zinc-600">
+                        <div>入：{sh.inPoint}</div>
+                        <div>出：{sh.outPoint}</div>
+                        <div className="text-zinc-400">{sh.editTransition}</div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-zinc-500">
+              已勾选 {selectedProposalIndices.length} / {aiProposal.shots.length}{' '}
+              镜；确认写入后将立即为每镜生成初始确定性提示词版本（可在「打板成词与交付」查看）。
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setAiProposal(null)}
+                className="h-8 px-3 text-[12px] rounded-md border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50"
+              >
+                暂不写入
+              </button>
+              <button
+                type="button"
+                disabled={selectedProposalIndices.length === 0}
+                onClick={() => {
+                  onApplyAIShots(
+                    episode.id,
+                    aiProposal.sceneId,
+                    aiProposal,
+                    selectedProposalIndices
+                  );
+                  setAiProposal(null);
+                }}
+                className="h-8 px-3.5 text-[12px] font-medium rounded-md bg-zinc-900 text-white hover:bg-zinc-800 disabled:opacity-40"
+              >
+                人工确认写入所选镜头（并自动编译提示词）
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Main Split: Left Storyboard List/Table + Right Inspector & Dailies Review */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">

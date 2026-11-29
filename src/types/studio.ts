@@ -740,3 +740,134 @@ export interface AICartridgeProposal {
   mountPointGap?: MountPointGapReport;
   createdAt: string;
 }
+
+// ---------- AI-Driven Structured Production Generation Proposals (Proposal-Only) ----------
+
+export interface AIPrepAssetDraft {
+  code: string;
+  name: string;
+  type: AssetType;
+  summary: string;
+  referenceAuthority: string;
+  tags: string[];
+  attributes: { key: string; value: string }[];
+}
+
+export interface AIPrepProposal {
+  summary: string;
+  model: string;
+  createdAt: string;
+  routingRecommendation?: {
+    genrePrimary: string;
+    emotionPrimary: string;
+    formatPrimary: string;
+    constraintTags: string[];
+    rationale: string;
+  };
+  visualConstitutionDraft?: {
+    coreTheme: string;
+    toneAndPacing: string;
+    visualGrammar: string;
+    colorScript: string;
+    lightingRatio: string;
+    colorTempSpec: string;
+    focalLengthSpec: string;
+    lightingRules: string;
+    cameraRules: string;
+    continuityRules: string;
+  };
+  projectExtensionsDraft?: { key: string; value: string }[];
+  characterProfiles: {
+    name: string;
+    roleInStory: string;
+    motivation: string;
+    visualAnchor: string;
+    sourceQuote: string;
+  }[];
+  assetsDraft: AIPrepAssetDraft[];
+}
+
+export interface AISceneDraft {
+  id: string;
+  title: string;
+  locationAssetId: string;
+  intExt: '内景' | '外景' | '内外景';
+  timeOfDay: string;
+  weather: string;
+  lightingNote: string;
+  dramaticGoal: string;
+  spatialLayout: string;
+  scriptSegment: string;
+  referencedAssetIds: string[];
+}
+
+export interface AISceneBreakdownProposal {
+  episodeId: string;
+  summary: string;
+  model: string;
+  createdAt: string;
+  recommendedCastAssetIds: string[];
+  episodeExtensionsDraft?: { key: string; value: string }[];
+  scenes: AISceneDraft[];
+}
+
+export interface AIShotDraft {
+  title: string;
+  narrativeGroupId: string;
+  narrativePurpose: string;
+  shotScale: ShotScale;
+  cameraPosition: string;
+  cameraAngle: string;
+  cameraMovement: CameraMovement;
+  composition: string;
+  subjectPlacement: string;
+  action: string;
+  performance: string;
+  emotion: string;
+  spatialRelation: string;
+  axisSide: AxisSide;
+  eyelineDirection: EyelineDirection;
+  lighting: string;
+  colorPalette: string;
+  visualStyle: string;
+  inPoint: string;
+  outPoint: string;
+  durationSec: number;
+  editTransition: string;
+  continuityNotes: string;
+  linkedAssetIds: string[];
+}
+
+export interface AIShotStoryboardProposal {
+  episodeId: string;
+  sceneId: string;
+  summary: string;
+  model: string;
+  createdAt: string;
+  shots: AIShotDraft[];
+}
+
+export type AIProviderType = 'gemini' | 'openai' | 'anthropic';
+
+export interface AIModelConfig {
+  provider: AIProviderType;
+  model: string;
+  baseUrl?: string;
+  /** Third-party BYOK key: held in React memory only, never persisted to localStorage */
+  apiKey?: string;
+}
+
+export interface AIProviderStatusItem {
+  id: AIProviderType;
+  label: string;
+  protocol: string;
+  configured: boolean;
+  defaultModel: string;
+  defaultBaseUrl?: string;
+  endpointHost: string;
+  presetModels: string[];
+  requiredEnvVar: string;
+  optionalEnvVars: string[];
+}
+
+

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Cpu,
   Lock,
@@ -10,14 +10,30 @@ import {
   AlertTriangle,
   Package,
   ArrowRight,
+  SlidersHorizontal,
+  PlugZap,
+  RefreshCw,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Globe,
+  X,
 } from 'lucide-react';
 import type {
+  AIModelConfig,
+  AIProviderStatusItem,
+  AIProviderType,
   CartridgeExpertSpec,
   Project,
   SkillCartridge,
   WorkspaceView,
 } from '../types/studio';
 import { VIDEO_PROVIDER_ADAPTERS } from '../machine/compileEngine';
+import {
+  fetchAIProviders,
+  fetchProviderModelList,
+  testAIModelConnection,
+} from '../machine/aiGeneratorClient';
 
 interface SettingsExtensionsProps {
   project: Project;
@@ -25,6 +41,8 @@ interface SettingsExtensionsProps {
   pouchCartridges: SkillCartridge[];
   hydratedExperts: CartridgeExpertSpec[];
   redlineTamperNotices: string[];
+  aiModelConfig: AIModelConfig;
+  onChangeAIModelConfig: (next: AIModelConfig) => void;
   onNavigate: (view: WorkspaceView) => void;
   onUpdateExpertMethod: (expertId: string, method: string, enabled: boolean) => void;
   onResetExpertMethod: (expertId: string) => void;
@@ -35,12 +53,78 @@ interface SettingsExtensionsProps {
   onResetWorkspace: () => void;
 }
 
+interface ProviderDraft {
+  model: string;
+  baseUrl: string;
+  apiKey: string;
+}
+
+const FALLBACK_PROVIDERS: AIProviderStatusItem[] = [
+  {
+    id: 'gemini',
+    label: '内置 Gemini',
+    protocol: 'Google GenAI SDK',
+    configured: false,
+    defaultModel: 'gemini-4-hydrogen',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com',
+    endpointHost: 'generativelanguage.googleapis.com',
+    presetModels: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-2.5-flash'],
+    requiredEnvVar: 'GEMINI_API_KEY',
+    optionalEnvVars: [],
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI 协议',
+    protocol: 'OpenAI Chat Completions (/v1/chat/completions)',
+    configured: false,
+    defaultModel: 'gpt-4.1',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    endpointHost: 'api.openai.com',
+    presetModels: ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'o4-mini'],
+    requiredEnvVar: 'OPENAI_API_KEY',
+    optionalEnvVars: ['OPENAI_BASE_URL', 'OPENAI_MODEL'],
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic 协议',
+    protocol: 'Anthropic Messages (/v1/messages)',
+    configured: false,
+    defaultModel: 'claude-sonnet-4-5',
+    defaultBaseUrl: 'https://api.anthropic.com',
+    endpointHost: 'api.anthropic.com',
+    presetModels: ['claude-sonnet-4-5', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
+    requiredEnvVar: 'ANTHROPIC_API_KEY',
+    optionalEnvVars: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL'],
+  },
+];
+
+function pickPreferredModel(provider: AIProviderType, models: string[], currentModel: string): string {
+  if (currentModel && models.includes(currentModel)) {
+    return currentModel;
+  }
+  const preferredOrder =
+    provider === 'openai'
+      ? ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini']
+      : provider === 'anthropic'
+        ? ['claude-sonnet-4-5', 'claude-3-7-sonnet', 'claude-3-5-sonnet']
+        : ['gemini-4-hydrogen', 'gemini-2.5-flash'];
+  for (const hint of preferredOrder) {
+    const exact = models.find((m) => m === hint);
+    if (exact) return exact;
+    const prefixMatch = models.find((m) => m.toLowerCase().startsWith(hint));
+    if (prefixMatch) return prefixMatch;
+  }
+  return models[0] ?? currentModel;
+}
+
 export function SettingsExtensions({
   project,
   activeCartridge,
   pouchCartridges,
   hydratedExperts,
   redlineTamperNotices,
+  aiModelConfig,
+  onChangeAIModelConfig,
   onNavigate,
   onUpdateExpertMethod,
   onResetExpertMethod,
@@ -56,6 +140,271 @@ export function SettingsExtensions({
   const [importFeedback, setImportFeedback] = useState<{ ok: boolean; message: string } | null>(
     null
   );
+  const [providerList, setProviderList] = useState<AIProviderStatusItem[]>([]);
+  const [providerLoadError, setProviderLoadError] = useState<string | null>(null);
+  const [isTestingModel, setIsTestingModel] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  // Per-provider in-memory drafts (so switching tabs retains URL, key, and model selection)
+  const [providerDrafts, setProviderDrafts] = useState<Record<AIProviderType, ProviderDraft>>(() => ({
+    gemini: {
+      model: aiModelConfig.provider === 'gemini' ? aiModelConfig.model : 'gemini-4-hydrogen',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: '',
+    },
+    openai: {
+      model: aiModelConfig.provider === 'openai' ? aiModelConfig.model : 'gpt-4.1',
+      baseUrl:
+        aiModelConfig.provider === 'openai' && aiModelConfig.baseUrl
+          ? aiModelConfig.baseUrl
+          : 'https://api.openai.com/v1',
+      apiKey: aiModelConfig.provider === 'openai' ? aiModelConfig.apiKey ?? '' : '',
+    },
+    anthropic: {
+      model: aiModelConfig.provider === 'anthropic' ? aiModelConfig.model : 'claude-sonnet-4-5',
+      baseUrl:
+        aiModelConfig.provider === 'anthropic' && aiModelConfig.baseUrl
+          ? aiModelConfig.baseUrl
+          : 'https://api.anthropic.com',
+      apiKey: aiModelConfig.provider === 'anthropic' ? aiModelConfig.apiKey ?? '' : '',
+    },
+  }));
+
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [fetchedModelsByProvider, setFetchedModelsByProvider] = useState<
+    Partial<Record<AIProviderType, string[]>>
+  >({});
+  const [isFetchingModels, setIsFetchingModels] = useState(false);
+  const [modelFetchStatus, setModelFetchStatus] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  const lastAutoFetchFingerprintRef = useRef<string>('');
+  const latestConfigRef = useRef<AIModelConfig>(aiModelConfig);
+  latestConfigRef.current = aiModelConfig;
+
+  useEffect(() => {
+    let active = true;
+    fetchAIProviders()
+      .then((list) => {
+        if (!active) return;
+        setProviderList(list);
+        setProviderLoadError(null);
+        // Hydrate defaultBaseUrl for third-party providers if user hasn't customized
+        setProviderDrafts((prev) => {
+          const next = { ...prev };
+          for (const item of list) {
+            if (item.id !== 'gemini' && item.defaultBaseUrl) {
+              const isStillDefault =
+                !prev[item.id].baseUrl ||
+                prev[item.id].baseUrl === 'https://api.openai.com/v1' ||
+                prev[item.id].baseUrl === 'https://api.anthropic.com';
+              if (isStillDefault) {
+                next[item.id] = { ...prev[item.id], baseUrl: item.defaultBaseUrl };
+              }
+            }
+          }
+          return next;
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setProviderLoadError(err instanceof Error ? err.message : '无法加载模型服务信息');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const providers = providerList.length > 0 ? providerList : FALLBACK_PROVIDERS;
+  const activeProviderMeta =
+    providers.find((p) => p.id === aiModelConfig.provider) ?? providers[0];
+  const isThirdParty = aiModelConfig.provider !== 'gemini';
+  const activeDraft = providerDrafts[aiModelConfig.provider];
+  const activeBaseUrl = isThirdParty
+    ? aiModelConfig.baseUrl ?? activeDraft.baseUrl ?? activeProviderMeta.defaultBaseUrl ?? ''
+    : '';
+  const activeApiKey = isThirdParty ? aiModelConfig.apiKey ?? activeDraft.apiKey ?? '' : '';
+  const fetchedModels = fetchedModelsByProvider[aiModelConfig.provider] ?? [];
+
+  const updateActiveThirdPartyFields = (patch: Partial<ProviderDraft>) => {
+    const provider = aiModelConfig.provider;
+    const nextDraft: ProviderDraft = {
+      model: patch.model ?? aiModelConfig.model,
+      baseUrl: patch.baseUrl ?? activeBaseUrl,
+      apiKey: patch.apiKey ?? activeApiKey,
+    };
+    setProviderDrafts((prev) => ({ ...prev, [provider]: nextDraft }));
+    setTestResult(null);
+    if (provider === 'gemini') {
+      onChangeAIModelConfig({ provider: 'gemini', model: nextDraft.model });
+    } else {
+      onChangeAIModelConfig({
+        provider,
+        model: nextDraft.model,
+        baseUrl: nextDraft.baseUrl,
+        apiKey: nextDraft.apiKey,
+      });
+    }
+  };
+
+  const handleSelectProvider = (providerId: AIProviderType) => {
+    const meta = providers.find((p) => p.id === providerId);
+    const savedDraft = providerDrafts[providerId];
+    setTestResult(null);
+    setModelFetchStatus(null);
+    setShowApiKey(false);
+    if (providerId === 'gemini') {
+      onChangeAIModelConfig({
+        provider: 'gemini',
+        model: savedDraft.model || meta?.defaultModel || 'gemini-4-hydrogen',
+      });
+    } else {
+      onChangeAIModelConfig({
+        provider: providerId,
+        model: savedDraft.model || meta?.defaultModel || '',
+        baseUrl: savedDraft.baseUrl || meta?.defaultBaseUrl || '',
+        apiKey: savedDraft.apiKey || '',
+      });
+    }
+  };
+
+  const runFetchModels = useCallback(
+    async (
+      targetConfig: AIModelConfig,
+      source: 'auto' | 'manual'
+    ) => {
+      const targetProvider = targetConfig.provider;
+      if (targetProvider === 'gemini') return;
+      setIsFetchingModels(true);
+      if (source === 'manual') {
+        setModelFetchStatus(null);
+      }
+      try {
+        const res = await fetchProviderModelList(targetConfig);
+        // Ignore stale response if user switched provider while in-flight
+        if (latestConfigRef.current.provider !== targetProvider) return;
+
+        setFetchedModelsByProvider((prev) => ({
+          ...prev,
+          [targetProvider]: res.models,
+        }));
+
+        if (res.models.length > 0) {
+          const currentModel = latestConfigRef.current.model;
+          const chosen = pickPreferredModel(targetProvider, res.models, currentModel);
+          if (chosen && chosen !== currentModel) {
+            setProviderDrafts((prev) => ({
+              ...prev,
+              [targetProvider]: {
+                ...prev[targetProvider],
+                model: chosen,
+              },
+            }));
+            onChangeAIModelConfig({
+              ...latestConfigRef.current,
+              model: chosen,
+            });
+          }
+          setModelFetchStatus({
+            ok: true,
+            message: `${source === 'auto' ? '已自动获取' : '已刷新'} ${res.models.length} 个可用模型（来源：${res.endpointHost}）`,
+          });
+        } else {
+          setModelFetchStatus({
+            ok: false,
+            message: `接口（${res.endpointHost}）未返回可用模型列表，可手动输入模型 ID。`,
+          });
+        }
+      } catch (err) {
+        if (latestConfigRef.current.provider !== targetProvider) return;
+        setModelFetchStatus({
+          ok: false,
+          message: err instanceof Error ? err.message : '拉取模型列表失败',
+        });
+      } finally {
+        setIsFetchingModels(false);
+      }
+    },
+    [onChangeAIModelConfig]
+  );
+
+  // Auto-fetch model list (debounced 650ms) after user enters an API Key & valid HTTPS URL
+  useEffect(() => {
+    if (aiModelConfig.provider === 'gemini') return;
+    const trimmedKey = (aiModelConfig.apiKey ?? '').trim();
+    const effectiveUrl = (
+      aiModelConfig.baseUrl ??
+      activeProviderMeta.defaultBaseUrl ??
+      ''
+    ).trim();
+
+    if (trimmedKey.length < 8) return;
+    if (!effectiveUrl.toLowerCase().startsWith('https://')) return;
+
+    const fingerprint = `${aiModelConfig.provider}|${effectiveUrl}|${trimmedKey}`;
+    if (lastAutoFetchFingerprintRef.current === fingerprint) return;
+
+    const timer = window.setTimeout(() => {
+      lastAutoFetchFingerprintRef.current = fingerprint;
+      void runFetchModels(
+        {
+          provider: aiModelConfig.provider,
+          model: aiModelConfig.model,
+          baseUrl: effectiveUrl,
+          apiKey: trimmedKey,
+        },
+        'auto'
+      );
+    }, 650);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    aiModelConfig.provider,
+    aiModelConfig.baseUrl,
+    aiModelConfig.apiKey,
+    aiModelConfig.model,
+    activeProviderMeta.defaultBaseUrl,
+    runFetchModels,
+  ]);
+
+  const handleManualFetchModels = () => {
+    if (!isThirdParty) return;
+    const effectiveUrl = (activeBaseUrl || activeProviderMeta.defaultBaseUrl || '').trim();
+    const trimmedKey = activeApiKey.trim();
+    lastAutoFetchFingerprintRef.current = `${aiModelConfig.provider}|${effectiveUrl}|${trimmedKey}`;
+    void runFetchModels(
+      {
+        provider: aiModelConfig.provider,
+        model: aiModelConfig.model,
+        baseUrl: effectiveUrl,
+        apiKey: trimmedKey,
+      },
+      'manual'
+    );
+  };
+
+  const handleTestConnection = async () => {
+    setIsTestingModel(true);
+    setTestResult(null);
+    try {
+      const res = await testAIModelConnection(aiModelConfig);
+      setTestResult({
+        ok: true,
+        message: `连通正常：${res.provider} / ${res.model}（往返 ${res.latencyMs} ms）`,
+      });
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : '模型连通性测试失败',
+      });
+    } finally {
+      setIsTestingModel(false);
+    }
+  };
 
   const activeExpert =
     hydratedExperts.find((e) => e.id === selectedExpertId) ?? hydratedExperts[0];
@@ -83,6 +432,14 @@ export function SettingsExtensions({
     e.target.value = '';
   };
 
+  const presetOnlyModels = activeProviderMeta.presetModels.filter(
+    (m) => !fetchedModels.includes(m)
+  );
+  const allSelectableModels = [...fetchedModels, ...presetOnlyModels];
+  const selectModelValue = allSelectableModels.includes(aiModelConfig.model)
+    ? aiModelConfig.model
+    : '__custom__';
+
   return (
     <div className="space-y-6">
       {redlineTamperNotices.length > 0 && (
@@ -94,6 +451,311 @@ export function SettingsExtensions({
           </div>
         </div>
       )}
+
+      {/* 0. Third-Party & Built-in AI Model Engine Selection (OpenAI / Anthropic / Gemini) */}
+      <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[14px] font-semibold text-zinc-900 flex items-center gap-2">
+              <SlidersHorizontal className="w-4 h-4 text-[#C2410C]" />
+              AI 推理模型接入（内置 Gemini / OpenAI 协议 / Anthropic 协议）
+            </h2>
+            <p className="text-[12px] text-zinc-500 mt-0.5">
+              切换筹备解析、智能拆场、批量拆镜、云端 QA 与专家推理使用的大模型协议；OpenAI / Anthropic 支持直接填写接口地址与 API Key 并自动拉取模型列表。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isTestingModel}
+            onClick={handleTestConnection}
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-zinc-900 text-white text-[12px] font-medium hover:bg-zinc-800 disabled:opacity-50 shrink-0"
+          >
+            <PlugZap className="w-3.5 h-3.5" />
+            {isTestingModel ? '正在测试连通…' : '测试当前模型连通性'}
+          </button>
+        </div>
+
+        {/* 3 Protocol Cards */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {providers.map((item) => {
+            const selected = aiModelConfig.provider === item.id;
+            const hasSessionKey =
+              item.id !== 'gemini' && Boolean((providerDrafts[item.id]?.apiKey ?? '').trim());
+            const statusText = hasSessionKey
+              ? '当前会话密钥已填'
+              : item.configured
+                ? '服务端已配置'
+                : item.id === 'gemini'
+                  ? '待服务端配置'
+                  : '待填写密钥';
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectProvider(item.id)}
+                className={`text-left p-3.5 rounded-md border transition-colors space-y-1.5 ${
+                  selected
+                    ? 'border-zinc-900 bg-zinc-50 ring-1 ring-zinc-900/10'
+                    : 'border-zinc-200 bg-white hover:border-zinc-300'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[13px] font-semibold text-zinc-900">{item.label}</span>
+                  <span
+                    className={`text-[11px] font-mono ${
+                      hasSessionKey || item.configured
+                        ? 'text-emerald-700 font-medium'
+                        : 'text-zinc-400'
+                    }`}
+                  >
+                    {statusText}
+                  </span>
+                </div>
+                <div className="text-[11px] text-zinc-500">{item.protocol}</div>
+                <div className="text-[11px] font-mono text-zinc-600 truncate">
+                  默认主机：{item.endpointHost}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Third-Party Base URL & API Key Form (OpenAI / Anthropic only — never for built-in Gemini) */}
+        {isThirdParty && (
+          <div className="border border-zinc-200 rounded-md p-4 bg-zinc-50/60 space-y-3.5">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+              {/* Base URL */}
+              <div className="lg:col-span-6 space-y-1.5">
+                <label
+                  htmlFor="ai-base-url-input"
+                  className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-800"
+                >
+                  <Globe className="w-3.5 h-3.5 text-zinc-500" />
+                  接口地址（Base URL）
+                </label>
+                <input
+                  id="ai-base-url-input"
+                  type="url"
+                  value={activeBaseUrl}
+                  onChange={(e) => updateActiveThirdPartyFields({ baseUrl: e.target.value })}
+                  placeholder={activeProviderMeta.defaultBaseUrl ?? 'https://api.openai.com/v1'}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className="w-full h-9 px-3 text-[12px] font-mono bg-white border border-zinc-200 rounded-md focus:outline-none focus:border-zinc-400"
+                />
+                <p className="text-[11px] text-zinc-500">
+                  支持官方地址或兼容中转网关（仅限公网 <span className="font-mono">https://</span> 地址）。
+                </p>
+              </div>
+
+              {/* API Key */}
+              <div className="lg:col-span-6 space-y-1.5">
+                <label
+                  htmlFor="ai-api-key-input"
+                  className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-800"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-zinc-500" />
+                  API Key
+                </label>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      id="ai-api-key-input"
+                      type={showApiKey ? 'text' : 'password'}
+                      value={activeApiKey}
+                      onChange={(e) => updateActiveThirdPartyFields({ apiKey: e.target.value })}
+                      placeholder={
+                        aiModelConfig.provider === 'openai'
+                          ? 'sk-...（填写后将自动获取模型列表）'
+                          : 'sk-ant-...（填写后将自动获取模型列表）'
+                      }
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="w-full h-9 pl-3 pr-16 text-[12px] font-mono bg-white border border-zinc-200 rounded-md focus:outline-none focus:border-zinc-400"
+                    />
+                    <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                      {activeApiKey && (
+                        <button
+                          type="button"
+                          aria-label="清空 API Key"
+                          onClick={() => {
+                            lastAutoFetchFingerprintRef.current = '';
+                            updateActiveThirdPartyFields({ apiKey: '' });
+                            setModelFetchStatus(null);
+                          }}
+                          className="p-1 text-zinc-400 hover:text-zinc-700 rounded"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                        onClick={() => setShowApiKey((v) => !v)}
+                        className="p-1 text-zinc-400 hover:text-zinc-700 rounded"
+                      >
+                        {showApiKey ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isFetchingModels}
+                    onClick={handleManualFetchModels}
+                    className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md border border-zinc-300 bg-white text-zinc-800 text-[12px] font-medium hover:bg-zinc-100 disabled:opacity-50 shrink-0"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isFetchingModels ? 'animate-spin' : ''}`}
+                    />
+                    {isFetchingModels ? '获取中…' : '获取模型列表'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  密钥仅保留在当前页面内存并经服务端代理转发，不会写入本地浏览器存储；留空时自动回退至服务端环境变量。
+                </p>
+              </div>
+            </div>
+
+            {modelFetchStatus && (
+              <div
+                className={`text-[12px] px-3 py-2 rounded-md border flex items-center gap-2 ${
+                  modelFetchStatus.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                {modelFetchStatus.ok ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#C2410C]" />
+                )}
+                <span>{modelFetchStatus.message}</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Model Selector & Env Fallback Guide */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2 border-t border-zinc-100">
+          <div className="lg:col-span-7 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="ai-model-id-input"
+                className="block text-[12px] font-medium text-zinc-800"
+              >
+                模型名称（Model ID）
+              </label>
+              {fetchedModels.length > 0 && (
+                <span className="text-[11px] font-mono text-emerald-700">
+                  已同步 {fetchedModels.length} 个实时模型
+                </span>
+              )}
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <select
+                aria-label="选择可用模型"
+                value={selectModelValue}
+                onChange={(e) => {
+                  if (e.target.value !== '__custom__') {
+                    updateActiveThirdPartyFields({ model: e.target.value });
+                  }
+                }}
+                className="h-9 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md sm:w-60 font-mono"
+              >
+                {fetchedModels.length > 0 && (
+                  <optgroup label={`实时模型列表 (${fetchedModels.length})`}>
+                    {fetchedModels.map((m) => (
+                      <option key={`live-${m}`} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {presetOnlyModels.length > 0 && (
+                  <optgroup label="推荐预设">
+                    {presetOnlyModels.map((m) => (
+                      <option key={`preset-${m}`} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                <option value="__custom__">自定义模型 ID…</option>
+              </select>
+              <input
+                id="ai-model-id-input"
+                type="text"
+                value={aiModelConfig.model}
+                onChange={(e) => updateActiveThirdPartyFields({ model: e.target.value })}
+                placeholder={`默认：${activeProviderMeta.defaultModel}`}
+                className="flex-1 h-9 px-3 text-[12px] font-mono border border-zinc-200 rounded-md focus:outline-none focus:border-zinc-400"
+              />
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              {isThirdParty
+                ? '填写 API Key 后会自动拉取该接口提供的模型列表供下拉选择，也可直接手动输入兼容模型 ID。'
+                : '内置 Gemini 通道由服务端托管密钥，可直接从预设列表中切换或指定模型 ID。'}
+            </p>
+          </div>
+
+          <div className="lg:col-span-5 border border-zinc-200 rounded-md p-3.5 bg-zinc-50/70 space-y-1.5 text-[11px] text-zinc-600">
+            <div className="font-semibold text-zinc-900">
+              {isThirdParty ? '服务端默认环境变量（可选回退）' : '内置 Gemini 服务端密钥说明'}
+            </div>
+            <div>
+              环境变量：
+              <code className="ml-1 font-mono text-zinc-900 bg-white px-1.5 py-0.5 border border-zinc-200 rounded">
+                {activeProviderMeta.requiredEnvVar}
+              </code>
+            </div>
+            {activeProviderMeta.optionalEnvVars.length > 0 && (
+              <div>
+                可选变量：
+                {activeProviderMeta.optionalEnvVars.map((v) => (
+                  <code
+                    key={v}
+                    className="ml-1 font-mono text-zinc-800 bg-white px-1.5 py-0.5 border border-zinc-200 rounded"
+                  >
+                    {v}
+                  </code>
+                ))}
+              </div>
+            )}
+            <div className="text-zinc-500 pt-0.5">
+              {isThirdParty
+                ? '在此处填写的 URL 与 Key 优先于服务端环境变量；刷新页面后需重新填写密钥以保护凭据安全。'
+                : '内置 Gemini 通道始终走服务端托管凭据，不在前端暴露密钥输入框。'}
+            </div>
+          </div>
+        </div>
+
+        {providerLoadError && (
+          <div className="text-[12px] px-3 py-2 rounded-md border border-amber-200 bg-amber-50 text-amber-900">
+            {providerLoadError}
+          </div>
+        )}
+
+        {testResult && (
+          <div
+            className={`text-[12px] px-3 py-2.5 rounded-md border flex items-start gap-2 ${
+              testResult.ok
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-red-900'
+            }`}
+          >
+            {testResult.ok ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+            )}
+            <span>{testResult.message}</span>
+          </div>
+        )}
+      </section>
 
       {/* 1. Pinned Cartridge Version Status (No Casual Swap — Formal Protocol Only per PRD 5.1 & 5.7) */}
       <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-4">

@@ -690,8 +690,11 @@ export function UserGuideWorkspace({
                 </div>
 
                 <div className="space-y-2">
-                  <div className="font-semibold text-zinc-900">2. 定调三选一与视觉宪法锁定</div>
+                  <div className="font-semibold text-zinc-900">2. AI 筹备一键解析、定调三选一与视觉宪法锁定</div>
                   <ul className="list-disc pl-5 space-y-1.5 text-[12px] text-zinc-600">
+                    <li>
+                      <strong>AI 筹备一键解析（提案制）</strong>：在筹备页填入原始剧情梗概或品牌 Brief 后点击「运行 AI 筹备解析」，系统基于当前卡带规格提炼四维路由推荐、视觉宪法草案、带原文引证的人物档案与草案资产，勾选确认后写入，绝不无中生有或自动定版。
+                    </li>
                     <li>
                       <strong>定调三方案（标准 / 长镜凝练 / 高密张力）</strong>：基于当前卡带预算参数自动测算可核查的「预估场数 × 预估镜头数」，绝不虚构货币金额。人工选定并点击锁定后写入检查点。
                     </li>
@@ -797,7 +800,7 @@ export function UserGuideWorkspace({
                       </button>
                     </div>
                     <p className="text-[12px] text-zinc-600">
-                      多集项目可在左侧栏顶部切换或新建分集（EP-01、EP-02…）。在分集页喂入本集剧本、勾选确认本集出场表、填写当前卡带声明的分集专属结构字段（如开篇钩子、集末悬念、核心卖点），随后拆解出带时间、天气、主光源和空间布局的物理场次。
+                      多集项目可在左侧栏顶部切换或新建分集（EP-01、EP-02…）。在分集页喂入本集剧本后，可直接点击「AI 智能拆场」自动生成物理场次、建议出场表与卡带分集字段提案，经人工核对确认（支持追加或替换）后落盘，同时确认出场表以生成《场记单》。
                     </p>
                   </div>
 
@@ -805,7 +808,7 @@ export function UserGuideWorkspace({
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-zinc-900 flex items-center gap-2">
                         <Film className="w-4 h-4 text-zinc-600" />
-                        步骤 09 & 11 · 导演分镜契约、180° 轴线机位图与毛片审片
+                        步骤 09 & 11 · 导演分镜契约、AI 按场拆镜、180° 轴线机位图与毛片审片
                       </span>
                       <button
                         type="button"
@@ -816,6 +819,7 @@ export function UserGuideWorkspace({
                       </button>
                     </div>
                     <ul className="list-disc pl-5 space-y-1 text-[12px] text-zinc-600">
+                      <li><strong>AI 按场批量拆镜</strong>：选定物理场次与目标镜数（3–6 镜）点击「AI 按场生成分镜表」，遵循视觉宪法、180° 轴线与场记单输出连贯镜头提案，勾选确认写入后自动完成初始提示词编译。</li>
                       <li><strong>结构化分镜契约</strong>：逐镜配置景别、机位、运镜、主体动作、表演情绪、轴线侧（A/B 侧）、视线方向、入/出点衔接、时长与关联资产。</li>
                       <li><strong>交互式 180° 轴线机位图</strong>：直观核查机位与主体位置，预防同场相邻镜头无动机跨轴反转。</li>
                       <li><strong>毛片回传审片环</strong>：从外部视频模型生成样片后，在镜头右侧「毛片回传与审片」面板登记 Take 并填写观察到的轴线、视线、影调与资产一致性，点击执行审片。越轴或穿帮会自动打回并记录原因；累计打回 ≥ 3 次触发人工升级决策。</li>
@@ -964,7 +968,7 @@ export function UserGuideWorkspace({
                     </button>
                   </div>
                   <p className="text-[12px] text-zinc-600">
-                    随时可点击顶部「运行 QA」刷新检查。系统同时运行：1）阶段工件完整性校验；2）当前卡带注册的专属 QA 规则（资产缺失、服装/灯光冲突、相邻越轴、提示词过期、负面过载、时长超预算、必填扩展字段缺失、毛片打回）；3）记忆账本审计。每条问题支持一键跳转定位目标镜头，或点击「人工确认应用修复」。
+                    随时可点击顶部「运行 QA」刷新确定性三道防线检查：1）阶段工件完整性校验；2）当前卡带注册的专属 QA 规则（资产缺失、服装/灯光冲突、相邻越轴、提示词过期、负面过载、时长超预算、必填扩展字段缺失、毛片打回）；3）记忆账本审计。此外，QA 中心还提供「运行 AI 深度连续性审查」，调用云端模型检查跨镜语义跳变与隐藏穿帮。每条问题均支持一键跳转定位目标镜头，或点击「人工确认应用修复」。
                   </p>
                 </div>
 

@@ -18,6 +18,7 @@ import {
 import type {
   AICartridgeAssistMode,
   AICartridgeProposal,
+  AIModelConfig,
   CartridgeExpertSpec,
   CartridgePieceKey,
   CartridgeQARuleSpec,
@@ -52,6 +53,7 @@ interface CartridgeWorkshopWorkspaceProps {
   onDeleteUserCartridge: (cartridgeId: string) => void;
   onRecordMountPointGap: (gap: MountPointGapReport) => void;
   onNotify: (message: string) => void;
+  aiModelConfig?: AIModelConfig;
 }
 
 const PIECE_TABS: { key: CartridgePieceKey; label: string; filename: string }[] = [
@@ -96,6 +98,7 @@ export function CartridgeWorkshopWorkspace({
   onDeleteUserCartridge,
   onRecordMountPointGap,
   onNotify,
+  aiModelConfig,
 }: CartridgeWorkshopWorkspaceProps) {
   const allCartridges = useMemo(
     () => [...officialCartridges, ...userCartridges],
@@ -257,6 +260,7 @@ export function CartridgeWorkshopWorkspace({
           clarifyingAnswers: withClarifyAnswers,
           validationErrors: validationErrors ?? validateCartridgeMetaSpec(selectedCartridge),
           trialReport,
+          aiConfig: aiModelConfig,
         }),
       });
 
