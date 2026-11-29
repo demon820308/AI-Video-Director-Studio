@@ -183,22 +183,45 @@ async function startServer() {
     }
   });
 
-  app.post('/api/studio/generate', async (req, res) => {
+  app.post('/api/cartridges/assist', async (req, res) => {
     try {
-      const { kind, systemInstruction, prompt } = req.body ?? {};
-      if (!kind || !systemInstruction || !prompt) {
-        res.status(400).json({ error: '缺少必填参数 kind、systemInstruction 或 prompt。' });
+      const { mode, cartridge, userPrompt, activePiece, clarifyingAnswers, validationErrors, trialReport } =
+        req.body ?? {};
+      if (!mode || !cartridge) {
+        res.status(400).json({ error: '缺少必填参数 mode 或 cartridge。' });
         return;
       }
 
       const ai = getGeminiClient();
       if (!ai) {
         res.status(503).json({
-          error: '尚未配置 GEMINI_API_KEY，请在设置中配置或切换到桌面端模型后使用 AI 生成。',
+          error: '尚未配置 GEMINI_API_KEY，当前可使用内置卡带规格引擎完成本地提案生成。',
           code: 'API_KEY_MISSING',
         });
         return;
       }
+
+      const systemInstruction = [
+        '你是 AI Video Director Studio 卡带工坊的「中立规格助手」（PRD 5.5）。',
+        '你只懂五件套协议（manifest / schema / routing / budget / qa_rules / experts），绝不内置对特定题材的偏好。',
+        '铁律 1（提案制）：你只产出可供人工勾选确认的结构化建议，绝不直接写入。',
+        '铁律 2（预算待校准）：只要涉及预算参数建议，必须将 budgetPendingCalibration 设为 true 并提醒须经实测校准。',
+        '铁律 3（挂载点缺口上报）：若用户提出超出五件套挂载点的能力（如实时 3D 渲染、互动分支播放器、直播导播台、多轨 DAW、DMX 硬件、自研模型训练），必须立刻停止起草，填写 mountPointGap 明确指出缺少哪个挂载点，严禁勉强凑合实现。',
+        '铁律 4（红线保护）：严禁在 experts.writableFields 中写入受保护结构字段（id/code/order/status/locked/cartridgeId/sceneId/episodeId/linkedAssetIds/promptVersions/checkpoints/unfreezeRecords/referenceAuthority）。',
+      ].join('\n');
+
+      const prompt = [
+        `协助模式：${mode}`,
+        `当前编辑件：${activePiece || '全五件套'}`,
+        `用户需求：${userPrompt || '请分析当前卡带并给出规范提案'}`,
+        clarifyingAnswers ? `用户对反问的答复：${JSON.stringify(clarifyingAnswers)}` : '',
+        validationErrors ? `当前元规格校验错误：${JSON.stringify(validationErrors)}` : '',
+        trialReport ? `最近一次沙盒试装报告：${JSON.stringify(trialReport)}` : '',
+        `当前卡带五件套快照：\n${JSON.stringify(cartridge)}`,
+        '请输出严格符合 JSON schema 的中文提案。',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -206,19 +229,60 @@ async function startServer() {
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: { type: Type.STRING },
+              budgetPendingCalibration: { type: Type.BOOLEAN },
+              clarifyingQuestions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    question: { type: Type.STRING },
+                    placeholder: { type: Type.STRING },
+                  },
+                },
+              },
+              mountPointGap: {
+                type: Type.OBJECT,
+                properties: {
+                  requestedCapability: { type: Type.STRING },
+                  missingMountPoint: { type: Type.STRING },
+                  explanation: { type: Type.STRING },
+                },
+              },
+              changes: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    piece: { type: Type.STRING },
+                    action: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    detail: { type: Type.STRING },
+                  },
+                },
+              },
+            },
+          },
         },
       });
 
       const raw = (response.text ?? '{}').trim();
+      const parsed = JSON.parse(raw);
       res.json({
-        mode: 'gemini',
-        kind,
-        result: raw,
+        mode,
+        source: 'gemini',
+        model: 'gemini-4-hydrogen',
+        result: parsed,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'AI 结构化生成失败';
+      const message = err instanceof Error ? err.message : 'AI 制带助手调用失败';
       res.status(502).json({
-        error: `AI 结构化生成遇到上游错误：${message}`,
+        error: `AI 制带助手遇到上游错误：${message}`,
         code: 'UPSTREAM_ERROR',
       });
     }

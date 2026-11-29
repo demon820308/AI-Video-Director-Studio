@@ -1,704 +1,508 @@
-import { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  Copy,
-  Check,
   RefreshCw,
   Save,
-  Download,
-  GitCompare,
+  AlertTriangle,
   CheckCircle2,
-  AlertCircle,
-  Send,
+  Play,
+  Copy,
+  Download,
 } from 'lucide-react';
-import type { MediaConfig, MediaGenerationJob, Project, PromptVersion } from '../types/studio';
-import { DEFAULT_MEDIA_CONFIG, type MediaGenSubmitInput } from '../lib/mediaClient';
-import {
-  computePromptDiff,
-  computePromptSourceHash,
-  evaluatePromptCompleteness,
-  getActivePromptVersion,
-  getLinkedAssets,
-  isPromptStale,
-  synthesizeMasterPrompt,
-} from '../engine/promptEngine';
+import type { Episode, Project, Shot, SkillCartridge } from '../types/studio';
 import {
   VIDEO_PROVIDER_ADAPTERS,
-  createMockGenerationJob,
+  computeClipDeliveryGroups,
+  computePromptDiff,
+  deriveNegativeConstraints,
+  getActivePromptVersion,
   getProviderAdapter,
-  loadPreferredProviderId,
-  savePreferredProviderId,
-} from '../providers/providerRegistry';
+  isPromptStale,
+} from '../machine/compileEngine';
 
 interface PromptWorkspaceProps {
   project: Project;
-  initialShotId?: string;
-  mediaJobs?: MediaGenerationJob[];
-  mediaConfig?: MediaConfig;
-  onGenerateMedia?: (req: MediaGenSubmitInput) => Promise<void>;
-  onUpdateProject: (updater: (prev: Project) => Project, logSummary?: string) => void;
+  episode: Episode;
+  cartridge: SkillCartridge | null;
+  selectedShotId: string;
+  onSelectShot: (shotId: string) => void;
+  onCompileShot: (episodeId: string, shotId: string) => void;
+  onCompileAllStale: (episodeId: string) => void;
+  onSaveManualPrompt: (
+    episodeId: string,
+    shotId: string,
+    masterPrompt: string,
+    continuityConstraints: string,
+    note: string
+  ) => void;
+  onUpdateManualNegatives: (episodeId: string, shotId: string, manualNegatives: string) => void;
+  onSwitchPromptVersion: (episodeId: string, shotId: string, version: number) => void;
+  onRunMockJob: (episodeId: string, shotId: string, providerId: string) => void;
   onExportMarkdown: (providerId: string) => void;
-  onExportJSON: () => void;
-  onNotify: (msg: string) => void;
 }
 
 export function PromptWorkspace({
   project,
-  initialShotId,
-  mediaJobs = [],
-  mediaConfig = DEFAULT_MEDIA_CONFIG,
-  onGenerateMedia,
-  onUpdateProject,
+  episode,
+  cartridge,
+  selectedShotId,
+  onSelectShot,
+  onCompileShot,
+  onCompileAllStale,
+  onSaveManualPrompt,
+  onUpdateManualNegatives,
+  onSwitchPromptVersion,
+  onRunMockJob,
   onExportMarkdown,
-  onExportJSON,
-  onNotify,
 }: PromptWorkspaceProps) {
-  const [selectedShotId, setSelectedShotId] = useState<string>(
-    initialShotId || project.shots[0]?.id || ''
-  );
-  const [providerId, setProviderId] = useState<string>(() => loadPreferredProviderId());
-  const updateProviderId = (nextId: string) => {
-    setProviderId(nextId);
-    savePreferredProviderId(nextId);
-  };
-  const [copied, setCopied] = useState(false);
+  const [providerId, setProviderId] = useState(VIDEO_PROVIDER_ADAPTERS[0].config.id);
+  const [draftMaster, setDraftMaster] = useState('');
+  const [draftContinuity, setDraftContinuity] = useState('');
+  const [draftNote, setDraftNote] = useState('');
+  const [compareVersion, setCompareVersion] = useState<number | null>(null);
+  const [copiedNotice, setCopiedNotice] = useState(false);
 
-  const activeShot =
-    project.shots.find((s) => s.id === selectedShotId) ?? project.shots[0] ?? null;
+  const sortedShots = [...episode.shots].sort((a, b) => a.order - b.order);
+  const activeShot: Shot | undefined =
+    episode.shots.find((s) => s.id === selectedShotId) ?? sortedShots[0];
 
-  const activeVersion = activeShot ? getActivePromptVersion(activeShot) : undefined;
-
-  const [draftPrompt, setDraftPrompt] = useState(activeVersion?.masterPrompt ?? '');
-  const [draftNegative, setDraftNegative] = useState(activeVersion?.negativeConstraints ?? '');
-  const [draftContinuity, setDraftContinuity] = useState(
-    activeVersion?.continuityConstraints ?? ''
-  );
-  const [versionNote, setVersionNote] = useState('');
-
-  // Version diff state
-  const [showDiff, setShowDiff] = useState(false);
-  const [compareFromVer, setCompareFromVer] = useState<number>(1);
-  const [compareToVer, setCompareToVer] = useState<number>(activeShot?.activePromptVersion ?? 1);
+  const activePv = activeShot ? getActivePromptVersion(activeShot) : undefined;
 
   useEffect(() => {
-    if (!activeShot) return;
-    const pv = getActivePromptVersion(activeShot);
-    setDraftPrompt(pv?.masterPrompt ?? '');
-    setDraftNegative(pv?.negativeConstraints ?? '');
-    setDraftContinuity(pv?.continuityConstraints ?? '');
-    const versions = activeShot.promptVersions.map((v) => v.version);
-    setCompareFromVer(versions[0] ?? 1);
-    setCompareToVer(activeShot.activePromptVersion);
-  }, [activeShot?.id, activeShot?.activePromptVersion]);
-
-  const linkedAssets = useMemo(
-    () => (activeShot ? getLinkedAssets(project, activeShot) : []),
-    [project, activeShot]
-  );
-
-  const completeness = useMemo(() => {
-    if (!activeShot) return null;
-    return evaluatePromptCompleteness(activeShot, {
-      id: 'draft',
-      version: activeShot.activePromptVersion,
-      createdAt: '',
-      author: '创作者',
-      note: '',
-      masterPrompt: draftPrompt,
-      negativeConstraints: draftNegative,
-      continuityConstraints: draftContinuity,
-    });
-  }, [activeShot, draftPrompt, draftNegative, draftContinuity]);
-
-  const adaptedPreview = useMemo(() => {
-    if (!activeShot) return null;
-    const adapter = getProviderAdapter(providerId);
-    return adapter.adaptPrompt({
-      project,
-      shot: activeShot,
-      masterPrompt: draftPrompt,
-      negativeConstraints: draftNegative,
-      continuityConstraints: draftContinuity,
-    });
-  }, [project, activeShot, providerId, draftPrompt, draftNegative, draftContinuity]);
-
-  const diffLines = useMemo(() => {
-    if (!activeShot || !showDiff) return [];
-    const fromObj = activeShot.promptVersions.find((v) => v.version === compareFromVer);
-    const toObj = activeShot.promptVersions.find((v) => v.version === compareToVer);
-    return computePromptDiff(fromObj?.masterPrompt ?? '', toObj?.masterPrompt ?? '');
-  }, [activeShot, showDiff, compareFromVer, compareToVer]);
-
-  const handleResynthesize = () => {
-    if (!activeShot) return;
-    const compiled = synthesizeMasterPrompt(project, activeShot);
-    setDraftPrompt(compiled.masterPrompt);
-    setDraftNegative(compiled.negativeConstraints);
-    setDraftContinuity(compiled.continuityConstraints);
-    setVersionNote('根据当前镜头规格与锁定资产重新合成');
-    onNotify(`已从 ${activeShot.code} 结构化规格重新合成草稿（请点击「保存为新版本」存档）`);
-  };
-
-  const activeShotStale = useMemo(
-    () => (activeShot ? isPromptStale(project, activeShot, activeVersion) : false),
-    [project, activeShot, activeVersion]
-  );
-
-  const handleSaveNewVersion = () => {
-    if (!activeShot || !draftPrompt.trim()) {
-      onNotify('主提示词不能为空，请先填写或合成 Prompt。');
-      return;
+    if (activePv) {
+      setDraftMaster(activePv.masterPrompt);
+      setDraftContinuity(activePv.continuityConstraints);
+      setDraftNote('');
+      setCompareVersion(null);
     }
-    const nextVer =
-      activeShot.promptVersions.reduce((max, v) => Math.max(max, v.version), 0) + 1;
-    const newVersion: PromptVersion = {
-      id: `pv-${activeShot.id}-v${nextVer}`,
-      version: nextVer,
-      createdAt: new Date().toISOString(),
-      author: '创作者',
-      note: versionNote.trim() || `更新版本 v${nextVer}`,
-      masterPrompt: draftPrompt.trim(),
-      negativeConstraints: draftNegative.trim(),
-      continuityConstraints: draftContinuity.trim(),
-      sourceHash: computePromptSourceHash(project, activeShot),
-    };
+  }, [activeShot?.id, activePv?.version, activePv?.masterPrompt]);
 
-    onUpdateProject(
-      (prev) => ({
-        ...prev,
-        shots: prev.shots.map((sh) =>
-          sh.id === activeShot.id
-            ? {
-                ...sh,
-                activePromptVersion: nextVer,
-                promptVersions: [...sh.promptVersions, newVersion],
-              }
-            : sh
-        ),
-      }),
-      `保存 ${activeShot.code} Prompt 新版本 v${nextVer}`
-    );
-    setVersionNote('');
-    onNotify(`已保存 ${activeShot.code} Prompt v${nextVer}`);
-  };
+  const adapter = getProviderAdapter(providerId);
+  const clipGroups = computeClipDeliveryGroups(
+    episode.shots,
+    Math.min(cartridge?.budget.defaultClipMaxSec ?? 10, adapter.config.maxDurationSec)
+  );
 
-  const handleCopyPrompt = async () => {
-    if (!adaptedPreview) return;
+  const staleCount = episode.shots.filter(
+    (s) => isPromptStale(project, episode, s, cartridge).stale
+  ).length;
+
+  const activeStale = activeShot
+    ? isPromptStale(project, episode, activeShot, cartridge)
+    : null;
+  const derivedNeg = activeShot
+    ? deriveNegativeConstraints(project, activeShot, cartridge)
+    : null;
+  const adapted =
+    activeShot && activePv
+      ? adapter.adaptPrompt({ project, shot: activeShot, promptVersion: activePv })
+      : null;
+
+  const comparePv =
+    activeShot && compareVersion !== null
+      ? activeShot.promptVersions.find((v) => v.version === compareVersion)
+      : undefined;
+
+  const handleCopy = async () => {
+    if (!adapted) return;
     try {
-      await navigator.clipboard.writeText(adaptedPreview.adaptedPrompt);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-      onNotify('已复制当前适配视图 Prompt 到剪贴板');
+      await navigator.clipboard.writeText(adapted.adaptedPrompt);
+      setCopiedNotice(true);
+      setTimeout(() => setCopiedNotice(false), 1800);
     } catch {
-      onNotify('浏览器限制了剪贴板权限，请手动选中复制。');
+      setCopiedNotice(false);
     }
-  };
-
-  const handleSubmitMockJob = () => {
-    if (!activeShot || !adaptedPreview) return;
-    const job = createMockGenerationJob(
-      project,
-      activeShot,
-      providerId,
-      adaptedPreview.adaptedPrompt
-    );
-    onUpdateProject(
-      (prev) => ({
-        ...prev,
-        mockJobs: [job, ...prev.mockJobs],
-      }),
-      `通过 ${job.providerName} 提交 Mock 校验任务 ${job.id}（${job.shotCode}）`
-    );
-    onNotify(`已通过 Provider Adapter 接口创建 Mock 预检任务 ${job.id}（未改动原始资产）`);
   };
 
   return (
-    <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 py-7 space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-[#111827]">Prompt 工作台</h1>
-          <p className="text-sm text-[#64748B] mt-1">
-            将结构化镜头与资产规范转为通用模型无关 Prompt，支持 Provider Adapter 只读适配预览、版本对比与制作包导出。
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => onExportMarkdown(providerId)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] whitespace-nowrap"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>导出 Markdown 制作包</span>
-          </button>
-          <button
-            type="button"
-            onClick={onExportJSON}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] whitespace-nowrap"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>导出结构化 JSON</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Shot Selector & Provider Adapter Switcher */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white border border-[#E2E8F0] rounded-lg p-4">
-        <div className="flex items-center gap-3 flex-wrap">
-          <label htmlFor="prompt-shot-select" className="text-xs font-medium text-[#64748B]">
-            选择镜头
-          </label>
-          <select
-            id="prompt-shot-select"
-            value={activeShot?.id ?? ''}
-            onChange={(e) => setSelectedShotId(e.target.value)}
-            className="rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-1.5 text-xs font-medium text-[#111827]"
-          >
-            {project.shots.map((sh) => (
-              <option key={sh.id} value={sh.id}>
-                {sh.code} · {sh.title}（当前 v{sh.activePromptVersion}）
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="flex items-center gap-1 p-1 bg-[#EEF1F5] rounded-md overflow-x-auto">
-          {VIDEO_PROVIDER_ADAPTERS.map((adapter) => (
-            <button
-              key={adapter.config.id}
-              type="button"
-              onClick={() => updateProviderId(adapter.config.id)}
-              className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                providerId === adapter.config.id
-                  ? 'bg-white text-[#111827] shadow-xs'
-                  : 'text-[#475569] hover:text-[#111827]'
-              }`}
-            >
-              {adapter.config.id === 'universal'
-                ? 'Universal 通用'
-                : adapter.config.name.replace('（Mock 预留接口）', ' (Mock)')}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {!activeShot ? (
-        <div className="bg-white border border-[#E2E8F0] rounded-lg p-12 text-center text-sm text-[#64748B]">
-          当前项目暂无镜头，请先在「分镜与镜头工作台」添加镜头。
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          {/* Left: Model-Agnostic Master Prompt Editor + Version History */}
-          <div className="xl:col-span-7 space-y-5">
-            <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-semibold text-[#111827]">
-                      通用模型无关 Master Prompt（{activeShot.code} · v{activeShot.activePromptVersion}）
-                    </h2>
-                    {activeShotStale && (
-                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
-                        规格已变更 · 建议重新合成
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-[#64748B] mt-0.5">
-                    编辑并版本化管理核心提示词，不绑定具体视频模型语法。
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleResynthesize}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] whitespace-nowrap"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>从镜头规格重新合成</span>
-                </button>
-              </div>
-
-              <div>
-                <label htmlFor="master-prompt-input" className="sr-only">
-                  主提示词
-                </label>
-                <textarea
-                  id="master-prompt-input"
-                  rows={8}
-                  value={draftPrompt}
-                  onChange={(e) => setDraftPrompt(e.target.value)}
-                  className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3.5 py-3 text-[13px] leading-relaxed text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label htmlFor="negative-constraints" className="block text-xs font-medium text-[#475569] mb-1">
-                    负面约束（Negative Constraints）
-                  </label>
-                  <textarea
-                    id="negative-constraints"
-                    rows={3}
-                    value={draftNegative}
-                    onChange={(e) => setDraftNegative(e.target.value)}
-                    placeholder="禁止出现的元素、画质缺陷或风格漂移"
-                    className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-2 text-xs text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="continuity-constraints" className="block text-xs font-medium text-[#475569] mb-1">
-                    连续性约束（Continuity Locks）
-                  </label>
-                  <textarea
-                    id="continuity-constraints"
-                    rows={3}
-                    value={draftContinuity}
-                    onChange={(e) => setDraftContinuity(e.target.value)}
-                    placeholder="轴线、视线、服装与道具前后承接约束"
-                    className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-2 text-xs text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-[#ECEEF2] flex flex-col sm:flex-row sm:items-center gap-2.5">
-                <label htmlFor="prompt-version-note" className="sr-only">
-                  版本变更说明
-                </label>
-                <input
-                  id="prompt-version-note"
-                  type="text"
-                  value={versionNote}
-                  onChange={(e) => setVersionNote(e.target.value)}
-                  placeholder="填写本次 Prompt 版本修订备注（可选）..."
-                  className="flex-1 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-2 text-xs text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={handleSaveNewVersion}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] whitespace-nowrap shrink-0"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  <span>保存为新版本 (v{activeShot.promptVersions.length + 1})</span>
-                </button>
-              </div>
+    <div className="space-y-5">
+      {/* Top Delivery CLIP Groups & Global Recompile Bar */}
+      <section className="bg-white border border-zinc-200 rounded-lg p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="text-[13px] font-semibold text-zinc-900">
+              {episode.id} 双轨交付分组（CLIP）与确定性编译状态
             </div>
-
-            {/* Version History & Diff Comparison */}
-            <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-[#111827]">
-                  Prompt 版本历史与对比（共 {activeShot.promptVersions.length} 版）
-                </h3>
-                <button
-                  type="button"
-                  disabled={activeShot.promptVersions.length < 2}
-                  onClick={() => setShowDiff((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-40 whitespace-nowrap"
-                >
-                  <GitCompare className="h-3.5 w-3.5" />
-                  <span>{showDiff ? '收起版本对比' : '版本差异对比'}</span>
-                </button>
-              </div>
-
-              {showDiff && activeShot.promptVersions.length >= 2 && (
-                <div className="p-4 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] space-y-3">
-                  <div className="flex items-center gap-3 text-xs">
-                    <label className="text-[#64748B]">
-                      基准版本
-                      <select
-                        value={compareFromVer}
-                        onChange={(e) => setCompareFromVer(Number(e.target.value))}
-                        className="ml-1.5 rounded border border-[#DCE1E8] bg-white px-2 py-1 font-mono"
-                      >
-                        {activeShot.promptVersions.map((v) => (
-                          <option key={v.id} value={v.version}>
-                            v{v.version}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <span className="text-[#94A3B8]">→</span>
-                    <label className="text-[#64748B]">
-                      目标版本
-                      <select
-                        value={compareToVer}
-                        onChange={(e) => setCompareToVer(Number(e.target.value))}
-                        className="ml-1.5 rounded border border-[#DCE1E8] bg-white px-2 py-1 font-mono"
-                      >
-                        {activeShot.promptVersions.map((v) => (
-                          <option key={v.id} value={v.version}>
-                            v{v.version}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-
-                  <div className="font-mono text-xs space-y-1 bg-white border border-[#ECEEF2] rounded p-3 overflow-x-auto">
-                    {diffLines.map((line, idx) => (
-                      <div
-                        key={idx}
-                        className={`px-2 py-0.5 rounded whitespace-pre-wrap ${
-                          line.type === 'added'
-                            ? 'bg-[#ECFDF5] text-[#065F46]'
-                            : line.type === 'removed'
-                            ? 'bg-[#FEF2F2] text-[#991B1B] line-through'
-                            : 'text-[#475569]'
-                        }`}
-                      >
-                        {line.type === 'added' ? '+ ' : line.type === 'removed' ? '- ' : '  '}
-                        {line.text}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="divide-y divide-[#ECEEF2]">
-                {[...activeShot.promptVersions].reverse().map((pv) => {
-                  const isCurrent = pv.version === activeShot.activePromptVersion;
-                  return (
-                    <div key={pv.id} className="py-3 flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-mono font-semibold text-[#111827]">
-                            v{pv.version}
-                          </span>
-                          <span className="text-[#64748B]">· {pv.author}</span>
-                          {isCurrent && (
-                            <span className="text-[#16A34A] font-medium">· 当前生效</span>
-                          )}
-                        </div>
-                        <p className="text-xs text-[#475569] mt-1">{pv.note}</p>
-                      </div>
-                      {!isCurrent && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateProject(
-                              (prev) => ({
-                                ...prev,
-                                shots: prev.shots.map((sh) =>
-                                  sh.id === activeShot.id
-                                    ? { ...sh, activePromptVersion: pv.version }
-                                    : sh
-                                ),
-                              }),
-                              `将 ${activeShot.code} Prompt 切换至 v${pv.version}`
-                            )
-                          }
-                          className="text-xs font-medium text-[#C2410C] hover:underline shrink-0"
-                        >
-                          恢复此版本
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+            <div className="text-[11px] text-zinc-500 mt-0.5">
+              同源编译哈希校验：当前分集 {staleCount > 0 ? `有 ${staleCount} 个过期失步镜头` : '全部镜头成词已同步'}
             </div>
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {staleCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onCompileAllStale(episode.id)}
+                className="inline-flex items-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-[#C2410C] text-white rounded-md hover:bg-orange-800"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                批量重编译 {staleCount} 个过期镜头
+              </button>
+            )}
+            <select
+              aria-label="选择导出适配通道"
+              value={providerId}
+              onChange={(e) => setProviderId(e.target.value)}
+              className="h-8 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
+            >
+              {VIDEO_PROVIDER_ADAPTERS.map((a) => (
+                <option key={a.config.id} value={a.config.id}>
+                  适配通道：{a.config.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => onExportMarkdown(providerId)}
+              className="inline-flex items-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800"
+            >
+              <Download className="w-3.5 h-3.5" />
+              导出洁净交付包 (.md)
+            </button>
+          </div>
+        </div>
 
-          {/* Right: Provider Adapter Preview + Completeness + Referenced Assets */}
-          <div className="xl:col-span-5 space-y-5">
-            {adaptedPreview && (
-              <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-sm font-semibold text-[#111827]">
-                      Provider 适配输出预览
-                    </h2>
-                    <p className="text-xs text-[#64748B] mt-0.5">
-                      {adaptedPreview.providerName}（只读转换，不覆盖资产原数据）
-                    </p>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {clipGroups.map((grp) => (
+            <div
+              key={grp.groupId}
+              className="border border-zinc-200 rounded-md px-3 py-2 bg-zinc-50/60 text-[11px]"
+            >
+              <div className="flex items-center justify-between font-mono">
+                <span className="font-semibold text-zinc-900">{grp.groupId}</span>
+                <span className="text-zinc-500 tabular-nums">{grp.totalDurationSec}s</span>
+              </div>
+              <div className="mt-0.5 text-zinc-700 font-mono truncate">
+                {grp.shotCodes.join(' → ')}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Main Split */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {/* Left Shot Selector */}
+        <div className="xl:col-span-4 bg-white border border-zinc-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-zinc-200 text-[12px] font-semibold text-zinc-900">
+            分镜提示词清单（{sortedShots.length} 镜）
+          </div>
+          <div className="divide-y divide-zinc-100 max-h-[70vh] overflow-y-auto">
+            {sortedShots.map((shot) => {
+              const selected = activeShot?.id === shot.id;
+              const stale = isPromptStale(project, episode, shot, cartridge);
+              const pv = getActivePromptVersion(shot);
+              return (
+                <button
+                  key={shot.id}
+                  type="button"
+                  onClick={() => onSelectShot(shot.id)}
+                  className={`w-full text-left p-3.5 transition-colors ${
+                    selected ? 'bg-zinc-100' : 'hover:bg-zinc-50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[11px] font-mono">
+                    <span className="font-semibold text-zinc-900">
+                      {shot.code} · v{pv?.version ?? 0}
+                    </span>
+                    <span
+                      className={
+                        stale.stale ? 'text-[#C2410C] font-medium' : 'text-emerald-700'
+                      }
+                    >
+                      {stale.stale ? '哈希失步' : '已同步'}
+                    </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleCopyPrompt}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
-                  >
-                    {copied ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-[#16A34A]" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>复制 Prompt</span>
-                      </>
-                    )}
-                  </button>
+                  <div className="text-[12px] font-medium text-zinc-800 truncate mt-0.5">
+                    {shot.title}
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-400 mt-0.5">
+                    {pv?.sourceHash || 'MISSING'} {pv?.isManualOverride ? '· 人工改稿' : ''}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right Compiler & Non-Silent Adapter View */}
+        <div className="xl:col-span-8 space-y-5">
+          {!activeShot || !activePv ? (
+            <div className="bg-white border border-zinc-200 rounded-lg p-12 text-center text-[13px] text-zinc-500">
+              当前无选定镜头。
+            </div>
+          ) : (
+            <>
+              <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-zinc-200">
+                  <div>
+                    <div className="text-[11px] font-mono text-zinc-500">
+                      {activeShot.code} · 当前生效 v{activePv.version} · 哈希 {activePv.sourceHash}
+                      {activePv.isManualOverride ? ' · 人工改稿生效（优先交付）' : ' · 确定性编译'}
+                    </div>
+                    <h2 className="text-[15px] font-semibold text-zinc-900 mt-0.5">
+                      {activeShot.title} · Master Prompt 工作台
+                    </h2>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onCompileShot(episode.id, activeShot.id)}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 text-[12px] font-medium border border-zinc-200 rounded-md hover:bg-zinc-50"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      确定性重编译
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSaveManualPrompt(
+                          episode.id,
+                          activeShot.id,
+                          draftMaster,
+                          draftContinuity,
+                          draftNote.trim() || '人工精修定稿'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      保存为新版本
+                    </button>
+                  </div>
                 </div>
 
-                {adaptedPreview.warnings.length > 0 && (
-                  <div className="p-3 rounded-md bg-[#FFFBEB] border border-[#FDE68A] text-xs text-[#92400E] space-y-1">
-                    {adaptedPreview.warnings.map((w, idx) => (
-                      <div key={idx}>· {w}</div>
-                    ))}
+                {activeStale?.stale && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-md px-3.5 py-2.5 text-[12px] text-amber-900 flex items-center justify-between gap-2">
+                    <span>
+                      ⚠ 上游分镜契约、视觉宪法或锁定资产已变更（当前哈希 {activeStale.currentHash}{' '}
+                      ≠ 生效词哈希 {activeStale.promptHash}），建议重新确定性编译。
+                    </span>
                   </div>
                 )}
 
-                <pre className="p-3.5 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] text-xs font-mono text-[#1E293B] whitespace-pre-wrap leading-relaxed overflow-x-auto">
-                  {adaptedPreview.adaptedPrompt}
-                </pre>
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    主提示词（Master Prompt · 导出时逐字交付）
+                  </label>
+                  <textarea
+                    rows={6}
+                    value={draftMaster}
+                    onChange={(e) => setDraftMaster(e.target.value)}
+                    className="w-full p-3 text-[12px] font-mono leading-relaxed border border-zinc-200 rounded-md bg-zinc-50/40 focus:bg-white focus:outline-none focus:border-zinc-400"
+                  />
+                </div>
 
-                <div className="text-xs text-[#475569] space-y-1">
-                  <div className="font-medium text-[#334155]">适配参数包：</div>
-                  <div className="font-mono text-[11px] text-[#64748B]">
-                    {Object.entries(adaptedPreview.parameters)
-                      .map(([k, v]) => `${k}=${String(v)}`)
-                      .join(' · ')}
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    连续性锁定锚点（Continuity Constraints）
+                  </label>
+                  <input
+                    type="text"
+                    value={draftContinuity}
+                    onChange={(e) => setDraftContinuity(e.target.value)}
+                    className="w-full h-9 px-3 text-[12px] border border-zinc-200 rounded-md"
+                  />
+                </div>
+
+                {/* Single Source of Truth Negative Derivation + Manual Preservation */}
+                <div className="border border-zinc-200 rounded-md p-3.5 bg-zinc-50/50 space-y-2.5">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="font-semibold text-zinc-900">
+                      负面约束单一真相派生（上限 {cartridge?.budget.negativeConstraintMaxCount ?? 6} 条 + 人工附加永久保留）
+                    </span>
+                    <span className="font-mono text-[11px] text-zinc-500">
+                      共 {derivedNeg?.items.length ?? 0} 条
+                    </span>
+                  </div>
+                  <div className="text-[12px] text-zinc-700 leading-relaxed">
+                    {activePv.negativeConstraints}
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                      人工附加负面项（分号分隔；重编译时永不静默丢弃）
+                    </label>
+                    <input
+                      type="text"
+                      value={activeShot.manualNegativeAdditions ?? ''}
+                      onChange={(e) =>
+                        onUpdateManualNegatives(episode.id, activeShot.id, e.target.value)
+                      }
+                      placeholder="例如：禁止前景玻璃出现现代广告牌反光"
+                      className="w-full h-8 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
+                    />
                   </div>
                 </div>
 
-                {onGenerateMedia && (() => {
-                  const activeImgJob = mediaJobs.find(
-                    (j) =>
-                      j.targetType === 'shot' &&
-                      j.targetId === activeShot.id &&
-                      j.kind === 'image' &&
-                      (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
-                  );
-                  const activeVidJob = mediaJobs.find(
-                    (j) =>
-                      j.targetType === 'shot' &&
-                      j.targetId === activeShot.id &&
-                      j.kind === 'video' &&
-                      (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
-                  );
-                  const refAssets = linkedAssets.filter((a) => Boolean(a.referenceStorageKey));
-                  return (
-                    <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    本次人工保存版本说明（选填）
+                  </label>
+                  <input
+                    type="text"
+                    value={draftNote}
+                    onChange={(e) => setDraftNote(e.target.value)}
+                    placeholder="例如：微调高光与雨滴反光用词"
+                    className="w-full h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md"
+                  />
+                </div>
+              </section>
+
+              {/* Non-Silent Provider Adapter Preview */}
+              {adapted && (
+                <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-[14px] font-semibold text-zinc-900">
+                        非静默通道适配预览：{adapted.providerName}
+                      </h3>
+                      <p className="text-[11px] text-zinc-500 mt-0.5">
+                        {adapter.config.promptFormatNote}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        disabled={Boolean(activeImgJob)}
-                        onClick={() =>
-                          void onGenerateMedia({
-                            projectId: project.id,
-                            targetType: 'shot',
-                            targetId: activeShot.id,
-                            kind: 'image',
-                            engine: mediaConfig.defaultImageEngine,
-                            prompt: adaptedPreview.adaptedPrompt,
-                            ratio: project.aspectRatio,
-                            refStorageKeys: refAssets.map((a) => a.referenceStorageKey!),
-                            refTitles: refAssets.map((a) => a.name),
-                          })
-                        }
-                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-[#C2410C] text-xs font-medium text-white hover:bg-[#9A3412] disabled:opacity-50"
+                        onClick={handleCopy}
+                        className="inline-flex items-center gap-1 h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md hover:bg-zinc-50"
                       >
-                        <span>{activeImgJob ? '生成分镜图中...' : '生成分镜图'}</span>
+                        <Copy className="w-3.5 h-3.5" />
+                        {copiedNotice ? '已复制' : '复制适配词'}
                       </button>
                       <button
                         type="button"
-                        disabled={Boolean(activeVidJob)}
-                        onClick={() =>
-                          void onGenerateMedia({
-                            projectId: project.id,
-                            targetType: 'shot',
-                            targetId: activeShot.id,
-                            kind: 'video',
-                            engine: 'muse',
-                            prompt: adaptedPreview.adaptedPrompt,
-                            ratio: project.aspectRatio,
-                            durationSec: activeShot.durationSec,
-                            refStorageKeys: [
-                              ...(activeShot.previewImageStorageKey
-                                ? [activeShot.previewImageStorageKey]
-                                : []),
-                              ...refAssets.map((a) => a.referenceStorageKey!),
-                            ],
-                            refTitles: [
-                              ...(activeShot.previewImageStorageKey
-                                ? [`${activeShot.code} 分镜首帧`]
-                                : []),
-                              ...refAssets.map((a) => a.name),
-                            ],
-                          })
-                        }
-                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50"
+                        onClick={() => onRunMockJob(episode.id, activeShot.id, providerId)}
+                        className="inline-flex items-center gap-1 h-8 px-3 text-[12px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800"
                       >
-                        <span>{activeVidJob ? '生成视频中...' : '生成镜头视频'}</span>
+                        <Play className="w-3.5 h-3.5" />
+                        提交 Mock 校验任务
                       </button>
                     </div>
-                  );
-                })()}
+                  </div>
 
-                <button
-                  type="button"
-                  onClick={handleSubmitMockJob}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] text-xs font-medium text-[#111827] hover:bg-[#F1F5F9]"
-                >
-                  <Send className="h-3.5 w-3.5 text-[#C2410C]" />
-                  <span>提交 Mock Provider 预检任务（阶段一模拟接口）</span>
-                </button>
-              </div>
-            )}
-
-            {/* Completeness Check */}
-            {completeness && (
-              <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-[#111827]">Prompt 完整性检查</h3>
-                  <span
-                    className={`font-mono text-xs font-semibold tabular-nums ${
-                      completeness.passedCount === completeness.totalCount
-                        ? 'text-[#16A34A]'
-                        : 'text-[#C2410C]'
-                    }`}
-                  >
-                    {completeness.passedCount} / {completeness.totalCount} 通过
-                  </span>
-                </div>
-                <div className="divide-y divide-[#ECEEF2]">
-                  {completeness.items.map((item) => (
-                    <div key={item.key} className="py-2 flex items-start justify-between gap-3 text-xs">
-                      <div>
-                        <div className="font-medium text-[#111827]">{item.label}</div>
-                        <div className="text-[11px] text-[#64748B] mt-0.5">{item.detail}</div>
+                  {/* Explicit Warnings (Zero Silent Drop) */}
+                  {adapted.warnings.length > 0 ? (
+                    <div className="bg-amber-50 border border-amber-200 rounded-md p-3 space-y-1">
+                      <div className="text-[12px] font-semibold text-amber-900 flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-[#C2410C]" />
+                        适配器显式警告（{adapted.warnings.length} 条 · 将同步携带进导出交付包）
                       </div>
-                      {item.passed ? (
-                        <CheckCircle2 className="h-4 w-4 text-[#16A34A] shrink-0 mt-0.5" />
-                      ) : (
-                        <AlertCircle className="h-4 w-4 text-[#DC2626] shrink-0 mt-0.5" />
-                      )}
+                      {adapted.warnings.map((w, i) => (
+                        <div key={i} className="text-[12px] text-amber-900">
+                          • {w}
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
+                  ) : (
+                    <div className="text-[12px] text-emerald-700 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4" />
+                      当前镜头参数与提示词可无损交付至 {adapted.providerName}。
+                    </div>
+                  )}
 
-            {/* Reference Assets Checklist */}
-            <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-[#111827]">参考资产清单</h3>
-                <span className="text-xs text-[#64748B] tabular-nums">
-                  {linkedAssets.length} 项关联
-                </span>
-              </div>
-              {linkedAssets.length === 0 ? (
-                <p className="text-xs text-[#64748B]">当前镜头未关联参考资产，建议在分镜工作台补充。</p>
-              ) : (
-                <div className="divide-y divide-[#ECEEF2]">
-                  {linkedAssets.map((asset) => (
-                    <div key={asset.id} className="py-2.5 text-xs">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-[#111827]">
-                          <span className="font-mono text-[#C2410C] mr-1.5">{asset.code}</span>
-                          {asset.name}
-                        </span>
-                        <span className="font-mono text-[#64748B]">
-                          v{asset.version} · {asset.status}
-                        </span>
-                      </div>
-                      <p className="text-[#64748B] mt-0.5 line-clamp-1">{asset.summary}</p>
-                    </div>
-                  ))}
-                </div>
+                  <pre className="p-3.5 bg-zinc-950 text-zinc-100 rounded-md text-[11px] font-mono whitespace-pre-wrap leading-relaxed overflow-x-auto">
+                    {adapted.adaptedPrompt}
+                  </pre>
+
+                  <div className="text-[11px] font-mono text-zinc-500 flex flex-wrap gap-x-4 gap-y-1">
+                    {Object.entries(adapted.parameters).map(([k, v]) => (
+                      <span key={k}>
+                        {k}: <strong className="text-zinc-800">{String(v)}</strong>
+                      </span>
+                    ))}
+                  </div>
+                </section>
               )}
-            </div>
-          </div>
+
+              {/* Prompt Version History & Diff */}
+              <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-3">
+                <div className="text-[13px] font-semibold text-zinc-900">
+                  版本历史与差异比对（共 {activeShot.promptVersions.length} 版）
+                </div>
+                <div className="divide-y divide-zinc-100 border border-zinc-200 rounded-md">
+                  {[...activeShot.promptVersions]
+                    .sort((a, b) => b.version - a.version)
+                    .map((pv) => {
+                      const isCurrent = pv.version === activeShot.activePromptVersion;
+                      return (
+                        <div
+                          key={pv.id}
+                          className="p-3 text-[12px] flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div>
+                            <span className="font-mono font-semibold text-zinc-900">
+                              v{pv.version}
+                            </span>
+                            <span className="text-zinc-500 ml-2">
+                              {pv.author} · {pv.note}
+                            </span>
+                            <span className="font-mono text-[11px] text-zinc-400 ml-2">
+                              {pv.sourceHash}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {!isCurrent && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCompareVersion(
+                                      compareVersion === pv.version ? null : pv.version
+                                    )
+                                  }
+                                  className="text-[11px] text-zinc-600 hover:text-zinc-900 underline"
+                                >
+                                  {compareVersion === pv.version ? '收起对比' : '对比差异'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onSwitchPromptVersion(episode.id, activeShot.id, pv.version)
+                                  }
+                                  className="h-7 px-2.5 text-[11px] font-medium border border-zinc-200 rounded hover:bg-zinc-50"
+                                >
+                                  切换生效
+                                </button>
+                              </>
+                            )}
+                            {isCurrent && (
+                              <span className="text-[11px] font-medium text-emerald-700">
+                                当前生效
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+
+                {comparePv && (
+                  <div className="border border-zinc-200 rounded-md p-3 bg-zinc-50 font-mono text-[11px] space-y-1">
+                    <div className="font-semibold text-zinc-800 mb-1.5">
+                      差异比对：v{comparePv.version} → 当前 v{activePv.version}
+                    </div>
+                    {computePromptDiff(comparePv.masterPrompt, activePv.masterPrompt).map(
+                      (line, idx) => (
+                        <div
+                          key={idx}
+                          className={
+                            line.type === 'added'
+                              ? 'bg-emerald-100/70 text-emerald-900 px-1.5 py-0.5'
+                              : line.type === 'removed'
+                              ? 'bg-red-100/70 text-red-900 px-1.5 py-0.5'
+                              : 'text-zinc-600 px-1.5 py-0.5'
+                          }
+                        >
+                          {line.type === 'added' ? '+ ' : line.type === 'removed' ? '- ' : '  '}
+                          {line.text}
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+              </section>
+            </>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }

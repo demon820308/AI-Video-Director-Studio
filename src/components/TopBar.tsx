@@ -1,201 +1,161 @@
-import { Menu, Plus, Cpu, Sparkles, Layers, ChevronUp, Clapperboard } from 'lucide-react';
-import { motion } from 'motion/react';
-import type { Project, WorkspaceView } from '../types/studio';
-import type { LlmConfigStore } from '../lib/llmClient';
-import type { CanvasQueueStats } from '../lib/yoyoCanvasClient';
+import React from 'react';
+import { Menu, Plus, ShieldCheck, Sparkles, Download } from 'lucide-react';
+import type { Episode, Project, SkillCartridge, WorkspaceView } from '../types/studio';
 
 interface TopBarProps {
-  projects?: Project[];
-  activeProject: Project;
   activeView: WorkspaceView;
-  studioMode?: 'simple' | 'pro';
-  canvasOpen?: boolean;
-  canvasConnected?: boolean;
-  canvasQueueStats?: CanvasQueueStats;
-  llmStore?: LlmConfigStore;
-  showLlmSwitcher?: boolean;
-  onSelectProject?: (projectId: string) => void;
-  onSelectLlmProfile?: (profileId: string) => void;
-  onToggleCanvas?: () => void;
-  onToggleStudioMode?: () => void;
-  onOpenSettings?: () => void;
-  onOpenMobileNav: () => void;
+  activeProject: Project;
+  activeEpisode: Episode | undefined;
+  activeCartridge: SkillCartridge | null;
+  onOpenMobileMenu: () => void;
   onOpenNewProject: () => void;
-  onQuickExportMarkdown: () => void;
+  onRunQA: () => void;
+  onExportPack: () => void;
+  onExportFullProject?: () => void;
+  onRunQuickSkill?: () => void;
+  isSkillRunning?: boolean;
 }
 
-const VIEW_LABELS: Record<WorkspaceView, string> = {
-  projects: '项目库',
-  overview: '① 立项与总纲',
-  story: '② 故事与拆场',
-  assets: '③ 角色与资产',
-  storyboard: '④ 分镜与调度',
-  prompts: '⑤ Prompt 导出',
-  qa: '质检 QA',
-  settings: '模型与设置',
+const VIEW_TITLES: Record<WorkspaceView, { title: string; subtitle: string }> = {
+  projects: {
+    title: '项目工作台',
+    subtitle: '管理全量影片项目、挂载卡带与检查点续跑进度',
+  },
+  prep: {
+    title: '筹备期与开机门',
+    subtitle: '两期流程、四维标签路由、定调拍板、视觉宪法与四项定版硬门',
+  },
+  assets: {
+    title: '资产库与定版',
+    subtitle: '角色、场景与道具参考权威建档，定版后严格遵循只读与正式解冻协议',
+  },
+  memory: {
+    title: '记忆与场记单',
+    subtitle: '身份/空间/状态/决策四类账本、出处拦截与本集《场记单》裁剪投影',
+  },
+  episodes: {
+    title: '分集统筹与拆场',
+    subtitle: '按集喂入剧情、确认出场表、注入场记单并拆解物理场次',
+  },
+  storyboard: {
+    title: '导演分镜与审片',
+    subtitle: '结构化分镜契约、180° 轴线机位图与毛片回传审片通道',
+  },
+  prompts: {
+    title: '打板成词与交付',
+    subtitle: '确定性编译（sourceHash 防过期）、CLIP 分组、非静默适配与洁净导出',
+  },
+  qa: {
+    title: '治理与 QA 中心',
+    subtitle: '阶段工件校验、卡带注册规则检查、记忆审计与人工确认修复',
+  },
+  workshop: {
+    title: '收纳包与卡带工坊',
+    subtitle: '独立收纳包管理、五件套可视化编排、自动化沙盒试装与提案制 AI 制带',
+  },
+  settings: {
+    title: '专家与机器设置',
+    subtitle: '当前项目卡带版本状态、专家红线/方法段隔离、通道注册表与数据导入导出',
+  },
 };
 
 export function TopBar({
-  projects = [],
-  activeProject,
   activeView,
-  studioMode = 'pro',
-  canvasOpen = false,
-  canvasConnected = false,
-  canvasQueueStats,
-  llmStore,
-  showLlmSwitcher = false,
-  onSelectProject,
-  onSelectLlmProfile,
-  onToggleCanvas,
-  onToggleStudioMode,
-  onOpenSettings,
-  onOpenMobileNav,
+  activeProject,
+  activeEpisode,
+  activeCartridge,
+  onOpenMobileMenu,
   onOpenNewProject,
-  onQuickExportMarkdown,
+  onRunQA,
+  onExportPack,
+  onExportFullProject,
+  onRunQuickSkill,
+  isSkillRunning,
 }: TopBarProps) {
-  const activeJobsCount = (canvasQueueStats?.queued ?? 0) + (canvasQueueStats?.working ?? 0);
-  return (
-    <header className="sticky top-0 z-30 flex items-center justify-between gap-4 bg-[#FFFFFF]/95 backdrop-blur-sm border-b border-[#E2E8F0] px-4 sm:px-6 lg:px-8 h-14">
-      <div className="flex items-center gap-3 min-w-0">
-        {studioMode === 'pro' && (
-          <button
-            type="button"
-            onClick={onOpenMobileNav}
-            aria-label="打开导航菜单"
-            className="lg:hidden p-2 -ml-1 text-[#475569] hover:text-[#111827] rounded-md"
-          >
-            <Menu className="h-5 w-5" />
-          </button>
-        )}
+  const meta = VIEW_TITLES[activeView];
 
-        <div className="flex items-center gap-2.5 min-w-0">
-          {studioMode === 'simple' && (
-            <span className="text-[15px] font-bold tracking-tight text-[#111827] whitespace-nowrap">
-              Director Studio
+  return (
+    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-zinc-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+      <div className="flex items-center gap-3 min-w-0">
+        <button
+          type="button"
+          onClick={onOpenMobileMenu}
+          aria-label="打开导航菜单"
+          className="lg:hidden p-1.5 -ml-1.5 text-zinc-600 hover:text-zinc-900 rounded-md"
+        >
+          <Menu className="w-5 h-5" />
+        </button>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <h1 className="text-[15px] font-semibold text-zinc-900 truncate">
+              {meta.title}
+            </h1>
+            <span className="hidden md:inline text-zinc-300">/</span>
+            <span className="hidden md:inline text-[12px] text-zinc-500 truncate">
+              {activeProject.title} ·{' '}
+              {activeCartridge
+                ? `${activeCartridge.manifest.name} v${activeProject.cartridgeVersion ?? activeCartridge.manifest.version}`
+                : '裸机（未插带）'}
+              {activeEpisode ? ` · ${activeEpisode.id}` : ''}
             </span>
-          )}
-          {projects.length > 0 && onSelectProject && (
-            <select
-              aria-label="切换项目"
-              value={activeProject.id}
-              onChange={(e) => onSelectProject(e.target.value)}
-              className="rounded-md border border-[#DCE1E8] bg-[#F8FAFC] px-2.5 py-1 text-xs font-medium text-[#111827] max-w-[180px] truncate"
-            >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.title}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            type="button"
-            onClick={onOpenNewProject}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>新建项目</span>
-          </button>
-          {studioMode === 'pro' && (
-            <nav aria-label="当前位置" className="hidden sm:flex items-center gap-2 text-[13px] min-w-0 pl-1">
-              <span className="text-[#CBD5E1]" aria-hidden="true">/</span>
-              <span className="font-semibold text-[#111827] whitespace-nowrap truncate">
-                {VIEW_LABELS[activeView]}
-              </span>
-            </nav>
-          )}
+          </div>
+          <p className="hidden sm:block text-[11px] text-zinc-500 truncate">
+            {meta.subtitle}
+          </p>
         </div>
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
-        {showLlmSwitcher && llmStore && llmStore.profiles.length > 0 && onSelectLlmProfile && (
-          <div className="hidden md:flex items-center gap-1.5 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-2.5 py-1">
-            <Cpu className="h-3.5 w-3.5 text-[#64748B] shrink-0" />
-            <label htmlFor="topbar-llm-select" className="sr-only">
-              当前推理模型
-            </label>
-            <select
-              id="topbar-llm-select"
-              value={llmStore.activeProfileId}
-              onChange={(e) => onSelectLlmProfile(e.target.value)}
-              className="bg-transparent text-xs font-medium text-[#111827] focus:outline-none max-w-[180px] truncate"
-            >
-              {llmStore.profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.vendor} · {p.model || p.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-        {onToggleCanvas && (
+        {activeView === 'projects' ? (
           <button
             type="button"
-            onClick={onToggleCanvas}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-              canvasOpen
-                ? 'border-[#18181B] bg-[#18181B] text-white hover:bg-[#27272A]'
-                : 'border-[#DCE1E8] bg-white text-[#111827] hover:bg-[#F8FAFC]'
-            }`}
-            title={canvasOpen ? '收起无限画布，返回导演工作站' : '自上而下拉开 YoYo 无限画布'}
+            onClick={onOpenNewProject}
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-zinc-900 text-white text-[12px] font-medium hover:bg-zinc-800 transition-colors"
           >
-            {canvasOpen ? (
-              <ChevronUp className="h-3.5 w-3.5" />
-            ) : (
-              <Layers className="h-3.5 w-3.5 text-[#C2410C]" />
-            )}
-            <span>{canvasOpen ? '导演工作站' : '无限画布'}</span>
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                canvasConnected ? 'bg-[#16A34A]' : 'bg-[#94A3B8]'
-              }`}
-              title={canvasConnected ? 'YoYo画布 3737 已连接' : 'YoYo画布未启动'}
-            />
-            {activeJobsCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full bg-[#C2410C] text-[10px] text-white tabular-nums">
-                {activeJobsCount}
-              </span>
-            )}
+            <Plus className="w-3.5 h-3.5" />
+            新建项目
           </button>
-        )}
-        {onToggleStudioMode && (
-          <div
-            role="group"
-            aria-label="工作模式切换"
-            className="relative inline-flex items-center rounded-full border border-[#DCE1E8] bg-[#F1F5F9] p-0.5 shadow-inner shrink-0"
-          >
-            {(['simple', 'pro'] as const).map((mode) => {
-              const active = studioMode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => {
-                    if (!active) onToggleStudioMode();
-                  }}
-                  aria-pressed={active}
-                  className={`relative z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold transition-colors whitespace-nowrap ${
-                    active ? 'text-white' : 'text-[#475569] hover:text-[#111827]'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="topbar-mode-active-pill"
-                      transition={{ type: 'spring', stiffness: 460, damping: 32 }}
-                      className="absolute inset-0 -z-10 rounded-full bg-gradient-to-r from-[#18181B] to-[#3F3F46] shadow-[0_2px_10px_rgba(194,65,12,0.35)] ring-1 ring-[#C2410C]/40"
-                    />
-                  )}
-                  {mode === 'simple' ? (
-                    <Sparkles className={`h-3 w-3 ${active ? 'text-[#FDBA74]' : 'text-[#64748B]'}`} />
-                  ) : (
-                    <Clapperboard className={`h-3 w-3 ${active ? 'text-[#FDBA74]' : 'text-[#64748B]'}`} />
-                  )}
-                  <span>{mode === 'simple' ? '极简' : '专业'}</span>
-                </button>
-              );
-            })}
-          </div>
+        ) : (
+          <>
+            {onRunQuickSkill && (
+              <button
+                type="button"
+                onClick={onRunQuickSkill}
+                disabled={isSkillRunning}
+                className="hidden sm:inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-zinc-200 bg-white text-zinc-700 text-[12px] font-medium hover:bg-zinc-50 disabled:opacity-50 transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#C2410C]" />
+                {isSkillRunning ? '专家分析中…' : '调用本环节专家'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRunQA}
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-zinc-200 bg-white text-zinc-700 text-[12px] font-medium hover:bg-zinc-50 transition-colors"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-zinc-500" />
+              <span className="hidden sm:inline">运行 QA</span>
+            </button>
+            {onExportFullProject && (
+              <button
+                type="button"
+                onClick={onExportFullProject}
+                className="hidden xl:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-zinc-200 bg-white text-zinc-700 text-[12px] font-medium hover:bg-zinc-50 transition-colors"
+                title="导出项目级全片总交付包（定版物 + 全部分集 + 记忆汇总）"
+              >
+                <Download className="w-3.5 h-3.5 text-zinc-500" />
+                全片交片
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onExportPack}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-zinc-900 text-white text-[12px] font-medium hover:bg-zinc-800 transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              导出本集交付
+            </button>
+          </>
         )}
       </div>
     </header>

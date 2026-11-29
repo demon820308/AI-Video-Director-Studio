@@ -1,751 +1,500 @@
-import { useMemo, useState } from 'react';
-import { Plus, Lock, Unlock, Upload, Trash2, ArrowUpRight, Sparkles, Copy, Check } from 'lucide-react';
-import type {
-  Asset,
-  AssetStatus,
-  AssetType,
-  MediaConfig,
-  MediaGenerationJob,
-  Project,
-} from '../types/studio';
+import React, { useState } from 'react';
+import { Plus, Lock, Unlock, Upload, Trash2, X } from 'lucide-react';
+import type { Asset, AssetType, Project, UnfreezeRecord } from '../types/studio';
+import { calculateImpactScope } from '../machine/greenlightGate';
 import { ResilientImage } from './ResilientImage';
-import { storageAdapter } from '../lib/storageAdapter';
-import { DEFAULT_MEDIA_CONFIG, type MediaGenSubmitInput } from '../lib/mediaClient';
-import { synthesizeAssetImagePrompt } from '../engine/promptEngine';
 
 interface AssetCenterProps {
   project: Project;
-  genBusy?: boolean;
-  mediaJobs?: MediaGenerationJob[];
-  mediaConfig?: MediaConfig;
-  onGenerateMedia?: (req: MediaGenSubmitInput) => Promise<void>;
-  onGenerateAssets?: () => void;
-  onUpdateProject: (updater: (prev: Project) => Project, logSummary?: string) => void;
-  onJumpToShot: (shotId: string) => void;
+  onCreateAsset: (asset: Asset) => void;
+  onUpdateAsset: (assetId: string, patch: Partial<Asset>) => void;
+  onLockAsset: (assetId: string) => void;
+  onUnfreezeAsset: (params: {
+    targetType: Exclude<UnfreezeRecord['targetType'], 'cartridge_swap'>;
+    targetId: string;
+    targetLabel: string;
+    reason: string;
+  }) => void;
+  onDeleteAsset: (assetId: string) => void;
 }
 
 const ASSET_TYPE_LABELS: Record<AssetType, string> = {
-  character: '角色',
-  location: '场景',
-  prop: '道具',
-  wardrobe: '服装与造型',
+  character: '角色主体',
+  location: '取景场景',
+  prop: '核心道具',
+  wardrobe: '服装规范',
   visual_ref: '视觉参考',
-};
-
-const ASSET_DEFAULT_FIELDS: Record<AssetType, string[]> = {
-  character: ['身份年龄', '外观特征', '服装', '标志配件', '表演与姿态'],
-  location: ['空间布局', '时间天气', '光线特征', '环境细节'],
-  prop: ['外观材质', '尺寸规格', '标记细节', '持有与状态'],
-  wardrobe: ['主套装', '变体状态', '适用场景'],
-  visual_ref: ['风格参考', '摄影参考', '色彩参考'],
-};
-
-const ASSET_CODE_PREFIX: Record<AssetType, string> = {
-  character: 'CHR',
-  location: 'LOC',
-  prop: 'PRP',
-  wardrobe: 'WRD',
-  visual_ref: 'VRF',
 };
 
 export function AssetCenter({
   project,
-  genBusy = false,
-  mediaJobs = [],
-  mediaConfig = DEFAULT_MEDIA_CONFIG,
-  onGenerateMedia,
-  onGenerateAssets,
-  onUpdateProject,
-  onJumpToShot,
+  onCreateAsset,
+  onUpdateAsset,
+  onLockAsset,
+  onUnfreezeAsset,
+  onDeleteAsset,
 }: AssetCenterProps) {
-  const [typeFilter, setTypeFilter] = useState<'all' | AssetType>('all');
   const [selectedId, setSelectedId] = useState<string>(project.assets[0]?.id ?? '');
-  const [creating, setCreating] = useState(false);
-  const [uploadingImage, setUploadingImage] = useState(false);
-  const [uploadError, setUploadError] = useState('');
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [typeFilter, setTypeFilter] = useState<'all' | AssetType>('all');
+  const [newAttrKey, setNewAttrKey] = useState('');
+  const [newAttrVal, setNewAttrVal] = useState('');
+  const [lockError, setLockError] = useState('');
 
-  // Create form state
-  const [newName, setNewName] = useState('');
-  const [newType, setNewType] = useState<AssetType>('character');
-  const [newSummary, setNewSummary] = useState('');
-  const [newTags, setNewTags] = useState('');
-  const [formError, setFormError] = useState('');
+  const [unfreezeModalOpen, setUnfreezeModalOpen] = useState(false);
+  const [unfreezeReason, setUnfreezeReason] = useState('');
 
-  const filteredAssets = useMemo(() => {
-    if (typeFilter === 'all') return project.assets;
-    return project.assets.filter((a) => a.type === typeFilter);
-  }, [project.assets, typeFilter]);
+  const filtered = project.assets.filter(
+    (a) => typeFilter === 'all' || a.type === typeFilter
+  );
+  const selected =
+    project.assets.find((a) => a.id === selectedId) ?? filtered[0] ?? project.assets[0];
 
-  const activeAsset =
-    project.assets.find((a) => a.id === selectedId) ?? filteredAssets[0] ?? null;
+  const isLocked = selected?.status === '已定版';
 
-  const references = useMemo(() => {
-    if (!activeAsset) return { scenes: [], shots: [] };
-    return {
-      scenes: project.scenes.filter(
-        (s) =>
-          s.locationAssetId === activeAsset.id || s.referencedAssetIds.includes(activeAsset.id)
-      ),
-      shots: project.shots.filter((sh) => sh.linkedAssetIds.includes(activeAsset.id)),
-    };
-  }, [activeAsset, project.scenes, project.shots]);
-
-  const handleCreateAsset = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newName.trim() || !newSummary.trim()) {
-      setFormError('请填写资产名称与基础描述。');
-      return;
-    }
-    setFormError('');
-    const countOfType = project.assets.filter((a) => a.type === newType).length + 1;
-    const code = `${ASSET_CODE_PREFIX[newType]}-${String(countOfType).padStart(2, '0')}`;
-    const attrs: Record<string, string> = {};
-    for (const field of ASSET_DEFAULT_FIELDS[newType]) {
-      attrs[field] = '';
-    }
+  const handleAddAsset = () => {
+    const idx = project.assets.length + 1;
+    const type: AssetType = typeFilter === 'all' ? 'prop' : typeFilter;
+    const prefix =
+      type === 'character'
+        ? 'CHR'
+        : type === 'location'
+        ? 'LOC'
+        : type === 'wardrobe'
+        ? 'WRD'
+        : type === 'visual_ref'
+        ? 'REF'
+        : 'PRP';
     const created: Asset = {
-      id: `ast-${Date.now().toString(36)}`,
-      code,
-      name: newName.trim(),
-      type: newType,
+      id: `asset-${Date.now().toString(36)}`,
+      code: `${prefix}-${String(idx).padStart(2, '0')}`,
+      name: `新建${ASSET_TYPE_LABELS[type]} ${idx}`,
+      type,
       version: 1,
       status: '草稿',
-      tags: newTags
-        .split(/[,，/\s]+/)
-        .map((t) => t.trim())
-        .filter(Boolean),
-      summary: newSummary.trim(),
-      attributes: attrs,
+      referenceAuthority: '',
+      humanConfirmed: false,
+      tags: [],
+      summary: '填写该资产的外观锚点与物理材质描述',
+      attributes: {
+        核心特征: '',
+      },
       attachments: [],
       updatedAt: new Date().toISOString(),
     };
-    onUpdateProject(
-      (prev) => ({ ...prev, assets: [...prev.assets, created] }),
-      `新增${ASSET_TYPE_LABELS[newType]}资产 ${created.code} · ${created.name}`
-    );
+    onCreateAsset(created);
     setSelectedId(created.id);
-    setCreating(false);
-    setNewName('');
-    setNewSummary('');
-    setNewTags('');
+    setLockError('');
   };
 
-  const updateAsset = (assetId: string, patch: Partial<Asset>, log?: string) => {
-    onUpdateProject(
-      (prev) => ({
-        ...prev,
-        assets: prev.assets.map((a) =>
-          a.id === assetId ? { ...a, ...patch, updatedAt: new Date().toISOString() } : a
-        ),
-      }),
-      log
-    );
-  };
-
-  const updateActiveAsset = (patch: Partial<Asset>, log?: string) => {
-    if (!activeAsset) return;
-    updateAsset(activeAsset.id, patch, log);
-  };
-
-  const toggleAssetLock = (asset: Asset) => {
-    const nextStatus: AssetStatus = asset.status === '已锁定' ? '审核中' : '已锁定';
-    updateAsset(asset.id, { status: nextStatus }, `将资产 ${asset.code} 切换为「${nextStatus}」`);
-  };
-
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!selected || isLocked) return;
     const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !activeAsset) return;
-
-    const targetAssetId = activeAsset.id;
-    const targetAssetCode = activeAsset.code;
-    setUploadError('');
-    setUploadingImage(true);
-
-    try {
-      const imported = await storageAdapter.importAssetFile(project.id, file);
-      onUpdateProject(
-        (prev) => ({
-          ...prev,
-          assets: prev.assets.map((a) =>
-            a.id === targetAssetId
-              ? {
-                  ...a,
-                  referenceImageUrl: imported.assetUrl,
-                  referenceStorageKey: imported.storageKey,
-                  attachments: [
-                    ...a.attachments,
-                    {
-                      id: `att-${Date.now().toString(36)}`,
-                      name: file.name,
-                      url: imported.assetUrl,
-                      storageKey: imported.storageKey,
-                      kind: 'image' as const,
-                      uploadedAt: new Date().toISOString(),
-                    },
-                  ],
-                  updatedAt: new Date().toISOString(),
-                }
-              : a
-          ),
-        }),
-        `为资产 ${targetAssetCode} 导入参考图 ${file.name}`
-      );
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : '导入参考图失败，请重试。');
-    } finally {
-      setUploadingImage(false);
-    }
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        onUpdateAsset(selected.id, {
+          referenceImageUrl: reader.result,
+          referenceAuthority:
+            selected.referenceAuthority || `${selected.code} 上传主参考图（${file.name}）`,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
-  const handleDeleteAsset = (asset: Asset) => {
-    const remainingAssets = project.assets.filter((a) => a.id !== asset.id);
-    const stillReferencedKeys = new Set<string>();
-    for (const other of remainingAssets) {
-      if (other.referenceStorageKey) stillReferencedKeys.add(other.referenceStorageKey);
-      for (const att of other.attachments) {
-        if (att.storageKey) stillReferencedKeys.add(att.storageKey);
-      }
+  const handleTryLock = () => {
+    if (!selected) return;
+    if (!selected.referenceAuthority.trim()) {
+      setLockError('必须填写「参考权威说明」（如定妆主图编号或参考图名称）才允许人工定版。');
+      return;
     }
-
-    const orphanKeys = new Set<string>();
-    if (asset.referenceStorageKey && !stillReferencedKeys.has(asset.referenceStorageKey)) {
-      orphanKeys.add(asset.referenceStorageKey);
-    }
-    for (const att of asset.attachments) {
-      if (att.storageKey && !stillReferencedKeys.has(att.storageKey)) {
-        orphanKeys.add(att.storageKey);
-      }
-    }
-
-    for (const key of orphanKeys) {
-      void storageAdapter.deleteAssetFile(project.id, key).catch(() => {
-        // Ignore orphan file cleanup failure on disk
-      });
-    }
-
-    onUpdateProject(
-      (prev) => ({
-        ...prev,
-        assets: prev.assets.filter((a) => a.id !== asset.id),
-      }),
-      `删除资产 ${asset.code} · ${asset.name}`
-    );
-    setSelectedId(remainingAssets[0]?.id ?? '');
+    setLockError('');
+    onLockAsset(selected.id);
   };
+
+  const handleConfirmUnfreeze = () => {
+    if (!selected || !unfreezeReason.trim()) return;
+    onUnfreezeAsset({
+      targetType: 'asset',
+      targetId: selected.id,
+      targetLabel: `${selected.code} ${selected.name}`,
+      reason: unfreezeReason.trim(),
+    });
+    setUnfreezeModalOpen(false);
+    setUnfreezeReason('');
+  };
+
+  const impactList = selected
+    ? calculateImpactScope(project, 'asset', selected.id)
+    : [];
 
   return (
-    <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-7 space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-[#111827]">资产管理中心</h1>
-          <p className="text-sm text-[#64748B] mt-1">
-            管理角色、场景、道具、服装与视觉参考的唯一事实源；所有资产独立于视频模型适配器，永不被覆盖。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {onGenerateAssets && (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      {/* Left Asset Registry List */}
+      <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-lg overflow-hidden flex flex-col">
+        <div className="p-3.5 border-b border-zinc-200 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-zinc-900">
+              资产档案库（{project.assets.length}）
+            </span>
             <button
               type="button"
-              disabled={genBusy}
-              onClick={onGenerateAssets}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[#DCE1E8] bg-white text-[13px] font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap"
+              onClick={handleAddAsset}
+              className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800"
             >
-              <Sparkles className="h-3.5 w-3.5 text-[#C2410C]" />
-              <span>{genBusy ? 'AI 提取中...' : 'AI 从故事提取资产'}</span>
+              <Plus className="w-3.5 h-3.5" />
+              新建资产
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setCreating((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#18181B] text-[13px] font-medium text-white hover:bg-[#27272A] whitespace-nowrap self-start sm:self-auto"
+          </div>
+          <select
+            aria-label="筛选资产类型"
+            value={typeFilter}
+            onChange={(e) => setTypeFilter(e.target.value as 'all' | AssetType)}
+            className="w-full h-8 px-2 text-[12px] bg-zinc-50 border border-zinc-200 rounded-md"
           >
-            <Plus className="h-4 w-4" />
-            <span>{creating ? '取消新增' : '新增资产'}</span>
-          </button>
+            <option value="all">全部类型</option>
+            {(Object.keys(ASSET_TYPE_LABELS) as AssetType[]).map((t) => (
+              <option key={t} value={t}>
+                {ASSET_TYPE_LABELS[t]}
+              </option>
+            ))}
+          </select>
         </div>
-      </div>
 
-      {/* Category Filter Tabs */}
-      <div className="flex items-center gap-1 p-1 bg-[#EEF1F5] rounded-lg overflow-x-auto w-fit max-w-full">
-        <button
-          type="button"
-          onClick={() => setTypeFilter('all')}
-          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-            typeFilter === 'all' ? 'bg-white text-[#111827] shadow-xs' : 'text-[#475569] hover:text-[#111827]'
-          }`}
-        >
-          全部资产（{project.assets.length}）
-        </button>
-        {(Object.keys(ASSET_TYPE_LABELS) as AssetType[]).map((type) => {
-          const count = project.assets.filter((a) => a.type === type).length;
-          return (
-            <button
-              key={type}
-              type="button"
-              onClick={() => setTypeFilter(type)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                typeFilter === type
-                  ? 'bg-white text-[#111827] shadow-xs'
-                  : 'text-[#475569] hover:text-[#111827]'
-              }`}
-            >
-              {ASSET_TYPE_LABELS[type]}（{count}）
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Create Asset Form */}
-      {creating && (
-        <form
-          onSubmit={handleCreateAsset}
-          className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-4"
-        >
-          <h2 className="text-sm font-semibold text-[#111827]">创建结构化视觉资产</h2>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label htmlFor="new-asset-name" className="block text-xs font-medium text-[#475569] mb-1">
-                资产名称
-              </label>
-              <input
-                id="new-asset-name"
-                type="text"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="例如：旧港口防波堤灯塔"
-                className="w-full rounded-md border border-[#DCE1E8] px-3 py-2 text-[13px] focus:border-[#18181B] focus:outline-none"
-              />
-            </div>
-            <div>
-              <label htmlFor="new-asset-type" className="block text-xs font-medium text-[#475569] mb-1">
-                资产分类
-              </label>
-              <select
-                id="new-asset-type"
-                value={newType}
-                onChange={(e) => setNewType(e.target.value as AssetType)}
-                className="w-full rounded-md border border-[#DCE1E8] bg-white px-3 py-2 text-[13px] focus:border-[#18181B] focus:outline-none"
+        <div className="divide-y divide-zinc-100 max-h-[68vh] overflow-y-auto">
+          {filtered.map((asset) => {
+            const active = selected?.id === asset.id;
+            return (
+              <button
+                key={asset.id}
+                type="button"
+                onClick={() => {
+                  setSelectedId(asset.id);
+                  setLockError('');
+                }}
+                className={`w-full text-left p-3 flex items-center gap-3 transition-colors ${
+                  active ? 'bg-zinc-100' : 'hover:bg-zinc-50'
+                }`}
               >
-                {(Object.keys(ASSET_TYPE_LABELS) as AssetType[]).map((t) => (
-                  <option key={t} value={t}>
-                    {ASSET_TYPE_LABELS[t]}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label htmlFor="new-asset-tags" className="block text-xs font-medium text-[#475569] mb-1">
-                标签（逗号分隔）
-              </label>
-              <input
-                id="new-asset-tags"
-                type="text"
-                value={newTags}
-                onChange={(e) => setNewTags(e.target.value)}
-                placeholder="例如：外景, 雨夜, 远景"
-                className="w-full rounded-md border border-[#DCE1E8] px-3 py-2 text-[13px] focus:border-[#18181B] focus:outline-none"
-              />
-            </div>
-            <div className="md:col-span-3">
-              <label htmlFor="new-asset-summary" className="block text-xs font-medium text-[#475569] mb-1">
-                核心视觉与设定摘要
-              </label>
-              <input
-                id="new-asset-summary"
-                type="text"
-                value={newSummary}
-                onChange={(e) => setNewSummary(e.target.value)}
-                placeholder="描述最核心的外观锚点、材质或空间特征"
-                className="w-full rounded-md border border-[#DCE1E8] px-3 py-2 text-[13px] focus:border-[#18181B] focus:outline-none"
-              />
-            </div>
-          </div>
-          {formError && <p className="text-xs text-[#DC2626]">{formError}</p>}
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setCreating(false)}
-              className="px-3.5 py-1.5 rounded-md border border-[#DCE1E8] text-xs font-medium text-[#475569] hover:bg-[#F8FAFC]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              className="px-4 py-1.5 rounded-md bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A]"
-            >
-              保存资产
-            </button>
-          </div>
-        </form>
-      )}
-
-      {/* Asset Master-Detail Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3">
-          {filteredAssets.length === 0 ? (
-            <div className="bg-white border border-[#E2E8F0] rounded-lg p-8 text-center text-sm text-[#64748B]">
-              该分类下暂无资产，点击右上角「新增资产」开始建档。
-            </div>
-          ) : (
-            filteredAssets.map((asset) => {
-              const isSelected = activeAsset?.id === asset.id;
-              const shotRefCount = project.shots.filter((sh) =>
-                sh.linkedAssetIds.includes(asset.id)
-              ).length;
-              return (
-                <div
-                  key={asset.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setSelectedId(asset.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      setSelectedId(asset.id);
-                    }
-                  }}
-                  className={`w-full text-left flex gap-3.5 p-3.5 rounded-lg border transition-colors cursor-pointer ${
-                    isSelected
-                      ? 'bg-white border-[#18181B] shadow-xs'
-                      : 'bg-white border-[#E2E8F0] hover:border-[#CBD5E1]'
-                  }`}
-                >
-                  <div className="w-20 h-20 shrink-0 rounded-md overflow-hidden border border-[#ECEEF2]">
-                    <ResilientImage
-                      src={asset.referenceImageUrl}
-                      alt={asset.name}
-                      title={asset.code}
-                      aspectClass="w-full h-full"
-                    />
+                <div className="w-12 h-12 rounded border border-zinc-200 overflow-hidden bg-zinc-100 shrink-0">
+                  <ResilientImage
+                    src={asset.referenceImageUrl}
+                    alt={asset.name}
+                    title={asset.code}
+                    aspectClass="aspect-square"
+                    className="w-full h-full"
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono text-zinc-500">
+                      {asset.code} · {ASSET_TYPE_LABELS[asset.type]}
+                    </span>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        asset.status === '已定版'
+                          ? 'text-emerald-700'
+                          : 'text-[#C2410C]'
+                      }`}
+                    >
+                      {asset.status}
+                    </span>
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-bold text-[#111827] truncate">
-                        {asset.name}
-                      </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <span className="font-mono text-[11px] text-[#64748B]">
-                          {asset.code}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleAssetLock(asset);
-                          }}
-                          title={asset.status === '已锁定' ? '点击解除锁定' : '点击锁定资产'}
-                          aria-label={
-                            asset.status === '已锁定'
-                              ? `解除锁定 ${asset.name}`
-                              : `锁定资产 ${asset.name}`
-                          }
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
-                            asset.status === '已锁定'
-                              ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D] hover:bg-[#DCFCE7]'
-                              : 'border-[#DCE1E8] bg-white text-[#475569] hover:border-[#18181B] hover:text-[#111827]'
-                          }`}
-                        >
-                          {asset.status === '已锁定' ? (
-                            <>
-                              <Unlock className="h-3 w-3" />
-                              <span>解锁</span>
-                            </>
-                          ) : (
-                            <>
-                              <Lock className="h-3 w-3 text-[#16A34A]" />
-                              <span>锁定</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                    <div className="mt-0.5 text-xs text-[#64748B] tabular-nums">
-                      <span>{ASSET_TYPE_LABELS[asset.type]}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span className="font-mono">v{asset.version}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span
-                        className={
-                          asset.status === '已锁定'
-                            ? 'text-[#16A34A] font-medium'
-                            : asset.status === '审核中'
-                            ? 'text-[#B45309] font-medium'
-                            : 'text-[#64748B]'
-                        }
-                      >
-                        {asset.status}
-                      </span>
-                    </div>
-                    <p className="text-xs text-[#475569] mt-1.5 line-clamp-2 leading-relaxed">
-                      {asset.summary}
-                    </p>
-                    <div className="mt-1.5 text-[11px] text-[#94A3B8] tabular-nums">
-                      被 {shotRefCount} 个镜头引用
-                      {asset.tags.length > 0 ? ` · ${asset.tags.join(' / ')}` : ''}
-                    </div>
+                  <div className="text-[13px] font-medium text-zinc-900 truncate mt-0.5">
+                    {asset.name}
+                  </div>
+                  <div className="text-[11px] text-zinc-500 truncate">
+                    {asset.referenceAuthority || '未指定参考权威'}
                   </div>
                 </div>
-              );
-            })
-          )}
+              </button>
+            );
+          })}
         </div>
+      </div>
 
-        {/* Asset Detail Inspector */}
-        <div className="lg:col-span-7 bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
-          {!activeAsset ? (
-            <div className="p-10 text-center text-sm text-[#64748B]">请选择左侧任意资产查看或编辑规格。</div>
-          ) : (
-            <div className="p-6 space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-5 border-b border-[#ECEEF2]">
-                <div>
-                  <div className="text-xs text-[#64748B] font-mono tabular-nums">
-                    {activeAsset.code} · {ASSET_TYPE_LABELS[activeAsset.type]} · v{activeAsset.version}
-                  </div>
-                  <h2 className="text-xl font-bold text-[#111827] mt-1">{activeAsset.name}</h2>
-                  <p className="text-xs text-[#64748B] mt-1">
-                    标签：{activeAsset.tags.join(' / ') || '未添加标签'}
-                  </p>
+      {/* Right Asset Detail & Lock/Unfreeze Panel */}
+      <div className="lg:col-span-8 bg-white border border-zinc-200 rounded-lg p-5">
+        {!selected ? (
+          <div className="py-12 text-center text-[13px] text-zinc-500">
+            选择左侧资产查看详情或新建资产。
+          </div>
+        ) : (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-zinc-200">
+              <div>
+                <div className="text-[11px] font-mono text-zinc-500">
+                  {selected.code} · v{selected.version} · {ASSET_TYPE_LABELS[selected.type]}
                 </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => toggleAssetLock(activeAsset)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
-                  >
-                    {activeAsset.status === '已锁定' ? (
-                      <>
-                        <Unlock className="h-3.5 w-3.5 text-[#64748B]" />
-                        <span>解除锁定</span>
-                      </>
-                    ) : (
-                      <>
-                        <Lock className="h-3.5 w-3.5 text-[#16A34A]" />
-                        <span>锁定资产</span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateActiveAsset(
-                        { version: activeAsset.version + 1 },
-                        `将资产 ${activeAsset.code} 升级至 v${activeAsset.version + 1}`
-                      )
-                    }
-                    className="px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] whitespace-nowrap"
-                  >
-                    发布新版本 (v{activeAsset.version + 1})
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteAsset(activeAsset)}
-                    aria-label={`删除资产 ${activeAsset.name}`}
-                    className="p-1.5 rounded-md border border-[#DCE1E8] text-[#64748B] hover:text-[#DC2626] hover:border-[#FCA5A5]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                <h2 className="text-[16px] font-semibold text-zinc-900 mt-0.5">
+                  {selected.name}
+                </h2>
+                {selected.staleReason && (
+                  <div className="mt-1 text-[11px] text-amber-800">{selected.staleReason}</div>
+                )}
               </div>
 
-              {/* Visual Reference Frame + Upload */}
-              <div className="grid grid-cols-1 md:grid-cols-5 gap-5 items-start">
-                <div className="md:col-span-2 space-y-2.5">
-                  <div className="rounded-md overflow-hidden border border-[#E2E8F0]">
-                    <ResilientImage
-                      src={activeAsset.referenceImageUrl}
-                      alt={`${activeAsset.name} 视觉参考`}
-                      title={activeAsset.name}
-                      subtitle={activeAsset.code}
-                      aspectClass={activeAsset.type === 'character' ? 'aspect-video' : 'aspect-[4/3]'}
-                    />
-                  </div>
-                  <label className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] text-xs font-medium text-[#334155] hover:bg-[#F1F5F9] cursor-pointer">
-                    <Upload className="h-3.5 w-3.5" />
-                    <span>{uploadingImage ? '正在导入...' : '替换或上传参考图'}</span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      disabled={uploadingImage}
-                      className="sr-only"
-                      onChange={handleImageUpload}
-                    />
-                  </label>
-                  {uploadError && <p className="text-xs text-[#DC2626]">{uploadError}</p>}
-                </div>
-
-                <div className="md:col-span-3 space-y-3.5">
-                  <div>
-                    <label htmlFor="asset-summary-edit" className="block text-xs font-medium text-[#475569] mb-1">
-                      资产核心说明
-                    </label>
-                    <textarea
-                      id="asset-summary-edit"
-                      rows={2}
-                      value={activeAsset.summary}
-                      onChange={(e) => updateActiveAsset({ summary: e.target.value })}
-                      className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-2 text-[13px] text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="rounded-md border border-[#E2E8F0] bg-[#FAFBFD] p-3 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label htmlFor="asset-image-prompt" className="text-xs font-medium text-[#334155]">
-                        资产生图 Prompt（先生成参考图，再生成视频）
-                      </label>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateActiveAsset(
-                              { imagePrompt: synthesizeAssetImagePrompt(project, activeAsset) },
-                              `重新合成资产 ${activeAsset.code} 生图提示词`
-                            )
-                          }
-                          title="按最新资产规范与当前属性重新生成生图 Prompt"
-                          className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2.5 py-1 rounded-md border border-[#FDBA74] bg-[#FFF7ED] text-[11px] font-medium text-[#C2410C] hover:bg-[#FFEDD5]"
-                        >
-                          <Sparkles className="h-3 w-3 shrink-0" />
-                          <span>重新合成提示词</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const text =
-                              activeAsset.imagePrompt ||
-                              synthesizeAssetImagePrompt(project, activeAsset);
-                            void navigator.clipboard.writeText(text).then(() => {
-                              setCopiedPrompt(true);
-                              setTimeout(() => setCopiedPrompt(false), 1800);
-                            });
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#C2410C] hover:underline"
-                        >
-                          {copiedPrompt ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                          <span>{copiedPrompt ? '已复制' : '复制生图 Prompt'}</span>
-                        </button>
-                        {onGenerateMedia && (() => {
-                          const activeJob = mediaJobs.find(
-                            (j) =>
-                              j.targetType === 'asset' &&
-                              j.targetId === activeAsset.id &&
-                              (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
-                          );
-                          return (
-                            <button
-                              type="button"
-                              disabled={Boolean(activeJob)}
-                              onClick={() => {
-                                const prompt =
-                                  activeAsset.imagePrompt?.trim() ||
-                                  synthesizeAssetImagePrompt(project, activeAsset);
-                                void onGenerateMedia({
-                                  projectId: project.id,
-                                  targetType: 'asset',
-                                  targetId: activeAsset.id,
-                                  kind: 'image',
-                                  engine: mediaConfig.defaultImageEngine,
-                                  prompt,
-                                  ratio: '16:9',
-                                  refStorageKeys: activeAsset.referenceStorageKey
-                                    ? [activeAsset.referenceStorageKey]
-                                    : [],
-                                  refTitles: activeAsset.referenceStorageKey ? [activeAsset.name] : [],
-                                });
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#18181B] text-white text-[11px] font-medium hover:bg-[#27272A] disabled:opacity-50"
-                            >
-                              <Sparkles className="h-3 w-3" />
-                              <span>{activeJob ? '生图中...' : `AI 生成参考图 (${mediaConfig.defaultImageEngine})`}</span>
-                            </button>
-                          );
-                        })()}
-                      </div>
-                    </div>
-                    <textarea
-                      id="asset-image-prompt"
-                      rows={3}
-                      value={
-                        activeAsset.imagePrompt ??
-                        synthesizeAssetImagePrompt(project, activeAsset)
-                      }
-                      onChange={(e) => updateActiveAsset({ imagePrompt: e.target.value })}
-                      className="w-full rounded border border-[#DCE1E8] bg-white px-2.5 py-1.5 text-xs text-[#111827] leading-relaxed focus:border-[#18181B] focus:outline-none"
-                    />
-                  </div>
-
-                  {Object.entries(activeAsset.attributes).map(([key, val]) => (
-                    <div key={key}>
-                      <label
-                        htmlFor={`asset-attr-${key}`}
-                        className="block text-xs font-medium text-[#475569] mb-1"
-                      >
-                        {key}
-                      </label>
-                      <input
-                        id={`asset-attr-${key}`}
-                        type="text"
-                        value={val}
-                        onChange={(e) =>
-                          updateActiveAsset({
-                            attributes: {
-                              ...activeAsset.attributes,
-                              [key]: e.target.value,
-                            },
-                          })
-                        }
-                        className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-1.5 text-[13px] text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                      />
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Cross-references */}
-              <div className="pt-5 border-t border-[#ECEEF2] space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-[#111827]">资产引用关系追踪</h3>
-                  <span className="text-xs text-[#64748B] tabular-nums">
-                    {references.scenes.length} 个场景 · {references.shots.length} 个镜头
-                  </span>
-                </div>
-
-                {references.shots.length === 0 && references.scenes.length === 0 ? (
-                  <p className="text-xs text-[#64748B]">该资产尚未在场景或分镜中被引用。</p>
+              <div className="flex items-center gap-2">
+                {isLocked ? (
+                  <button
+                    type="button"
+                    onClick={() => setUnfreezeModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 text-[12px] font-medium border border-amber-300 bg-amber-50 text-amber-900 rounded-md hover:bg-amber-100"
+                  >
+                    <Unlock className="w-3.5 h-3.5" />
+                    申请正式解冻
+                  </button>
                 ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {references.scenes.map((sc) => (
-                      <span
-                        key={sc.id}
-                        className="text-xs text-[#475569] font-mono bg-[#F8FAFC] border border-[#E2E8F0] px-2.5 py-1 rounded"
-                      >
-                        {sc.id} {sc.title}
-                      </span>
-                    ))}
-                    {references.shots.map((sh) => (
-                      <button
-                        key={sh.id}
-                        type="button"
-                        onClick={() => onJumpToShot(sh.id)}
-                        className="inline-flex items-center gap-1 text-xs font-mono text-[#111827] bg-[#FAFBFD] border border-[#DCE1E8] hover:border-[#18181B] px-2.5 py-1 rounded transition-colors"
-                      >
-                        <span>
-                          {sh.code} {sh.title}
-                        </span>
-                        <ArrowUpRight className="h-3 w-3 text-[#64748B]" />
-                      </button>
-                    ))}
-                  </div>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleTryLock}
+                      className="inline-flex items-center gap-1.5 h-8 px-3.5 text-[12px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      人工定版并锁定
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteAsset(selected.id)}
+                      aria-label="删除未定版资产"
+                      className="p-2 text-zinc-400 hover:text-red-600 rounded-md hover:bg-red-50"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </>
                 )}
               </div>
             </div>
-          )}
-        </div>
+
+            {lockError && (
+              <div className="text-[12px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
+                {lockError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
+              {/* Reference Authority Visual */}
+              <div className="md:col-span-5 space-y-3">
+                <div className="aspect-[4/3] rounded-md border border-zinc-200 overflow-hidden bg-zinc-100">
+                  <ResilientImage
+                    src={selected.referenceImageUrl}
+                    alt={selected.name}
+                    title={`${selected.code} 参考权威`}
+                    aspectClass="aspect-[4/3]"
+                    className="w-full h-full"
+                  />
+                </div>
+                {!isLocked && (
+                  <label className="flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium border border-zinc-200 rounded-md text-zinc-700 hover:bg-zinc-50 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    上传本地参考图
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleUploadImage}
+                      className="hidden"
+                    />
+                  </label>
+                )}
+                <div className="text-[11px] text-zinc-500">
+                  被下游引用范围：{impactList.length} 处（定版后下游分镜与编译器将锁定引用此权威）
+                </div>
+              </div>
+
+              {/* Fields */}
+              <div className="md:col-span-7 space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                      资产名称
+                    </label>
+                    <input
+                      type="text"
+                      disabled={isLocked}
+                      value={selected.name}
+                      onChange={(e) => onUpdateAsset(selected.id, { name: e.target.value })}
+                      className="w-full h-9 px-3 text-[13px] border border-zinc-200 rounded-md disabled:bg-zinc-50 disabled:text-zinc-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                      资产类型
+                    </label>
+                    <select
+                      disabled={isLocked}
+                      value={selected.type}
+                      onChange={(e) =>
+                        onUpdateAsset(selected.id, { type: e.target.value as AssetType })
+                      }
+                      className="w-full h-9 px-2.5 text-[13px] bg-white border border-zinc-200 rounded-md disabled:bg-zinc-50 disabled:text-zinc-600"
+                    >
+                      {(Object.keys(ASSET_TYPE_LABELS) as AssetType[]).map((t) => (
+                        <option key={t} value={t}>
+                          {ASSET_TYPE_LABELS[t]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    参考权威说明（开机总门必填）*
+                  </label>
+                  <input
+                    type="text"
+                    disabled={isLocked}
+                    value={selected.referenceAuthority}
+                    onChange={(e) =>
+                      onUpdateAsset(selected.id, { referenceAuthority: e.target.value })
+                    }
+                    placeholder="例如：CHR-01-V2 定妆正面与侧面主参考图"
+                    className="w-full h-9 px-3 text-[12px] border border-zinc-200 rounded-md disabled:bg-zinc-50 disabled:text-zinc-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    资产简介与连续性锚点
+                  </label>
+                  <textarea
+                    rows={2}
+                    disabled={isLocked}
+                    value={selected.summary}
+                    onChange={(e) => onUpdateAsset(selected.id, { summary: e.target.value })}
+                    className="w-full p-2.5 text-[12px] border border-zinc-200 rounded-md disabled:bg-zinc-50 disabled:text-zinc-600"
+                  />
+                </div>
+
+                {/* Structured Attributes */}
+                <div className="pt-2 border-t border-zinc-100 space-y-2">
+                  <div className="text-[11px] font-semibold text-zinc-700">
+                    结构化外观与材质属性（自动注入确定性编译器）
+                  </div>
+                  {Object.entries(selected.attributes).map(([k, v]) => (
+                    <div key={k} className="grid grid-cols-12 gap-2 items-center">
+                      <span className="col-span-3 text-[11px] font-medium text-zinc-600 truncate">
+                        {k}
+                      </span>
+                      <input
+                        type="text"
+                        disabled={isLocked}
+                        value={v}
+                        onChange={(e) =>
+                          onUpdateAsset(selected.id, {
+                            attributes: { ...selected.attributes, [k]: e.target.value },
+                          })
+                        }
+                        className="col-span-9 h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md disabled:bg-zinc-50 disabled:text-zinc-600"
+                      />
+                    </div>
+                  ))}
+                  {!isLocked && (
+                    <div className="flex gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={newAttrKey}
+                        onChange={(e) => setNewAttrKey(e.target.value)}
+                        placeholder="新属性名（如：服装）"
+                        className="w-32 h-8 px-2 text-[12px] border border-zinc-200 rounded-md"
+                      />
+                      <input
+                        type="text"
+                        value={newAttrVal}
+                        onChange={(e) => setNewAttrVal(e.target.value)}
+                        placeholder="具体物理材质或颜色锚点"
+                        className="flex-1 h-8 px-2 text-[12px] border border-zinc-200 rounded-md"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!newAttrKey.trim()) return;
+                          onUpdateAsset(selected.id, {
+                            attributes: {
+                              ...selected.attributes,
+                              [newAttrKey.trim()]: newAttrVal.trim(),
+                            },
+                          });
+                          setNewAttrKey('');
+                          setNewAttrVal('');
+                        }}
+                        className="h-8 px-3 text-[12px] font-medium border border-zinc-200 rounded-md hover:bg-zinc-50"
+                      >
+                        添加
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Formal Unfreeze Asset Modal */}
+      {unfreezeModalOpen && selected && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-zinc-950/40"
+            onClick={() => setUnfreezeModalOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="relative z-10 w-full max-w-md bg-white border border-zinc-200 rounded-lg shadow-lg p-5 space-y-4 text-[12px]"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-[14px] font-semibold text-zinc-900">
+                解冻已定版资产：{selected.code} {selected.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setUnfreezeModalOpen(false)}
+                aria-label="关闭"
+                className="p-1 text-zinc-400 hover:text-zinc-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-amber-50 border border-amber-200 rounded-md p-3 text-amber-900">
+              本次解冻将影响 {impactList.length} 处下游场次/镜头并标记其过期，同时暂停开机总门放行状态直到重新定版。
+              {impactList.length > 0 && (
+                <div className="mt-1 font-mono text-[11px]">{impactList.join(' · ')}</div>
+              )}
+            </div>
+            <div>
+              <label className="block font-medium text-zinc-800 mb-1">解冻理由（必填）*</label>
+              <textarea
+                rows={3}
+                value={unfreezeReason}
+                onChange={(e) => setUnfreezeReason(e.target.value)}
+                placeholder="填写必须修改定版资产的具体原因…"
+                className="w-full p-2.5 border border-zinc-200 rounded-md"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setUnfreezeModalOpen(false)}
+                className="h-8 px-3 border border-zinc-200 rounded-md text-zinc-600"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={!unfreezeReason.trim()}
+                onClick={handleConfirmUnfreeze}
+                className="h-8 px-3.5 bg-[#C2410C] text-white font-medium rounded-md disabled:opacity-40"
+              >
+                确认解冻并记入账本
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
