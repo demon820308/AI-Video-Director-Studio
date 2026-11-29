@@ -8,6 +8,7 @@ export type WorkspaceView =
   | 'prompts'
   | 'qa'
   | 'workshop'
+  | 'guide'
   | 'settings';
 
 export type ProjectStatus = '筹备中' | '待过开机门' | '拍摄制作中' | '审查中' | '已交片';

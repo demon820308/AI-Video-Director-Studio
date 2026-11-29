@@ -73,6 +73,7 @@ import { StoryboardShotsWorkspace } from './components/StoryboardShotsWorkspace'
 import { PromptWorkspace } from './components/PromptWorkspace';
 import { QACenter } from './components/QACenter';
 import { CartridgeWorkshopWorkspace } from './components/CartridgeWorkshopWorkspace';
+import { UserGuideWorkspace } from './components/UserGuideWorkspace';
 import { SettingsExtensions } from './components/SettingsExtensions';
 import { NewProjectModal } from './components/NewProjectModal';
 import { SkillProposalModal } from './components/SkillProposalModal';
@@ -1486,6 +1487,13 @@ export default function App() {
               onDeleteUserCartridge={handleDeleteUserCartridge}
               onRecordMountPointGap={handleRecordMountPointGap}
               onNotify={showToast}
+            />
+          )}
+
+          {activeView === 'guide' && (
+            <UserGuideWorkspace
+              onNavigate={setActiveView}
+              onOpenNewProject={() => setNewProjectOpen(true)}
             />
           )}
 

@@ -53,6 +53,10 @@ const VIEW_TITLES: Record<WorkspaceView, { title: string; subtitle: string }> = 
     title: '收纳包与卡带工坊',
     subtitle: '独立收纳包管理、五件套可视化编排、自动化沙盒试装与提案制 AI 制带',
   },
+  guide: {
+    title: '使用说明与指南',
+    subtitle: '两期 12 步流程详解、收纳包与卡带工坊操作手册、审片交片规范与高频 FAQ',
+  },
   settings: {
     title: '专家与机器设置',
     subtitle: '当前项目卡带版本状态、专家红线/方法段隔离、通道注册表与数据导入导出',

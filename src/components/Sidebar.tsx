@@ -9,6 +9,7 @@ import {
   TerminalSquare,
   CheckCircle2,
   Package,
+  BookOpen,
   Cpu,
   X,
 } from 'lucide-react';
@@ -96,6 +97,7 @@ export function Sidebar({
           alert: openQACount > 0,
         },
         { id: 'workshop', label: '收纳包与卡带工坊', icon: Package },
+        { id: 'guide', label: '使用说明与指南', icon: BookOpen },
         { id: 'settings', label: '专家与机器设置', icon: Cpu },
       ],
     },
