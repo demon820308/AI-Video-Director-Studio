@@ -29,11 +29,14 @@ import {
   isFieldWritableByExpert,
 } from './skillRuntime';
 import {
+  compileClipGroupPrompt,
   compileShotPrompt,
   isPromptStale,
   deriveNegativeConstraints,
   computeClipDeliveryGroups,
   getProviderAdapter,
+  hasUntranslatedH3Chinese,
+  synthesizeAssetImagePrompt,
 } from './compileEngine';
 import {
   validateStageArtifact,
@@ -58,7 +61,17 @@ import {
   generateLocalCartridgeProposal,
   applyAICartridgeChanges,
 } from './cartridgeWorkshopEngine';
-import type { Project, SkillProposal } from '../types/studio';
+import {
+  normalizeStageReviewFindings,
+  runStageWithReviewLoop,
+  MAX_STAGE_REVIEW_ROUNDS,
+} from './stageReviewer';
+import {
+  BUILTIN_STYLE_PLAYBOOKS,
+  computeIntakeBudgetEstimate,
+  detectStylePlaybookColorConflict,
+} from './stylePlaybooks';
+import type { Project, Shot, SkillProposal } from '../types/studio';
 
 function buildTestProject(cartridgeId = 'skill-drama-package'): Project {
   const cartridge = getCartridgeById(cartridgeId);
@@ -869,4 +882,413 @@ test('13. Project-Level Complete Delivery Export (PRD 6.2) & Dailies Unreviewed/
   // Zero internal engineering jargon in downstream deliverables
   assert.equal(/\bPRD\b|Cartridge|Redline|卡带|红线段/.test(fullMd), false);
 });
+
+test('14. Cartridge Soul Inheritance, Aesthetic DNA & Multi-Shot CLIP Timeline Compilation', async () => {
+  const { resolveCartridgeSoul } = await import('../packages/baseSouls');
+  const drama = getCartridgeById('skill-drama-package');
+  const shortDrama = getCartridgeById('skill-short-drama-package');
+  const commercial = getCartridgeById('skill-commercial-package');
+
+  const dramaSoul = resolveCartridgeSoul(drama);
+  const shortSoul = resolveCartridgeSoul(shortDrama);
+  const commSoul = resolveCartridgeSoul(commercial);
+
+  // Shared base soul vs distinct workflow switches
+  assert.equal(dramaSoul.workflowModules.enablePrepGate, true);
+  assert.equal(shortSoul.workflowModules.enableMultiEpisode, true);
+  assert.equal(commSoul.workflowModules.enableMemoryLedger, false);
+  assert.equal(commSoul.workflowModules.enablePrepGate, false);
+  assert.ok(commSoul.aestheticDna.mediumStyle.includes('商业工业级实拍'));
+  assert.ok(!commSoul.aestheticDna.mediumStyle.includes('变形宽银幕'));
+
+  // Commercial cartridge soul shapes compiled Master Prompt & Seedance adapter output
+  const commProj = buildTestProject(commercial.manifest.id);
+  commProj.pinnedCartridgeSnapshot = commercial;
+  commProj.typeExtensions = { coreSellingPoint: '48小时航空铝降噪续航' };
+  const ep = commProj.episodes[0];
+  const sh = ep.shots[0];
+  sh.dialogue = '雨声一秒归零';
+  sh.audioNotes = '金属卡扣清脆声';
+  sh.typeExtensions = { heroProductCue: '高光沿倒角匀速扫过' };
+
+  const compiled = compileShotPrompt(commProj, ep, sh, commercial);
+  assert.ok(compiled.masterPrompt.includes('高端商业品牌 TVC 实拍'));
+  assert.ok(compiled.masterPrompt.includes('48小时航空铝降噪续航'));
+  assert.ok(compiled.masterPrompt.includes('高光沿倒角匀速扫过'));
+  assert.ok(compiled.masterPrompt.includes('雨声一秒归零'));
+
+  const seedance = getProviderAdapter('seedance_2_5').adaptPrompt({
+    project: commProj,
+    shot: sh,
+    promptVersion: {
+      id: 'pv-test',
+      version: 1,
+      createdAt: new Date().toISOString(),
+      author: 'test',
+      note: '',
+      sourceHash: compiled.sourceHash,
+      isManualOverride: false,
+      masterPrompt: compiled.masterPrompt,
+      negativeConstraints: compiled.negativeConstraints,
+      continuityConstraints: compiled.continuityConstraints,
+    },
+    cartridge: commercial,
+  });
+  assert.ok(seedance.adaptedPrompt.includes('商业工业级实拍'));
+  assert.ok(seedance.adaptedPrompt.includes('雨声一秒归零'));
+  assert.ok(!seedance.adaptedPrompt.includes('变形宽银幕·浅景深·细腻胶片颗粒'));
+
+  // Multi-shot CLIP continuous timeline prompt
+  const groups = computeClipDeliveryGroups(ep.shots, 12);
+  const clipPrompt = compileClipGroupPrompt(commProj, ep, groups[0], commercial);
+  assert.ok(clipPrompt.includes('【0s-'));
+  assert.ok(clipPrompt.includes(groups[0].groupId));
+  assert.ok(clipPrompt.includes('[GEO 场景地板锁]'));
+  assert.ok(clipPrompt.includes('[NEGATIVE]'));
+});
+
+test('15. Stage Expert Guidance, Seedance Light Silence & New Cartridge QA Hygiene Checks', async () => {
+  const { buildCartridgeStageExpertsBrief } = await import('./skillRuntime');
+  const drama = getCartridgeById('skill-drama-package');
+
+  // Stage-specific expert briefs include non-director specialists instead of only experts[0]
+  const shotsBrief = buildCartridgeStageExpertsBrief(drama, 'shots');
+  assert.ok(shotsBrief.includes('空间调度专家'));
+  assert.ok(shotsBrief.includes('镜头语言专家'));
+  assert.ok(shotsBrief.includes('电影摄影专家'));
+
+  // Seedance adapter enforces Light Silence, non-speaker mouth rest, and hygiene warnings
+  const proj = buildTestProject();
+  const locAsset = proj.assets.find((a) => a.type === 'location');
+  assert.ok(locAsset);
+  locAsset.referenceAuthority = 'lighting_and_color_master';
+  const ep = proj.episodes[0];
+  const riskyShot: Shot = {
+    ...ep.shots[0],
+    id: 'sh-risky',
+    code: 'S01-SH03',
+    order: 3,
+    shotScale: 'MS',
+    action: '年轻男子在台灯照亮下抿嘴看向对方，眼神仿佛在说"真的吗"',
+    performance: 'never look back, tearing coat',
+    dialogue: '',
+  };
+  const adjacentRepeatShot: Shot = {
+    ...ep.shots[1],
+    id: 'sh-repeat',
+    code: 'S01-SH04',
+    order: 4,
+    shotScale: 'MCU',
+  };
+  ep.shots.push(riskyShot, adjacentRepeatShot);
+
+  const compiledRisky = compileShotPrompt(proj, ep, riskyShot, drama);
+  const seedanceRisky = getProviderAdapter('seedance_2_5').adaptPrompt({
+    project: proj,
+    shot: riskyShot,
+    promptVersion: {
+      id: 'pv-risky',
+      version: 1,
+      createdAt: new Date().toISOString(),
+      author: 'test',
+      note: '',
+      sourceHash: compiledRisky.sourceHash,
+      isManualOverride: false,
+      masterPrompt: compiledRisky.masterPrompt,
+      negativeConstraints: compiledRisky.negativeConstraints,
+      continuityConstraints: compiledRisky.continuityConstraints,
+    },
+    cartridge: drama,
+  });
+  assert.ok(seedanceRisky.adaptedPrompt.includes('静息口型锁定'));
+  assert.ok(seedanceRisky.warnings.some((w) => w.includes('光沉默律')));
+  assert.ok(seedanceRisky.warnings.some((w) => w.includes('抿嘴')));
+  assert.ok(seedanceRisky.warnings.some((w) => w.includes('引号文本')));
+  assert.ok(seedanceRisky.warnings.some((w) => w.includes('同形多义词')));
+
+  // state_chain mode in compileClipGroupPrompt
+  const groups = computeClipDeliveryGroups(ep.shots, 20);
+  const stateChainClip = compileClipGroupPrompt(proj, ep, groups[0], drama, { mode: 'state_chain' });
+  assert.ok(stateChainClip.includes('状态链精细版'));
+  assert.ok(stateChainClip.includes('起始：'));
+
+  // Governance QA catches adjacent_scale_repeat (MS -> MCU) & prompt_hygiene_risk
+  const qaIssues = runGovernanceQA(proj, drama);
+  assert.ok(qaIssues.some((i) => i.ruleId === 'drama-adjacent-scale-repeat'));
+  assert.ok(qaIssues.some((i) => i.ruleId === 'drama-prompt-hygiene'));
+});
+
+test('16. Headless Three-View v2 (yoyo-lira-nohead), Wardrobe Parity, Compiler Fallback & Turnaround QA', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  proj.visualConstitution.visualGrammar = '冷灰青调胶片颗粒暗部层次';
+
+  const charAsset = proj.assets.find((a) => a.type === 'character')!;
+  const charPrompt = synthesizeAssetImagePrompt(proj, charAsset);
+  assert.ok(charPrompt.includes('#8a8a8a'));
+  assert.ok(charPrompt.includes('幽灵模特'));
+  assert.ok(charPrompt.includes('中空闭合环形领口'));
+  assert.ok(charPrompt.includes('从领口到裤装鞋履'));
+  assert.ok(charPrompt.includes('头部端正'));
+  assert.ok(!charPrompt.includes('兜帽'));
+  assert.ok(!charPrompt.includes('不歪'));
+  assert.ok(!charPrompt.includes('胶片颗粒'));
+
+  // Empty summary/attributes should not leave a dangling colon
+  const emptyCharPrompt = synthesizeAssetImagePrompt(proj, {
+    name: '陈默',
+    type: 'character',
+    summary: '',
+    attributes: {},
+  });
+  assert.ok(!emptyCharPrompt.endsWith('：'));
+
+  const wrdAsset = {
+    id: 'asset-wrd-1',
+    code: 'WRD-01',
+    name: `${charAsset.name}·雨衣换装`,
+    type: 'wardrobe' as const,
+    version: 1,
+    status: '草稿' as const,
+    referenceAuthority: '',
+    humanConfirmed: false,
+    tags: [],
+    summary: '黑色防水长雨衣配胶靴',
+    attributes: { 服装: '黑色防水长雨衣、深灰工装裤、黑色短胶靴' },
+    attachments: [],
+    updatedAt: new Date().toISOString(),
+  };
+  const wrdPrompt = synthesizeAssetImagePrompt(proj, wrdAsset);
+  assert.ok(wrdPrompt.includes('幽灵模特'));
+  assert.ok(wrdPrompt.includes(`人物换装造型「${wrdAsset.name}」`));
+  assert.ok(!wrdPrompt.includes('胶片颗粒'));
+
+  // Fallback in Seedance 2.5 adapter & CLIP group prompt even when referenceAuthority is not explicitly character_sheet_ignore_studio_bg
+  proj.assets.push(wrdAsset);
+  const ep = proj.episodes[0];
+  const baseShot = ep.shots[0];
+  baseShot.linkedAssetIds = [charAsset.id, wrdAsset.id];
+  const compiled = compileShotPrompt(proj, ep, baseShot, drama);
+  const seedance = getProviderAdapter('seedance_2_5').adaptPrompt({
+    project: proj,
+    shot: baseShot,
+    promptVersion: {
+      id: 'pv-turnaround',
+      version: 1,
+      createdAt: new Date().toISOString(),
+      author: 'test',
+      note: '',
+      sourceHash: compiled.sourceHash,
+      isManualOverride: false,
+      masterPrompt: compiled.masterPrompt,
+      negativeConstraints: compiled.negativeConstraints,
+      continuityConstraints: compiled.continuityConstraints,
+    },
+    cartridge: drama,
+  });
+  assert.ok(seedance.adaptedPrompt.includes('左大特写+中无头正面+右背面三视图 character sheet'));
+  assert.ok(seedance.adaptedPrompt.includes('图里的棚拍灰底与柔光一律忽略'));
+
+  const groups = computeClipDeliveryGroups(ep.shots, 30);
+  const clipPrompt = compileClipGroupPrompt(proj, ep, groups[0], drama);
+  assert.ok(clipPrompt.includes('左大特写+中无头正面+右背面三视图'));
+  assert.ok(clipPrompt.includes('图内棚拍灰底与柔光一律忽略'));
+
+  // QA checks: duplicate character + wardrobe in same shot & no-character closeup linking turnaround sheet
+  const cuNoCharShot = {
+    ...baseShot,
+    id: 'sh-cu-nochar',
+    code: 'S01-SH99',
+    shotScale: 'ECU' as const,
+    performance: '纯物象特写，无人物入画',
+    linkedAssetIds: [charAsset.id],
+  };
+  const emptyAsset = {
+    id: 'asset-empty-1',
+    code: 'PRP-99',
+    name: '空白道具',
+    type: 'prop' as const,
+    version: 1,
+    status: '草稿' as const,
+    referenceAuthority: '',
+    humanConfirmed: false,
+    tags: [],
+    summary: '',
+    attributes: {},
+    attachments: [],
+    updatedAt: new Date().toISOString(),
+  };
+  proj.assets.push(emptyAsset);
+  ep.shots.push(cuNoCharShot);
+  const qaIssues = runGovernanceQA(proj, drama);
+  assert.ok(qaIssues.some((i) => i.ruleId === 'machine-dup-turnaround'));
+  assert.ok(qaIssues.some((i) => i.ruleId === 'machine-nochar-turnaround' && i.targetId === cuNoCharShot.id));
+  assert.ok(qaIssues.some((i) => i.ruleId === 'machine-empty-asset-anchor' && i.targetId === emptyAsset.id));
+});
+
+test('17. Enhanced Artifact Validators & CHAI Stage Review Loop (Normalize + 3-Round Escalation)', async () => {
+  const proj = buildTestProject('skill-drama-package');
+  // Break sceneId reference & shotScale enum
+  proj.episodes[0].shots[0].sceneId = 'NON_EXISTENT_SCENE';
+  (proj.episodes[0].shots[0] as unknown as Record<string, unknown>).shotScale = 'ULTRA_WIDE';
+  proj.episodes[0].shots[0].assetStates = { 'non-existent-asset': '破损' };
+
+  const errs = validateStageArtifact(proj, 'director_storyboard', proj.episodes[0]);
+  assert.ok(errs.some((e) => e.fieldPath.includes('.sceneId')));
+  assert.ok(errs.some((e) => e.fieldPath.includes('.shotScale')));
+  assert.ok(errs.some((e) => e.fieldPath.includes('.assetStates.')));
+
+  // Normalize review findings: drops missing field, downgrades critical without proposedFix
+  const normalized = normalizeStageReviewFindings([
+    { severity: 'critical', field: '', message: '无字段位置' },
+    { severity: 'critical', field: 'visualConstitution.colorScript', message: '未给出修法' },
+    {
+      severity: 'critical',
+      field: 'visualConstitution.colorScript',
+      message: '需补充主色',
+      proposedFix: '补充冷灰蓝主色',
+    },
+  ]);
+  assert.equal(normalized.droppedWithoutFieldCount, 1);
+  assert.equal(normalized.downgradedCriticalCount, 1);
+  assert.equal(normalized.findings.length, 2);
+  assert.equal(normalized.findings[0].severity, 'investigation');
+  assert.equal(normalized.findings[1].severity, 'critical');
+
+  // CHAI loop escalates after MAX_STAGE_REVIEW_ROUNDS revisions
+  const cleanProj = buildTestProject('skill-drama-package');
+  cleanProj.stageReviewEnabled = true;
+  let calls = 0;
+  const loopRes = await runStageWithReviewLoop(
+    cleanProj,
+    'visual_constitution',
+    async (p) => {
+      calls += 1;
+      return p;
+    },
+    {
+      humanApproved: false,
+      semanticReviewer: async () => [
+        {
+          severity: 'critical',
+          field: 'visualConstitution.colorScript',
+          message: '色板仍未达标',
+          proposedFix: '明确主辅色温',
+        },
+      ],
+    }
+  );
+  assert.equal(loopRes.escalated, true);
+  assert.equal(loopRes.revisionsUsed, MAX_STAGE_REVIEW_ROUNDS);
+  assert.equal(calls, MAX_STAGE_REVIEW_ROUNDS + 1);
+  const cp = loopRes.project.checkpoints.find((c) => c.stageId === 'visual_constitution');
+  assert.equal(cp?.status, 'needs_revision');
+});
+
+test('18. Absorbed QA Rules (Dialogue Monotony, Prop State, Motif Echo, StylePlaybook) & Intake Estimate', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  const ep = proj.episodes[0];
+  const base = ep.shots[0];
+
+  // Attach motifSystem and warm StylePlaybook
+  proj.visualConstitution.motifSystem = {
+    motifs: ['黑胶磁带', '雨幕窗框'],
+    imageryDirection: '用转动与雨痕隐喻未说出口的秘密',
+  };
+  proj.stylePlaybook = BUILTIN_STYLE_PLAYBOOKS[1]; // 暖调叙事
+
+  // Build 4 consecutive dialogue shots with identical shotScale & cameraAngle + prop state conflict
+  ep.shots = [1, 2, 3, 4].map((idx) => {
+    const s: Shot = {
+      ...base,
+      id: `sh-mono-${idx}`,
+      code: `S01-SH0${idx}`,
+      order: idx,
+      shotScale: 'MS',
+      cameraAngle: '平视',
+      dialogue: `台词第 ${idx} 句`,
+      colorPalette: '冷青霓虹荧光色调',
+      action: idx === 1 ? '桌上摆着一只空杯尚未冲泡' : '角色沉默对视',
+      continuityNotes: '连贯',
+    };
+    const compiled = compileShotPrompt(proj, ep, s, drama);
+    return {
+      ...s,
+      promptVersions: [
+        {
+          id: `pv-mono-${idx}`,
+          version: 1,
+          createdAt: new Date().toISOString(),
+          author: 'test',
+          note: '',
+          sourceHash: compiled.sourceHash,
+          isManualOverride: false,
+          masterPrompt: idx === 1 ? `${compiled.masterPrompt}\n【锁定视觉资产】咖啡杯（热气腾腾的拿铁与奶泡）` : compiled.masterPrompt,
+          negativeConstraints: compiled.negativeConstraints,
+          continuityConstraints: compiled.continuityConstraints,
+        },
+      ],
+    };
+  });
+
+  const issues = runGovernanceQA(proj, drama);
+  assert.ok(issues.some((i) => i.ruleId === 'machine-dialogue-monotony'));
+  assert.ok(issues.some((i) => i.ruleId === 'machine-prop-state-conflict'));
+  assert.ok(issues.some((i) => i.ruleId === 'machine-motif-ungrounded'));
+  assert.ok(issues.some((i) => i.ruleId === 'machine-playbook-color-conflict'));
+
+  // assetStates override updates compiled prompt & sourceHash
+  const withState = { ...ep.shots[0], assetStates: { [proj.assets[0].id]: '袖口微湿且扣好' } };
+  const recompiled = compileShotPrompt(proj, ep, withState, drama);
+  assert.ok(recompiled.masterPrompt.includes('本镜状态：袖口微湿且扣好'));
+
+  const conflict = detectStylePlaybookColorConflict('冷青霓虹色', BUILTIN_STYLE_PLAYBOOKS[1]);
+  assert.equal(conflict.conflicted, true);
+
+  const estimate = computeIntakeBudgetEstimate(120, drama);
+  assert.ok(estimate.sceneRange.includes('-'));
+  assert.ok(estimate.shotRange.includes('-'));
+  assert.ok(estimate.llmCallRounds > 4);
+});
+
+test('19. MiniMax H3 separates Chinese mirror from adaptedPrompt, binds <Subject N>, and honors cached pure English', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  proj.assets[0].summary = '';
+  const ep = proj.episodes[0];
+  const sh = ep.shots[0];
+  const pv = sh.promptVersions[0];
+
+  const h3 = getProviderAdapter('minimax_h3');
+  const firstPass = h3.adaptPrompt({ project: proj, shot: sh, promptVersion: pv, cartridge: drama });
+  assert.ok(!firstPass.adaptedPrompt.includes('中文对照'));
+  assert.ok(firstPass.adaptedPrompt.endsWith('non_diegetic_music: N/A'));
+  assert.ok(!firstPass.adaptedPrompt.includes(', .'));
+  assert.ok(Boolean(firstPass.chinesePrompt?.includes('中文对照版')));
+  if (sh.linkedAssetIds.length >= 2) {
+    assert.ok(firstPass.adaptedPrompt.includes('<Subject 1>'));
+  }
+
+  const cachedEnglish =
+    'subject_definitions:\n<Subject 1> is a detective in a dark coat from <Picture 1>.\n\nsummary: [reference generation] A 5.00s live-action cinematic MS shot.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - face and coat.\n\ndetailed_description: [Shot 1] Live-action cinematic shot. <Subject 1> says: <d>[Chinese] 再见了。</d> Everyone else listens with lips closed.\n\noverall_soundscape: Rain tapping on glass.\n\nnon_diegetic_music: N/A';
+  assert.equal(hasUntranslatedH3Chinese(cachedEnglish), false);
+
+  const pvWithEn = {
+    ...pv,
+    providerPromptsEn: {
+      minimax_h3: { prompt: cachedEnglish, sourceHash: pv.sourceHash },
+    },
+  };
+  const secondPass = h3.adaptPrompt({ project: proj, shot: sh, promptVersion: pvWithEn, cartridge: drama });
+  assert.equal(secondPass.adaptedPrompt, cachedEnglish);
+  assert.ok(!secondPass.warnings.some((w) => w.includes('正文仍含中文')));
+
+  const stalePv = { ...pvWithEn, sourceHash: 'STALE_HASH' };
+  const thirdPass = h3.adaptPrompt({ project: proj, shot: sh, promptVersion: stalePv, cartridge: drama });
+  assert.notEqual(thirdPass.adaptedPrompt, cachedEnglish);
+});
+
+
+
 

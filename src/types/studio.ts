@@ -130,7 +130,10 @@ export interface CartridgeQARuleSpec {
     | 'duration_budget_deviation'
     | 'memory_audit'
     | 'dailies_unreviewed_or_rejected'
-    | 'required_extension_field';
+    | 'required_extension_field'
+    | 'adjacent_scale_repeat'
+    | 'prompt_hygiene_risk'
+    | 'physics_density_overload';
   targetFieldKey?: string;
   targetFieldLevel?: 'project' | 'episode';
 }
@@ -152,6 +155,73 @@ export interface CartridgeExpertSpec {
   method: string;
 }
 
+export interface CartridgeWorkflowModules {
+  /** Whether Prep Greenlight Gate is shown as strict gate vs soft advisory */
+  enablePrepGate: boolean;
+  /** Whether cross-episode Memory & Continuity Ledger is shown in sidebar */
+  enableMemoryLedger: boolean;
+  /** Whether multi-episode switcher is active */
+  enableMultiEpisode: boolean;
+  /** Whether separate Scene Breakdown view is emphasized */
+  enableSceneBreakdown: boolean;
+}
+
+export interface CartridgeSoul {
+  /** Base soul IDs inherited before this cartridge's own overrides (shared soul + unique soul) */
+  extendsSoulIds?: string[];
+  /** Workflow switches so light formats (e.g. commercial) skip heavy multi-episode ceremony */
+  workflowModules?: Partial<CartridgeWorkflowModules>;
+  /** Creative director brain injected into LLM prep / scenes / shots generation */
+  directorPrompts?: {
+    prep?: string;
+    scenes?: string;
+    shots?: string;
+    promptPolish?: string;
+  };
+  /** Visual & physical grammar replacing hardcoded host assumptions */
+  aestheticDna?: {
+    mediumStyle?: string;
+    cinemaTechLockEn?: string;
+    motionPhysics?: string;
+    defaultAudioRule?: string;
+    extraNegativeConstraints?: string[];
+  };
+  /** Prompt compiler recipe: cartridge-specific fields, prefix, and default video adapter */
+  promptRecipe?: {
+    defaultProviderId?: string;
+    stylePrefix?: string;
+    includeProjectExtensionKeys?: string[];
+    includeEpisodeExtensionKeys?: string[];
+    includeShotExtensionKeys?: string[];
+    enableClipTimelineGrouping?: boolean;
+  };
+}
+
+export interface ResolvedCartridgeSoul {
+  workflowModules: CartridgeWorkflowModules;
+  directorPrompts: {
+    prep: string;
+    scenes: string;
+    shots: string;
+    promptPolish: string;
+  };
+  aestheticDna: {
+    mediumStyle: string;
+    cinemaTechLockEn: string;
+    motionPhysics: string;
+    defaultAudioRule: string;
+    extraNegativeConstraints: string[];
+  };
+  promptRecipe: {
+    defaultProviderId: string;
+    stylePrefix: string;
+    includeProjectExtensionKeys: string[];
+    includeEpisodeExtensionKeys: string[];
+    includeShotExtensionKeys: string[];
+    enableClipTimelineGrouping: boolean;
+  };
+}
+
 export interface SkillCartridge {
   manifest: CartridgeManifest;
   schema: {
@@ -161,6 +231,8 @@ export interface SkillCartridge {
   budget: CartridgeBudgetConfig;
   qaRules: CartridgeQARuleSpec[];
   experts: CartridgeExpertSpec[];
+  /** The creative & execution soul of this cartridge (optional for backward compatibility) */
+  soul?: CartridgeSoul;
 }
 
 // ---------- 4-Dimensional Routing & Tone ----------
@@ -193,6 +265,27 @@ export interface RoutingSheet {
   resolutions: RoutingResolutionEntry[];
 }
 
+export interface MotifSystem {
+  motifs: string[];
+  imageryDirection: string;
+}
+
+export interface StylePlaybook {
+  id: string;
+  name: string;
+  paletteHex: string[];
+  lightingKeywords: string[];
+  pacing: 'slow' | 'moderate' | 'fast';
+  consistencyAnchors: string[];
+  typographyNote?: string;
+}
+
+export interface IntakeBudgetEstimate {
+  sceneRange: string;
+  shotRange: string;
+  llmCallRounds: number;
+}
+
 export interface ToneDirectionOption {
   id: string;
   title: string;
@@ -202,6 +295,7 @@ export interface ToneDirectionOption {
   pacingKey: string;
   estimatedScenes: number;
   estimatedShots: number;
+  motifSystem?: MotifSystem;
 }
 
 // ---------- Visual Constitution (Bible) & Character Profiles ----------
@@ -227,6 +321,7 @@ export interface VisualConstitution {
   lightingRules: string;
   cameraRules: string;
   continuityRules: string;
+  motifSystem?: MotifSystem;
   locked: boolean;
   confirmedAt?: string;
   keyDecisions: KeyDecision[];
@@ -240,6 +335,10 @@ export interface CharacterProfile {
   visualAnchorFromScript: string;
   linkedAssetId?: string;
   sourceQuote: string;
+  want?: string;
+  need?: string;
+  arc?: string;
+  contradiction?: string;
 }
 
 // ---------- Assets ----------
@@ -251,6 +350,7 @@ export interface AssetAttachment {
   id: string;
   name: string;
   url: string;
+  storageKey?: string;
   kind: 'image' | 'document';
   uploadedAt: string;
 }
@@ -269,6 +369,8 @@ export interface Asset {
   summary: string;
   attributes: Record<string, string>;
   referenceImageUrl?: string;
+  referenceStorageKey?: string;
+  imagePrompt?: string;
   attachments: AssetAttachment[];
   staleReason?: string;
   updatedAt: string;
@@ -411,6 +513,8 @@ export interface BlockingDiagramData {
   cameraY: number;
   subjectX: number;
   subjectY: number;
+  secondaryX?: number;
+  secondaryY?: number;
   axisAngleDeg: number;
 }
 
@@ -425,6 +529,8 @@ export interface PromptVersion {
   masterPrompt: string;
   negativeConstraints: string;
   continuityConstraints: string;
+  /** Cached pure-English provider-specific prompts keyed by providerId */
+  providerPromptsEn?: Record<string, { prompt: string; sourceHash: string }>;
 }
 
 export interface ShotTake {
@@ -433,6 +539,15 @@ export interface ShotTake {
   takeNumber: number;
   providerId: string;
   previewUrl?: string;
+  videoUrl?: string;
+  storageKey?: string;
+  nodeId?: string;
+  title?: string;
+  canvasFilePath?: string;
+  mediaBlobKey?: string;
+  genSize?: string;
+  durationSec?: number;
+  kind?: 'image' | 'video';
   mediaNote: string;
   axisObserved: AxisSide;
   eyelineObserved: EyelineDirection;
@@ -444,6 +559,8 @@ export interface ShotTake {
   createdAt: string;
 }
 
+export type NarrativeGroupType = 'montage' | 'progression' | 'causal' | 'contrast';
+
 export interface Shot {
   id: string;
   code: string;
@@ -451,6 +568,7 @@ export interface Shot {
   order: number;
   title: string;
   narrativeGroupId: string;
+  narrativeGroupType?: NarrativeGroupType;
   narrativePurpose: string;
   shotScale: ShotScale;
   cameraPosition: string;
@@ -473,12 +591,18 @@ export interface Shot {
   editTransition: string;
   continuityNotes: string;
   linkedAssetIds: string[];
+  assetStates?: Record<string, string>;
   status: ShotStatus;
   blocking: BlockingDiagramData;
   promptVersions: PromptVersion[];
   activePromptVersion: number;
   manualNegativeAdditions?: string;
   staleReason?: string;
+  keyframeUrl?: string;
+  keyframeStorageKey?: string;
+  selectedTakeNodeId?: string;
+  dialogue?: string;
+  audioNotes?: string;
   typeExtensions?: Record<string, string>;
 }
 
@@ -574,7 +698,7 @@ export interface ProviderAdapterConfig {
   id: string;
   name: string;
   vendor: string;
-  status: 'ready_mock' | 'standard';
+  status: 'ready_mock' | 'standard' | 'prompt_compiler';
   supportedAspectRatios: string[];
   maxDurationSec: number;
   promptFormatNote: string;
@@ -627,6 +751,13 @@ export interface StoryData {
   beats: { id: string; act: string; title: string; summary: string }[];
 }
 
+export interface StageReviewFinding {
+  severity: 'critical' | 'suggestion' | 'investigation';
+  field: string;
+  message: string;
+  proposedFix?: string;
+}
+
 export interface Project {
   id: string;
   schemaVersion: '1.1';
@@ -671,6 +802,15 @@ export interface Project {
   skillHistory: SkillExecutionRecord[];
   mockJobs: MockGenerationJob[];
   activityLog: ActivityLogEntry[];
+  canvasBinding?: CanvasBinding;
+  deliverables?: DeliverableItem[];
+  /** User's preferred video provider adapter ID for prompt compilation & Canvas video sync */
+  preferredProviderId?: string;
+  stylePlaybook?: StylePlaybook;
+  stageReviewEnabled?: boolean;
+  reviewBudget?: number;
+  reviewWallTimeMinutes?: number;
+  stageReviewFindings?: StageReviewFinding[];
 }
 
 // ---------- Cartridge Pouch, Workshop & AI Drafting (PRD v1.2 / v1.3 Section 5) ----------
@@ -783,6 +923,10 @@ export interface AIPrepProposal {
     motivation: string;
     visualAnchor: string;
     sourceQuote: string;
+    want?: string;
+    need?: string;
+    arc?: string;
+    contradiction?: string;
   }[];
   assetsDraft: AIPrepAssetDraft[];
 }
@@ -814,6 +958,7 @@ export interface AISceneBreakdownProposal {
 export interface AIShotDraft {
   title: string;
   narrativeGroupId: string;
+  narrativeGroupType?: NarrativeGroupType;
   narrativePurpose: string;
   shotScale: ShotScale;
   cameraPosition: string;
@@ -835,7 +980,14 @@ export interface AIShotDraft {
   durationSec: number;
   editTransition: string;
   continuityNotes: string;
+  dialogue?: string;
+  audioNotes?: string;
   linkedAssetIds: string[];
+  assetStates?: Record<string, string>;
+  blocking?: BlockingDiagramData;
+  /** Pure-English MiniMax H3 prompt emitted directly during storyboard generation */
+  minimaxH3PromptEn?: string;
+  normalizationWarnings?: string[];
 }
 
 export interface AIShotStoryboardProposal {
@@ -868,6 +1020,237 @@ export interface AIProviderStatusItem {
   presetModels: string[];
   requiredEnvVar: string;
   optionalEnvVars: string[];
+}
+
+// ---------- Canvas & Local Media / ComfyUI ----------
+
+export interface DeliverableItem {
+  id: string;
+  version: number;
+  title: string;
+  canvasNodeId?: string;
+  videoUrl?: string;
+  storageKey?: string;
+  canvasFilePath?: string;
+  genSize?: string;
+  durationSec?: number;
+  shotIds: string[];
+  createdAt: string;
+}
+
+export interface CanvasBinding {
+  canvasProjectId: string;
+  canvasWorkspaceDir?: string;
+  assetNodeMap: Record<string, string>;
+  shotNodeMap: Record<string, string>;
+  lastSyncedPromptHash?: Record<string, string>;
+  lastSyncedAssetMediaKey?: Record<string, string>;
+  lastSyncedAt?: string;
+}
+
+export type MediaEngineId = 'muse' | 'gemini-web' | 'agy' | 'comfyui';
+
+export interface MediaConfig {
+  defaultImageEngine: MediaEngineId;
+  defaultVideoEngine: 'muse' | 'comfyui';
+  agyImageModel: string;
+  geminiWebEnabled: boolean;
+  comfyuiUrl: string;
+  comfyuiDir: string;
+  comfyuiAutoLaunch: boolean;
+  comfyuiActiveWorkflows: Record<string, string>;
+}
+
+export type ComfyWorkflowCapability = 't2i' | 'i2i' | 'i2v' | 'fl2v';
+
+export interface ComfyBindingTarget {
+  nodeId: string;
+  input: string;
+  mode: 'placeholder' | 'title' | 'fallback' | 'manual';
+  transform?: string;
+}
+
+export interface ComfySlotBindings {
+  prompt?: ComfyBindingTarget;
+  negative?: ComfyBindingTarget;
+  seed?: ComfyBindingTarget;
+  steps?: ComfyBindingTarget;
+  width?: ComfyBindingTarget;
+  height?: ComfyBindingTarget;
+  ratio?: ComfyBindingTarget;
+  duration?: ComfyBindingTarget;
+  firstFrame?: ComfyBindingTarget;
+  lastFrame?: ComfyBindingTarget;
+  refImages?: ComfyBindingTarget[];
+}
+
+export interface ComfyModelFieldStatus {
+  nodeId: string;
+  classType: string;
+  input: string;
+  currentModel: string;
+  exists: boolean;
+  options: string[];
+}
+
+export interface ComfyNodeInputSummary {
+  name: string;
+  valuePreview: string;
+  isLink: boolean;
+  linkedFrom: string | null;
+  valueType: 'string' | 'number' | 'boolean' | 'link' | 'unknown';
+}
+
+export interface ComfyNodeSummary {
+  nodeId: string;
+  classType: string;
+  displayName: string;
+  title: string | null;
+  bgcolor: string | null;
+  inputs: ComfyNodeInputSummary[];
+  outputs: string[];
+  downstream: string[];
+}
+
+export interface ComfyWorkflowProfile {
+  id: string;
+  name: string;
+  capability: ComfyWorkflowCapability;
+  source: 'builtin' | 'custom';
+  bindings: ComfySlotBindings;
+  modelOverrides: Record<string, string>;
+  status: 'ready' | 'not_ready';
+  issues: string[];
+  missingNodes: string[];
+  modelFields: ComfyModelFieldStatus[];
+  nodes: ComfyNodeSummary[];
+  lastDurationMs?: number | null;
+  updatedAt: number;
+}
+
+export type ComfyConnectionTarget =
+  | { kind: 'ssh'; name: string; host: string; port: number; service?: string }
+  | { kind: 'url'; name: string; url: string };
+
+export type ComfyServiceState =
+  | 'unverified'
+  | 'connecting'
+  | 'starting'
+  | 'connected'
+  | 'service_unavailable'
+  | 'disconnected'
+  | 'recovering';
+
+export interface ComfyRemoteDeviceStatus {
+  connection: 'connected' | 'ssh_unavailable' | 'unreachable';
+  checkedAt: string;
+  system: { name: string | null; platform: string | null; availableMemoryMiB: number | null };
+  gpu: {
+    state: 'available' | 'busy' | 'unavailable';
+    devices: Array<{
+      id: string;
+      name: string;
+      totalMiB: number;
+      usedMiB: number;
+      freeMiB: number;
+      utilization: number;
+    }>;
+  };
+  service: 'running' | 'stopped' | 'starting' | 'failed' | 'unknown' | 'unconfigured';
+  startup: { allowed: boolean; reason: string | null };
+  diagnostics: string[];
+}
+
+export interface ComfyConnectionProfile {
+  id: string;
+  target: ComfyConnectionTarget;
+  serviceState: ComfyServiceState;
+  device: ComfyRemoteDeviceStatus | null;
+  error: string | null;
+}
+
+export interface ComfyConnectionsSnapshot {
+  activeProfileId: string;
+  name: string;
+  address: string;
+  kind: 'ssh' | 'url';
+  state: ComfyServiceState;
+  error: string | null;
+  profiles: ComfyConnectionProfile[];
+}
+
+export interface ComfyStatus {
+  state: 'loading' | 'ready' | 'not_ready';
+  url: string;
+  comfyDir: string;
+  detectedDir: string | null;
+  running: boolean;
+  managedByUs: boolean;
+  vramTotalMb: number | null;
+  vramFreeMb: number | null;
+  objectInfoLoaded: boolean;
+  nodeCount: number;
+  freevideoActive?: boolean;
+  extraModelPaths?: string[];
+  message: string;
+  connection?: ComfyConnectionsSnapshot;
+}
+
+export interface BridgeProfilePublic {
+  id: string;
+  label: string;
+  tokenPreview: string;
+  isActive: boolean;
+  createdAt: number;
+  everConnectedAt: number | null;
+  lastSeenAt: number | null;
+}
+
+export interface BridgeStatus {
+  port: number;
+  listening: boolean;
+  listenError: string | null;
+  activeProfileId: string | null;
+  profiles: BridgeProfilePublic[];
+  tunnelHostname: string | null;
+}
+
+export interface GeminiWebStatus {
+  browserFound: boolean;
+  browserName: string | null;
+  browserPath: string | null;
+  loggedIn: boolean;
+  lastError: string | null;
+}
+
+export interface MediaGenerationJob {
+  jobId: string;
+  projectId: string;
+  targetType: 'asset' | 'shot';
+  targetId: string;
+  kind: 'image' | 'video';
+  engine: MediaEngineId;
+  bridgeKind: string | null;
+  status: 'queued' | 'claimed' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  prompt: string;
+  ratio: string;
+  durationSec: number | null;
+  refPaths: string[];
+  refTitles: string[];
+  outputStorageKey: string | null;
+  outputFileName: string | null;
+  error: string | null;
+  progress?: {
+    phase: 'queued' | 'running' | 'collecting';
+    label: string;
+    detail: string;
+    percent: number | null;
+    nodeId: string | null;
+    queueRemaining: number | null;
+    updatedAt: string;
+  } | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 

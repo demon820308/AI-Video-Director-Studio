@@ -2,6 +2,11 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import type {
   BridgeProfilePublic,
   BridgeStatus,
+  ComfyConnectionsSnapshot,
+  ComfyConnectionTarget,
+  ComfySlotBindings,
+  ComfyStatus,
+  ComfyWorkflowProfile,
   GeminiWebStatus,
   MediaConfig,
   MediaEngineId,
@@ -14,6 +19,10 @@ export const DEFAULT_MEDIA_CONFIG: MediaConfig = {
   defaultVideoEngine: 'muse',
   agyImageModel: '',
   geminiWebEnabled: true,
+  comfyuiUrl: 'http://127.0.0.1:8188',
+  comfyuiDir: '',
+  comfyuiAutoLaunch: true,
+  comfyuiActiveWorkflows: {},
 };
 
 export interface MediaGenSubmitInput {
@@ -102,5 +111,110 @@ export const mediaClient = {
   async cancelJob(jobId: string): Promise<boolean> {
     assertDesktop();
     return invoke<boolean>('cancel_media_job', { jobId });
+  },
+
+  async getComfyuiStatus(): Promise<ComfyStatus> {
+    assertDesktop();
+    return invoke<ComfyStatus>('get_comfyui_status');
+  },
+
+  async ensureComfyuiRunning(): Promise<ComfyStatus> {
+    assertDesktop();
+    return invoke<ComfyStatus>('ensure_comfyui_running_cmd');
+  },
+
+  async listComfyuiWorkflows(): Promise<ComfyWorkflowProfile[]> {
+    assertDesktop();
+    return invoke<ComfyWorkflowProfile[]>('list_comfyui_workflows');
+  },
+
+  async importComfyuiWorkflow(
+    name: string,
+    capability: string,
+    workflowJson: string,
+  ): Promise<ComfyWorkflowProfile> {
+    assertDesktop();
+    return invoke<ComfyWorkflowProfile>('import_comfyui_workflow', {
+      name,
+      capability,
+      workflowJson,
+    });
+  },
+
+  async rescanComfyuiWorkflow(workflowId: string): Promise<ComfyWorkflowProfile> {
+    assertDesktop();
+    return invoke<ComfyWorkflowProfile>('rescan_comfyui_workflow', { workflowId });
+  },
+
+  async saveComfyuiWorkflowBinding(
+    workflowId: string,
+    capability: string,
+    bindings: ComfySlotBindings,
+    modelOverrides: Record<string, string>,
+  ): Promise<ComfyWorkflowProfile> {
+    assertDesktop();
+    return invoke<ComfyWorkflowProfile>('save_comfyui_workflow_binding', {
+      workflowId,
+      capability,
+      bindings,
+      modelOverrides,
+    });
+  },
+
+  async deleteComfyuiWorkflow(workflowId: string): Promise<boolean> {
+    assertDesktop();
+    return invoke<boolean>('delete_comfyui_workflow', { workflowId });
+  },
+
+  async freeComfyuiVram(): Promise<boolean> {
+    assertDesktop();
+    return invoke<boolean>('free_comfyui_vram');
+  },
+
+  async listRemoteComfyuiWorkflows(): Promise<string[]> {
+    assertDesktop();
+    return invoke<string[]>('list_remote_comfyui_workflows');
+  },
+
+  async importRemoteComfyuiWorkflow(
+    filename: string,
+    capability: string,
+  ): Promise<ComfyWorkflowProfile> {
+    assertDesktop();
+    return invoke<ComfyWorkflowProfile>('import_remote_comfyui_workflow', {
+      filename,
+      capability,
+    });
+  },
+
+  async getComfyuiConnections(): Promise<ComfyConnectionsSnapshot> {
+    assertDesktop();
+    return invoke<ComfyConnectionsSnapshot>('get_comfyui_connections');
+  },
+
+  async connectComfyuiTarget(
+    target: ComfyConnectionTarget | { profileId: string },
+  ): Promise<ComfyConnectionsSnapshot> {
+    assertDesktop();
+    return invoke<ComfyConnectionsSnapshot>('connect_comfyui_target', { target });
+  },
+
+  async configureComfyuiTarget(
+    target: ComfyConnectionTarget,
+  ): Promise<ComfyConnectionsSnapshot> {
+    assertDesktop();
+    return invoke<ComfyConnectionsSnapshot>('configure_comfyui_target', { target });
+  },
+
+  async startRemoteComfyuiService(
+    target: Extract<ComfyConnectionTarget, { kind: 'ssh' }>,
+  ): Promise<ComfyConnectionsSnapshot> {
+    assertDesktop();
+    return invoke<ComfyConnectionsSnapshot>('start_remote_comfyui_service', { target });
+  },
+
+  async deleteComfyuiConnection(profileId: string): Promise<ComfyConnectionsSnapshot> {
+    assertDesktop();
+    return invoke<ComfyConnectionsSnapshot>('delete_comfyui_connection', { profileId });
   },
 };

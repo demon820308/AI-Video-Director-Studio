@@ -55,6 +55,8 @@ interface StoryboardShotsWorkspaceProps {
     proposal: AIShotStoryboardProposal,
     selectedIndices: number[]
   ) => void;
+  onGenerateShotMedia?: (shot: Shot, kind: 'image' | 'video') => void;
+  generatingShotIds?: Set<string>;
 }
 
 const SCALES: ShotScale[] = ['EWS', 'WS', 'MS', 'MCU', 'CU', 'ECU'];
@@ -97,6 +99,8 @@ export function StoryboardShotsWorkspace({
   isAIShotsRunning,
   aiShotsError,
   onApplyAIShots,
+  onGenerateShotMedia,
+  generatingShotIds,
 }: StoryboardShotsWorkspaceProps) {
   const [viewMode, setViewMode] = useState<'board' | 'table'>('board');
   const [sceneFilter, setSceneFilter] = useState<string>('all');
@@ -624,14 +628,38 @@ export function StoryboardShotsWorkspace({
                     {activeShot.title}
                   </h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onDeleteShot(episode.id, activeShot.id)}
-                  aria-label="删除镜头"
-                  className="p-2 text-zinc-400 hover:text-red-600 rounded-md"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {onGenerateShotMedia && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={generatingShotIds?.has(activeShot.id)}
+                        onClick={() => onGenerateShotMedia(activeShot, 'image')}
+                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md border border-zinc-200 bg-white text-zinc-700 text-[11px] font-medium hover:bg-zinc-50 disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3 h-3 text-[#C2410C]" />
+                        {generatingShotIds?.has(activeShot.id) ? '生成中…' : '生成首帧'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={generatingShotIds?.has(activeShot.id)}
+                        onClick={() => onGenerateShotMedia(activeShot, 'video')}
+                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md bg-zinc-900 text-white text-[11px] font-medium hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        <Film className="w-3 h-3" />
+                        生成视频
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onDeleteShot(episode.id, activeShot.id)}
+                    aria-label="删除镜头"
+                    className="p-2 text-zinc-400 hover:text-red-600 rounded-md"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
 
               {/* 2-Column Clean Spec Grid (prevents clipping) */}
@@ -809,6 +837,36 @@ export function StoryboardShotsWorkspace({
                       value={activeShot.editTransition}
                       onChange={(e) =>
                         onUpdateShot(episode.id, activeShot.id, { editTransition: e.target.value })
+                      }
+                      className="w-full h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                      对白 / 口型（选填）
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="例如：林深低声说“这卷带子不是今天的”"
+                      value={activeShot.dialogue ?? ''}
+                      onChange={(e) =>
+                        onUpdateShot(episode.id, activeShot.id, { dialogue: e.target.value })
+                      }
+                      className="w-full h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                      声音 / 音效设计（选填）
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="例如：雨滴敲打玻璃 + 磁带咔哒卡扣声"
+                      value={activeShot.audioNotes ?? ''}
+                      onChange={(e) =>
+                        onUpdateShot(episode.id, activeShot.id, { audioNotes: e.target.value })
                       }
                       className="w-full h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md"
                     />

@@ -35,8 +35,10 @@ import {
   type GenMode,
   type ReferenceInfo,
 } from "../types";
+import { CustomSelect } from "./CustomSelect";
 import { RatioSelect } from "./RatioSelect";
 import { useAgyStatus, type AgyEngine } from "../hooks/use-agy";
+import { buildNodeEngineOptions, useComfyStatus } from "../hooks/use-comfy";
 import { useGeminiWebStatus } from "../hooks/use-gemini-web";
 import {
   classifyMaskFromUpstreams,
@@ -91,6 +93,7 @@ export function GenerationPanel({
   feedback?: NodeRunFeedback;
 }) {
   const agy = useAgyStatus();
+  const comfy = useComfyStatus();
   const geminiWeb = useGeminiWebStatus();
   const isConfig = node.type === "config";
   const mode: GenMode = isConfig ? (node.genMode ?? "image") : node.type === "video" ? "video" : node.type === "audio" ? "audio" : "image";
@@ -575,52 +578,44 @@ export function GenerationPanel({
             showSize
           />
         ) : null}
-        {mode === "image" || (isConfig && mode === "text") ? (
-          <select
-            value={agy.effectiveEngineFor(
-              node.id,
-              mode === "image"
-                ? geminiWeb.ready
+        {mode === "image" || mode === "video" || (isConfig && mode === "text") ? (() => {
+          const defaultEngine: AgyEngine =
+            mode === "image"
+              ? comfy.isLocalMode
+                ? "comfyui"
+                : geminiWeb.ready
                   ? "gemini-web"
                   : agy.ready
                     ? "agy"
                     : "muse"
-                : "muse",
-              mode === "image" ? geminiWeb.ready : false,
-            )}
-            onChange={(e) => {
-              const next = e.target.value as AgyEngine;
-              void agy.setNodeEngine(node.id, next);
-            }}
-            aria-label="选择生成通道"
-            title={
-              agy.ready || geminiWeb.ready
-                ? "选择本节点走 Muse 桥、本地 AGY 或 Gemini 网页版"
-                : "需先在顶部「AGY 引擎」或「Gemini 网页」完成登录后才可切换"
-            }
-            className="h-9 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
-          >
-            <option value="muse">
-              {mode === "image" && (agy.ready || geminiWeb.ready)
-                ? "Muse 桥"
-                : "Muse 桥（默认）"}
-            </option>
-            <option value="agy" disabled={!agy.ready}>
-              {mode === "image"
-                ? `Nano Banana · AGY${!geminiWeb.ready && agy.ready ? "（默认）" : ""}`
-                : agy.ready
-                  ? `${agy.shortModelName} · AGY`
-                  : "AGY"}
-              {!agy.ready ? "（未就绪）" : ""}
-            </option>
-            {mode === "image" ? (
-              <option value="gemini-web" disabled={!geminiWeb.ready}>
-                Gemini 网页版 (Pro)
-                {geminiWeb.ready ? "（默认）" : "（需登录）"}
-              </option>
-            ) : null}
-          </select>
-        ) : null}
+              : mode === "video"
+                ? comfy.isLocalMode
+                  ? "comfyui"
+                  : "muse"
+                : "muse";
+          const effectiveEngine = agy.effectiveEngineFor(
+            node.id,
+            defaultEngine,
+            mode === "image" ? geminiWeb.ready : false,
+          );
+          return (
+            <CustomSelect
+              ariaLabel="选择生成通道"
+              value={effectiveEngine}
+              onChange={(next) => void agy.setNodeEngine(node.id, next as AgyEngine)}
+              className="h-9 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 text-xs"
+              options={buildNodeEngineOptions({
+                mode,
+                comfyLocalMode: comfy.isLocalMode,
+                comfyReady: comfy.ready,
+                agyReady: agy.ready,
+                agyShortModelName: agy.shortModelName,
+                geminiWebReady: geminiWeb.ready,
+                effectiveEngine,
+              })}
+            />
+          );
+        })() : null}
         {!inlineVideoParams && (!inlineImageParams || isConfig) ? (
           <button
             type="button"

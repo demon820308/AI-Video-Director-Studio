@@ -1060,6 +1060,14 @@ export function PrepGateWorkspace({
                       <span className="text-zinc-400">动机：</span>
                       {cp.motivationFromScript || '（原文未写，留空）'}
                     </div>
+                    {(cp.want || cp.need || cp.arc || cp.contradiction) && (
+                      <div className="text-[11px] text-zinc-600 space-y-0.5 pt-0.5">
+                        {cp.want && <div><span className="text-zinc-400">Want（外在目标）：</span>{cp.want}</div>}
+                        {cp.need && <div><span className="text-zinc-400">Need（内在需求）：</span>{cp.need}</div>}
+                        {cp.arc && <div><span className="text-zinc-400">弧光：</span>{cp.arc}</div>}
+                        {cp.contradiction && <div><span className="text-zinc-400">反差：</span>{cp.contradiction}</div>}
+                      </div>
+                    )}
                     <div className="text-[12px] text-zinc-700">
                       <span className="text-zinc-400">视觉锚点：</span>
                       {cp.visualAnchorFromScript || '（原文未写，留空）'}

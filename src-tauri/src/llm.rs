@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::State;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -165,9 +167,184 @@ pub(crate) struct AgyEnvelope {
     pub(crate) structured_output: Option<Value>,
 }
 
+const AGY_DAEMON_MAX_TURNS: usize = 20;
+
+struct AgyDaemonProcess {
+    model: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout_lines: Lines<BufReader<ChildStdout>>,
+    turns: usize,
+}
+
+impl AgyDaemonProcess {
+    fn spawn(bin: &Path, model: &str) -> Result<Self, String> {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--dangerously-skip-permissions",
+            "-p=",
+        ]);
+        if !model.is_empty() {
+            cmd.args(["--model", model]);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动常驻 agy CLI ({}): {e}", bin.display()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法获取 agy CLI stdin 管道".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法获取 agy CLI stdout 管道".to_string())?;
+
+        Ok(Self {
+            model: model.to_string(),
+            child,
+            stdin,
+            stdout_lines: BufReader::new(stdout).lines(),
+            turns: 0,
+        })
+    }
+
+    fn is_reusable(&mut self, model: &str) -> bool {
+        self.model == model
+            && self.turns < AGY_DAEMON_MAX_TURNS
+            && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn send_and_wait(&mut self, full_prompt: &str, timeout_sec: u64) -> Result<AgyEnvelope, String> {
+        let payload = json!({
+            "event": "user",
+            "message": {
+                "role": "user",
+                "content": full_prompt,
+            }
+        });
+        let mut line = serde_json::to_string(&payload)
+            .map_err(|e| format!("序列化 agy 请求失败: {e}"))?;
+        line.push('\n');
+
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("写入 agy 常驻进程失败: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("刷新 agy 常驻进程管道失败: {e}"))?;
+
+        let deadline = Duration::from_secs(timeout_sec);
+        let result = tokio::time::timeout(deadline, async {
+            while let Some(raw_line) = self
+                .stdout_lines
+                .next_line()
+                .await
+                .map_err(|e| format!("读取 agy 常驻输出失败: {e}"))?
+            {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("event").and_then(|e| e.as_str()) == Some("result") {
+                        if let Some(res_val) = val.get("result") {
+                            let env = serde_json::from_value::<AgyEnvelope>(res_val.clone())
+                                .map_err(|e| format!("解析 agy 返回结果失败: {e}"))?;
+                            return Ok(env);
+                        }
+                    }
+                }
+            }
+            Err("agy 常驻进程已意外退出".to_string())
+        })
+        .await
+        .map_err(|_| format!("agy CLI 执行超时（>{timeout_sec}s）"))??;
+
+        self.turns += 1;
+        Ok(result)
+    }
+}
+
+pub struct AgyDaemonManager {
+    inner: AsyncMutex<Option<AgyDaemonProcess>>,
+}
+
+impl AgyDaemonManager {
+    pub fn new() -> Self {
+        Self {
+            inner: AsyncMutex::new(None),
+        }
+    }
+
+    pub async fn sync_with_profile(&self, profile: &LlmProfile) {
+        let mut guard = self.inner.lock().await;
+        if profile.protocol != "agy" {
+            *guard = None;
+            return;
+        }
+        let model = profile.model.trim();
+        if let Some(proc) = guard.as_mut() {
+            if proc.is_reusable(model) {
+                return;
+            }
+        }
+        *guard = resolve_agy_bin().and_then(|bin| AgyDaemonProcess::spawn(&bin, model).ok());
+    }
+
+    pub async fn complete(
+        &self,
+        bin: &Path,
+        model: &str,
+        full_prompt: &str,
+        timeout_sec: u64,
+    ) -> Result<AgyEnvelope, String> {
+        let mut guard = self.inner.lock().await;
+        for attempt in 0..2 {
+            let need_spawn = match guard.as_mut() {
+                Some(proc) => !proc.is_reusable(model),
+                None => true,
+            };
+            if need_spawn {
+                *guard = None;
+                *guard = Some(AgyDaemonProcess::spawn(bin, model)?);
+            }
+            let proc = guard.as_mut().expect("daemon just spawned");
+            match proc.send_and_wait(full_prompt, timeout_sec).await {
+                Ok(env) => return Ok(env),
+                Err(err) => {
+                    *guard = None;
+                    // Retry once if an already-warmed daemon died before returning.
+                    if attempt == 0 && err.contains("意外退出") {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err("agy 常驻进程重试失败".to_string())
+    }
+}
+
 pub struct LlmState {
     config_path: PathBuf,
     store: Mutex<LlmConfigStore>,
+    pub(crate) agy_daemon: Arc<AgyDaemonManager>,
 }
 
 impl LlmState {
@@ -182,7 +359,12 @@ impl LlmState {
         Self {
             config_path,
             store: Mutex::new(store),
+            agy_daemon: Arc::new(AgyDaemonManager::new()),
         }
+    }
+
+    pub fn active_profile_snapshot(&self) -> Option<LlmProfile> {
+        self.store.lock().ok().map(|g| g.active_profile())
     }
 
     fn current_store(&self) -> Result<LlmConfigStore, String> {
@@ -315,36 +497,114 @@ pub(crate) fn parse_agy_envelope(stdout: &str) -> Option<AgyEnvelope> {
     None
 }
 
+fn strip_think_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        let after_open_lower = &lower[start + "<think>".len()..];
+        if let Some(end_rel) = after_open_lower.find("</think>") {
+            rest = &after_open[end_rel + "</think>".len()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn try_parse_json_object(candidate: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(candidate.trim()) {
+        Ok(Value::Object(map)) => Some(Value::Object(map)),
+        _ => None,
+    }
+}
+
 pub fn extract_json_from_text(text: &str) -> Option<Value> {
-    let trimmed = text.trim();
+    let cleaned = strip_think_blocks(text);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+    if let Some(v) = try_parse_json_object(trimmed) {
         return Some(v);
     }
-    let stripped = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .map(str::trim)
-        .and_then(|s| s.strip_suffix("```"))
-        .map(str::trim);
-    if let Some(inner) = stripped {
-        if let Ok(v) = serde_json::from_str::<Value>(inner) {
+
+    // Check all ```...``` fenced blocks.
+    let mut fence_rest = trimmed;
+    while let Some(open_idx) = fence_rest.find("```") {
+        let after_ticks = &fence_rest[open_idx + 3..];
+        let body_start = match after_ticks.find('\n') {
+            Some(nl) => &after_ticks[nl + 1..],
+            None => after_ticks.trim_start_matches(|c: char| c.is_ascii_alphabetic()),
+        };
+        let Some(close_idx) = body_start.find("```") else {
+            break;
+        };
+        if let Some(v) = try_parse_json_object(&body_start[..close_idx]) {
             return Some(v);
         }
+        fence_rest = &body_start[close_idx + 3..];
     }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if start < end {
-            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+
+    // Scan balanced `{ ... }` objects (string/escape aware) to ignore braces in surrounding prose.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = None;
+        let mut j = i;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = Some(j);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if let Some(end_idx) = end {
+            if let Some(v) = try_parse_json_object(&trimmed[i..=end_idx]) {
                 return Some(v);
             }
+            i = end_idx + 1;
+        } else {
+            i += 1;
         }
     }
     None
 }
 
-async fn complete_with_agy(cfg: &LlmProfile, req: &LlmCompleteRequest) -> Result<LlmCompleteResponse, String> {
+async fn complete_with_agy(
+    daemon: &AgyDaemonManager,
+    cfg: &LlmProfile,
+    req: &LlmCompleteRequest,
+) -> Result<LlmCompleteResponse, String> {
     let bin = resolve_agy_bin().ok_or_else(|| "未检测到本机 agy CLI，请先安装并登录 agy。".to_string())?;
     let timeout_sec = req.timeout_sec.unwrap_or(120).clamp(15, 300);
 
@@ -358,47 +618,57 @@ async fn complete_with_agy(cfg: &LlmProfile, req: &LlmCompleteRequest) -> Result
         )
     };
 
-    let mut args = vec![
-        "-p".to_string(),
-        full_prompt,
-        "--output-format".to_string(),
-        "json".to_string(),
-        "--disable-slash-commands".to_string(),
-        "--dangerously-skip-permissions".to_string(),
-        "--print-timeout".to_string(),
-        format!("{timeout_sec}s"),
-    ];
-
     let model = cfg.model.trim();
-    if !model.is_empty() {
-        args.push("--model".to_string());
-        args.push(model.to_string());
-    }
-    if let Some(schema) = &req.json_schema {
-        args.push("--json-schema".to_string());
-        args.push(schema.to_string());
-    }
+    let (envelope, stderr_fallback) = if req.json_schema.is_none() {
+        (
+            daemon
+                .complete(&bin, model, &full_prompt, timeout_sec + 10)
+                .await?,
+            String::new(),
+        )
+    } else {
+        let mut args = vec![
+            "-p".to_string(),
+            full_prompt,
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+            "--print-timeout".to_string(),
+            format!("{timeout_sec}s"),
+        ];
 
-    let (code, stdout, stderr) = run_agy_command(&bin, &args, timeout_sec + 10).await?;
-    let envelope = parse_agy_envelope(&stdout).ok_or_else(|| {
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else {
-            stdout.trim().to_string()
-        };
-        if detail.to_ascii_lowercase().contains("authentication required") {
-            "agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。".to_string()
-        } else if detail.is_empty() {
-            format!("agy CLI 执行失败（退出码 {:?}）", code)
-        } else {
-            detail.chars().take(300).collect()
+        if !model.is_empty() {
+            args.push("--model".to_string());
+            args.push(model.to_string());
         }
-    })?;
+        if let Some(schema) = &req.json_schema {
+            args.push("--json-schema".to_string());
+            args.push(schema.to_string());
+        }
+
+        let (code, stdout, stderr) = run_agy_command(&bin, &args, timeout_sec + 10).await?;
+        let env = parse_agy_envelope(&stdout).ok_or_else(|| {
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            if detail.to_ascii_lowercase().contains("authentication required") {
+                "agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。".to_string()
+            } else if detail.is_empty() {
+                format!("agy CLI 执行失败（退出码 {:?}）", code)
+            } else {
+                detail.chars().take(300).collect()
+            }
+        })?;
+        (env, stderr)
+    };
 
     if envelope.status.as_deref() != Some("SUCCESS") {
         let err_msg = envelope
             .error
-            .unwrap_or_else(|| stderr.trim().to_string());
+            .unwrap_or_else(|| stderr_fallback.trim().to_string());
         if err_msg.to_ascii_lowercase().contains("authentication required") {
             return Err("agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。".to_string());
         }
@@ -650,7 +920,7 @@ async fn complete_with_anthropic(
 
     let body = json!({
         "model": model,
-        "max_tokens": 4096,
+        "max_tokens": 8192,
         "system": req.system_instruction,
         "messages": [
             { "role": "user", "content": req.prompt }
@@ -712,7 +982,7 @@ pub fn get_llm_config(state: State<'_, LlmState>) -> Result<LlmConfigStore, Stri
 }
 
 #[tauri::command]
-pub fn save_llm_config(
+pub async fn save_llm_config(
     state: State<'_, LlmState>,
     config: LlmConfigStore,
 ) -> Result<LlmConfigStore, String> {
@@ -722,11 +992,15 @@ pub fn save_llm_config(
     let bytes = serde_json::to_vec_pretty(&config)
         .map_err(|e| format!("Failed to serialize LLM config: {e}"))?;
     crate::atomic_write_bytes(&state.config_path, &bytes)?;
-    let mut guard = state
-        .store
-        .lock()
-        .map_err(|_| "LLM config lock poisoned".to_string())?;
-    *guard = config.clone();
+    {
+        let mut guard = state
+            .store
+            .lock()
+            .map_err(|_| "LLM config lock poisoned".to_string())?;
+        *guard = config.clone();
+    }
+    let active = config.active_profile();
+    state.agy_daemon.sync_with_profile(&active).await;
     Ok(config)
 }
 
@@ -966,7 +1240,7 @@ pub async fn llm_complete(
     };
 
     match profile.protocol.as_str() {
-        "agy" => complete_with_agy(&profile, &req).await,
+        "agy" => complete_with_agy(&state.agy_daemon, &profile, &req).await,
         "openai_compatible" => complete_with_openai_compatible(&profile, &req).await,
         "gemini" => complete_with_gemini(&profile, &req).await,
         "anthropic" => complete_with_anthropic(&profile, &req).await,
@@ -1003,6 +1277,12 @@ gemini-4-hydrogen-medium\tDuplicate Should Skip
         assert_eq!(
             extract_json_from_text(fenced).unwrap()["issues"][0]["title"],
             "t1"
+        );
+
+        let with_think_and_trailing_braces = "<think>let me check {draft}</think>\nHere is the result:\n{\"summary\":\"ok\",\"note\":\"a {b} c\"}\nNote: {ignore this}";
+        assert_eq!(
+            extract_json_from_text(with_think_and_trailing_braces).unwrap()["summary"],
+            "ok"
         );
     }
 

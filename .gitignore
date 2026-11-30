@@ -13,4 +13,6 @@ canvas/data/
 canvas/recordings/
 canvas/.bun-cache/
 canvas/runtime/
+Yoyovideo-base/agent/token
+Yoyovideo-base/agent/endpoint.json
 

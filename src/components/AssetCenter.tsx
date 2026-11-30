@@ -1,8 +1,14 @@
 import React, { useState } from 'react';
-import { Plus, Lock, Unlock, Upload, Trash2, X } from 'lucide-react';
+import { Plus, Lock, Unlock, Upload, Trash2, X, Sparkles } from 'lucide-react';
 import type { Asset, AssetType, Project, UnfreezeRecord } from '../types/studio';
 import { calculateImpactScope } from '../machine/greenlightGate';
+import {
+  isCharacterTurnaroundAssetType,
+  synthesizeAssetImagePrompt,
+} from '../machine/compileEngine';
 import { ResilientImage } from './ResilientImage';
+import { CanvasCandidateStrip } from './CanvasCandidateStrip';
+import type { CanvasCandidate } from '../lib/yoyoCanvasClient';
 
 interface AssetCenterProps {
   project: Project;
@@ -16,6 +22,10 @@ interface AssetCenterProps {
     reason: string;
   }) => void;
   onDeleteAsset: (assetId: string) => void;
+  onGenerateAssetImage?: (asset: Asset) => void;
+  generatingAssetIds?: Set<string>;
+  canvasCandidates?: Record<string, CanvasCandidate[]>;
+  onAdoptAssetCandidate?: (assetId: string, candidate: CanvasCandidate) => void;
 }
 
 const ASSET_TYPE_LABELS: Record<AssetType, string> = {
@@ -33,6 +43,10 @@ export function AssetCenter({
   onLockAsset,
   onUnfreezeAsset,
   onDeleteAsset,
+  onGenerateAssetImage,
+  generatingAssetIds,
+  canvasCandidates = {},
+  onAdoptAssetCandidate,
 }: AssetCenterProps) {
   const [selectedId, setSelectedId] = useState<string>(project.assets[0]?.id ?? '');
   const [typeFilter, setTypeFilter] = useState<'all' | AssetType>('all');
@@ -64,20 +78,28 @@ export function AssetCenter({
         : type === 'visual_ref'
         ? 'REF'
         : 'PRP';
+    const isTurnaround = isCharacterTurnaroundAssetType(type);
+    const name = `新建${ASSET_TYPE_LABELS[type]} ${idx}`;
+    const summary = '填写该资产的外观锚点与物理材质描述';
+    const attributes = { 核心特征: '' };
     const created: Asset = {
       id: `asset-${Date.now().toString(36)}`,
       code: `${prefix}-${String(idx).padStart(2, '0')}`,
-      name: `新建${ASSET_TYPE_LABELS[type]} ${idx}`,
+      name,
       type,
       version: 1,
       status: '草稿',
-      referenceAuthority: '',
+      referenceAuthority: isTurnaround ? 'character_sheet_ignore_studio_bg' : '',
       humanConfirmed: false,
       tags: [],
-      summary: '填写该资产的外观锚点与物理材质描述',
-      attributes: {
-        核心特征: '',
-      },
+      summary,
+      imagePrompt: synthesizeAssetImagePrompt(project, {
+        name,
+        type,
+        summary,
+        attributes,
+      }),
+      attributes,
       attachments: [],
       updatedAt: new Date().toISOString(),
     };
@@ -287,16 +309,36 @@ export function AssetCenter({
                   />
                 </div>
                 {!isLocked && (
-                  <label className="flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium border border-zinc-200 rounded-md text-zinc-700 hover:bg-zinc-50 cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" />
-                    上传本地参考图
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleUploadImage}
-                      className="hidden"
-                    />
-                  </label>
+                  <div className="space-y-1.5">
+                    <label className="flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium border border-zinc-200 rounded-md text-zinc-700 hover:bg-zinc-50 cursor-pointer">
+                      <Upload className="w-3.5 h-3.5" />
+                      上传本地参考图
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handleUploadImage}
+                        className="hidden"
+                      />
+                    </label>
+                    {onGenerateAssetImage && (
+                      <button
+                        type="button"
+                        disabled={generatingAssetIds?.has(selected.id)}
+                        onClick={() => onGenerateAssetImage(selected)}
+                        className="w-full flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium rounded-md bg-zinc-900 text-white hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                        {generatingAssetIds?.has(selected.id) ? '正在生成参考图…' : 'AI 生成参考图 (ComfyUI/本地)'}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {!isLocked && onAdoptAssetCandidate && (
+                  <CanvasCandidateStrip
+                    candidates={canvasCandidates[selected.id] ?? []}
+                    primaryNodeId={project.canvasBinding?.assetNodeMap[selected.id]}
+                    onSelect={(cand) => onAdoptAssetCandidate(selected.id, cand)}
+                  />
                 )}
                 <div className="text-[11px] text-zinc-500">
                   被下游引用范围：{impactList.length} 处（定版后下游分镜与编译器将锁定引用此权威）
@@ -325,9 +367,26 @@ export function AssetCenter({
                     <select
                       disabled={isLocked}
                       value={selected.type}
-                      onChange={(e) =>
-                        onUpdateAsset(selected.id, { type: e.target.value as AssetType })
-                      }
+                      onChange={(e) => {
+                        const nextType = e.target.value as AssetType;
+                        const nextTurnaround = isCharacterTurnaroundAssetType(nextType);
+                        onUpdateAsset(selected.id, {
+                          type: nextType,
+                          ...(nextTurnaround && !selected.referenceAuthority.trim()
+                            ? { referenceAuthority: 'character_sheet_ignore_studio_bg' }
+                            : {}),
+                          ...(nextTurnaround
+                            ? {
+                                imagePrompt: synthesizeAssetImagePrompt(project, {
+                                  name: selected.name,
+                                  type: nextType,
+                                  summary: selected.summary,
+                                  attributes: selected.attributes,
+                                }),
+                              }
+                            : {}),
+                        });
+                      }}
                       className="w-full h-9 px-2.5 text-[13px] bg-white border border-zinc-200 rounded-md disabled:bg-zinc-50 disabled:text-zinc-600"
                     >
                       {(Object.keys(ASSET_TYPE_LABELS) as AssetType[]).map((t) => (

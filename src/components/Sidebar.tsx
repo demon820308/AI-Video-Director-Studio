@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { Project, SkillCartridge, WorkspaceView } from '../types/studio';
 import { evaluateGreenlightGate } from '../machine/greenlightGate';
+import { resolveCartridgeSoul } from '../packages/baseSouls';
 
 interface SidebarProps {
   activeView: WorkspaceView;
@@ -51,32 +52,38 @@ export function Sidebar({
   onCloseMobile,
 }: SidebarProps) {
   const gate = evaluateGreenlightGate(activeProject);
+  const soul = resolveCartridgeSoul(activeCartridge);
+  const { enablePrepGate, enableMemoryLedger, enableMultiEpisode } = soul.workflowModules;
+
+  const prepItems: NavGroup['items'] = [
+    { id: 'projects', label: '项目工作台', icon: FolderKanban },
+    {
+      id: 'prep',
+      label: enablePrepGate ? '筹备期与开机门' : '立项与定调',
+      icon: ShieldCheck,
+      alert: enablePrepGate && !gate.passed,
+    },
+    {
+      id: 'assets',
+      label: '资产库与定版',
+      icon: Boxes,
+      count: activeProject.assets.length,
+    },
+  ];
+  if (enableMemoryLedger || pendingMemoryCount > 0) {
+    prepItems.push({
+      id: 'memory',
+      label: '记忆与场记单',
+      icon: BookMarked,
+      count: pendingMemoryCount > 0 ? pendingMemoryCount : undefined,
+      alert: pendingMemoryCount > 0,
+    });
+  }
 
   const navGroups: NavGroup[] = [
     {
       heading: '全局与筹备期',
-      items: [
-        { id: 'projects', label: '项目工作台', icon: FolderKanban },
-        {
-          id: 'prep',
-          label: '筹备期与开机门',
-          icon: ShieldCheck,
-          alert: !gate.passed,
-        },
-        {
-          id: 'assets',
-          label: '资产库与定版',
-          icon: Boxes,
-          count: activeProject.assets.length,
-        },
-        {
-          id: 'memory',
-          label: '记忆与场记单',
-          icon: BookMarked,
-          count: pendingMemoryCount > 0 ? pendingMemoryCount : undefined,
-          alert: pendingMemoryCount > 0,
-        },
-      ],
+      items: prepItems,
     },
     {
       heading: '拍摄期（按集循环）',
@@ -144,39 +151,45 @@ export function Sidebar({
           </div>
         </div>
 
-        {/* Episode Switcher */}
-        <div className="pt-1 border-t border-zinc-200/80">
-          <label
-            htmlFor="sidebar-episode-select"
-            className="block text-[10px] font-medium uppercase tracking-wider text-zinc-400 mb-1"
-          >
-            当前拍摄分集 ({activeProject.episodes.length})
-          </label>
-          <select
-            id="sidebar-episode-select"
-            value={activeProject.activeEpisodeId}
-            onChange={(e) => onSwitchEpisode(e.target.value)}
-            className="w-full h-8 px-2 text-[12px] bg-white border border-zinc-200 rounded-md text-zinc-800 focus:outline-none focus:border-zinc-400"
-          >
-            {activeProject.episodes.map((ep) => (
-              <option key={ep.id} value={ep.id}>
-                {ep.id} · {ep.title} {ep.settled ? '（已杀青）' : ''}
-              </option>
-            ))}
-          </select>
-        </div>
+        {/* Episode Switcher (only when cartridge enables multi-episode or project already has >1 episode) */}
+        {(enableMultiEpisode || activeProject.episodes.length > 1) && (
+          <div className="pt-1 border-t border-zinc-200/80">
+            <label
+              htmlFor="sidebar-episode-select"
+              className="block text-[10px] font-medium uppercase tracking-wider text-zinc-400 mb-1"
+            >
+              当前拍摄分集 ({activeProject.episodes.length})
+            </label>
+            <select
+              id="sidebar-episode-select"
+              value={activeProject.activeEpisodeId}
+              onChange={(e) => onSwitchEpisode(e.target.value)}
+              className="w-full h-8 px-2 text-[12px] bg-white border border-zinc-200 rounded-md text-zinc-800 focus:outline-none focus:border-zinc-400"
+            >
+              {activeProject.episodes.map((ep) => (
+                <option key={ep.id} value={ep.id}>
+                  {ep.id} · {ep.title} {ep.settled ? '（已杀青）' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {/* Gate status single quiet text line */}
         <div className="text-[11px] flex items-center justify-between pt-0.5">
-          <span className="text-zinc-500">开机总门</span>
+          <span className="text-zinc-500">{enablePrepGate ? '开机总门' : '拍摄模式'}</span>
           <span
             className={
-              gate.passed
+              !enablePrepGate || gate.passed
                 ? 'font-medium text-emerald-700'
                 : 'font-medium text-amber-700'
             }
           >
-            {gate.passed ? '已放行' : `待补 ${gate.blockers.length} 项`}
+            {!enablePrepGate
+              ? '轻量直拍'
+              : gate.passed
+              ? '已放行'
+              : `待补 ${gate.blockers.length} 项`}
           </span>
         </div>
       </div>

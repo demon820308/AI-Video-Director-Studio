@@ -1,6 +1,11 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { X } from 'lucide-react';
-import type { Project, SkillCartridge } from '../types/studio';
+import type { Project, SkillCartridge, StylePlaybook } from '../types/studio';
+import {
+  computeIntakeBudgetEstimate,
+  draftStylePlaybookFromVisualStyle,
+  loadStylePlaybooks,
+} from '../machine/stylePlaybooks';
 
 interface NewProjectModalProps {
   open: boolean;
@@ -14,6 +19,7 @@ interface NewProjectModalProps {
     cartridgeId: string | null;
     aspectRatio: Project['aspectRatio'];
     targetDurationSec: number;
+    stylePlaybook?: StylePlaybook;
   }) => void;
 }
 
@@ -31,13 +37,20 @@ export function NewProjectModal({
   );
   const [aspectRatio, setAspectRatio] = useState<Project['aspectRatio']>('2.39:1');
   const [targetDurationSec, setTargetDurationSec] = useState(150);
+  const [playbooks] = useState<StylePlaybook[]>(() => loadStylePlaybooks());
+  const [selectedPlaybookId, setSelectedPlaybookId] = useState<string>('');
+  const [draftedPlaybook, setDraftedPlaybook] = useState<StylePlaybook | null>(null);
   const [error, setError] = useState('');
-
-  if (!open) return null;
 
   const selectedCartridge = cartridgeId
     ? publishedCartridges.find((c) => c.manifest.id === cartridgeId) ?? null
     : null;
+  const intakeEstimate = useMemo(
+    () => computeIntakeBudgetEstimate(targetDurationSec, selectedCartridge),
+    [targetDurationSec, selectedCartridge]
+  );
+
+  if (!open) return null;
 
   const handleSelectCartridge = (nextId: string | null) => {
     setCartridgeId(nextId);
@@ -68,6 +81,10 @@ export function NewProjectModal({
       setError('请喂入原始剧情或内容梗概（机器不无中生有编造内容）。');
       return;
     }
+    const chosenPlaybook =
+      draftedPlaybook && selectedPlaybookId === draftedPlaybook.id
+        ? draftedPlaybook
+        : playbooks.find((pb) => pb.id === selectedPlaybookId);
     onCreate({
       title: title.trim(),
       englishTitle: englishTitle.trim(),
@@ -75,10 +92,13 @@ export function NewProjectModal({
       cartridgeId,
       aspectRatio,
       targetDurationSec: Math.max(15, Number(targetDurationSec) || 60),
+      ...(chosenPlaybook ? { stylePlaybook: chosenPlaybook } : {}),
     });
     setTitle('');
     setEnglishTitle('');
     setSynopsis('');
+    setSelectedPlaybookId('');
+    setDraftedPlaybook(null);
     setError('');
     onClose();
   };
@@ -252,9 +272,14 @@ export function NewProjectModal({
           </div>
 
           <div>
-            <label htmlFor="new-proj-synopsis" className="block text-[12px] font-medium text-zinc-700 mb-1">
-              喂入原始内容（剧情梗概 / 品牌 Brief）*
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+              <label htmlFor="new-proj-synopsis" className="block text-[12px] font-medium text-zinc-700">
+                喂入原始内容（剧情梗概 / 品牌 Brief）*
+              </label>
+              <span className="text-[11px] font-mono text-zinc-500">
+                预估体量：{intakeEstimate.sceneRange} · {intakeEstimate.shotRange} · 约 {intakeEstimate.llmCallRounds} 轮调用
+              </span>
+            </div>
             <textarea
               id="new-proj-synopsis"
               rows={4}
@@ -263,6 +288,43 @@ export function NewProjectModal({
               placeholder="输入用户原始剧情或内容诉求，后续筹备与拆场严格以此为事实源…"
               className="w-full p-3 text-[13px] border border-zinc-200 rounded-md focus:outline-none focus:border-zinc-400"
             />
+          </div>
+
+          <div>
+            <label htmlFor="new-proj-playbook" className="block text-[12px] font-medium text-zinc-700 mb-1">
+              风格 Playbook 锚点（可选，用于色彩脚本冲突检查）
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                id="new-proj-playbook"
+                value={selectedPlaybookId}
+                onChange={(e) => setSelectedPlaybookId(e.target.value)}
+                className="h-9 flex-1 min-w-[200px] px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
+              >
+                <option value="">不指定（沿用卡带默认路由色彩）</option>
+                {playbooks.map((pb) => (
+                  <option key={pb.id} value={pb.id}>
+                    {pb.name}（{pb.consistencyAnchors.slice(0, 3).join('/')}）
+                  </option>
+                ))}
+                {draftedPlaybook && (
+                  <option value={draftedPlaybook.id}>
+                    {draftedPlaybook.name}（{draftedPlaybook.consistencyAnchors.join('/')}）
+                  </option>
+                )}
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  const drafted = draftStylePlaybookFromVisualStyle(synopsis);
+                  setDraftedPlaybook(drafted);
+                  setSelectedPlaybookId(drafted.id);
+                }}
+                className="h-9 px-3 text-[12px] font-medium text-zinc-700 bg-zinc-50 border border-zinc-200 rounded-md hover:bg-zinc-100"
+              >
+                从梗概起草 Playbook
+              </button>
+            </div>
           </div>
 
           {error && (

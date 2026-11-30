@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
-export type AgyEngine = "muse" | "agy" | "gemini-web";
+export type AgyEngine = "muse" | "agy" | "gemini-web" | "comfyui";
 
 export type AgyModelOption = {
   id: string;
@@ -59,16 +59,19 @@ export function resolveEffectiveAgyEngine(
   geminiWebReady = false,
 ): AgyEngine {
   const fallback: AgyEngine =
-    defaultEngine === "agy"
-      ? ready
-        ? "agy"
-        : "muse"
-      : defaultEngine === "gemini-web"
-        ? geminiWebReady
-          ? "gemini-web"
+    defaultEngine === "comfyui"
+      ? "comfyui"
+      : defaultEngine === "agy"
+        ? ready
+          ? "agy"
           : "muse"
-        : "muse";
+        : defaultEngine === "gemini-web"
+          ? geminiWebReady
+            ? "gemini-web"
+            : "muse"
+          : "muse";
   const explicit = nodeEngines?.[nodeId];
+  if (explicit === "comfyui") return "comfyui";
   if (explicit === "gemini-web") {
     return geminiWebReady ? "gemini-web" : fallback;
   }

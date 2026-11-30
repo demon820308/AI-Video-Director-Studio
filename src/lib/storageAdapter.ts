@@ -70,26 +70,38 @@ export function hydrateProjectAssetUrls(
     return nextAsset;
   });
 
-  const shots = project.shots.map((shot) => {
-    let nextShot = shot;
-    if (shot.previewImageStorageKey && !shot.previewImageStorageKey.startsWith('local:')) {
-      const resolved = resolveAssetUrl(shot.previewImageStorageKey, workspaceDir, toSrc);
-      if (resolved !== shot.previewImageUrl) {
-        nextShot = { ...nextShot, previewImageUrl: resolved };
-        changed = true;
+  const episodes = (project.episodes ?? []).map((ep) => {
+    let epChanged = false;
+    const shots = (ep.shots ?? []).map((shot) => {
+      let nextShot = shot;
+      if (shot.keyframeStorageKey && !shot.keyframeStorageKey.startsWith('local:')) {
+        const resolved = resolveAssetUrl(shot.keyframeStorageKey, workspaceDir, toSrc);
+        if (resolved !== shot.keyframeUrl) {
+          nextShot = { ...nextShot, keyframeUrl: resolved };
+          epChanged = true;
+          changed = true;
+        }
       }
-    }
-    if (shot.generatedVideoStorageKey && !shot.generatedVideoStorageKey.startsWith('local:')) {
-      const resolved = resolveAssetUrl(shot.generatedVideoStorageKey, workspaceDir, toSrc);
-      if (resolved !== shot.generatedVideoUrl) {
-        nextShot = { ...nextShot, generatedVideoUrl: resolved };
-        changed = true;
+      return nextShot;
+    });
+    const takes = (ep.takes ?? []).map((tk) => {
+      if (tk.storageKey && !tk.storageKey.startsWith('local:')) {
+        const resolved = resolveAssetUrl(tk.storageKey, workspaceDir, toSrc);
+        if (resolved !== tk.videoUrl || resolved !== tk.previewUrl) {
+          epChanged = true;
+          changed = true;
+          return {
+            ...tk,
+            ...(tk.kind === 'video' ? { videoUrl: resolved } : { previewUrl: resolved }),
+          };
+        }
       }
-    }
-    return nextShot;
+      return tk;
+    });
+    return epChanged ? { ...ep, shots, takes } : ep;
   });
 
-  return changed ? { ...project, assets, shots } : project;
+  return changed ? { ...project, assets, episodes } : project;
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {

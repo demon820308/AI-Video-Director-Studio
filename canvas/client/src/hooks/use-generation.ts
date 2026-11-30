@@ -34,6 +34,7 @@ import {
 } from "../types";
 import { NODE_DEFAULTS } from "./use-node-ops";
 import { useAgyStatus } from "./use-agy";
+import { useComfyStatus } from "./use-comfy";
 import { useGeminiWebStatus } from "./use-gemini-web";
 
 type Viewport = { x: number; y: number; zoom: number };
@@ -79,6 +80,7 @@ export function useGeneration({
 }) {
 const queryClient = useQueryClient();
 const agy = useAgyStatus();
+const comfy = useComfyStatus();
 const geminiWeb = useGeminiWebStatus();
 const [genBusyId, setGenBusyId] = useState<string | null>(null);
 // Node whose generation request is in flight from THIS page (the
@@ -271,14 +273,21 @@ const runGeneration = useCallback(
       const isImageGen =
         node.type === "image" ||
         (node.type === "config" && (node.genMode ?? "image") === "image");
+      const isVideoGen =
+        node.type === "video" ||
+        (node.type === "config" && (node.genMode ?? "image") === "video");
       const hasExplicitEngine = Boolean(agy.status?.nodeEngines?.[node.id]);
       const defaultEngine = isImageGen
-        ? geminiWeb.ready
-          ? "gemini-web"
-          : agy.ready
-            ? "agy"
-            : "muse"
-        : "muse";
+        ? comfy.config?.defaultImageEngine === "comfyui"
+          ? "comfyui"
+          : geminiWeb.ready
+            ? "gemini-web"
+            : agy.ready
+              ? "agy"
+              : "muse"
+        : isVideoGen && comfy.config?.defaultVideoEngine === "comfyui"
+          ? "comfyui"
+          : "muse";
       const engine = hasExplicitEngine
         ? agy.effectiveEngineFor(
             node.id,
@@ -306,6 +315,7 @@ const runGeneration = useCallback(
                 projectId: pid,
                 nodeId: node.id,
                 duration: node.genDuration ?? VIDEO_SECONDS_DEFAULT,
+                engine,
               })
             : node.type === "audio"
               ? await api.generateAudio({ projectId: pid, nodeId: node.id })

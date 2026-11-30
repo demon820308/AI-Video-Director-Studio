@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSeedProjects } from '../data/seedProjects';
+import { INITIAL_SEED_PROJECTS } from '../data/seedProjects';
 import {
   hydrateProjectAssetUrls,
   resolveAssetUrl,
@@ -26,7 +26,7 @@ test('storageAdapter detects non-Tauri Node/browser environment and resolves Win
 });
 
 test('hydrateProjectAssetUrls updates only assets with desktop storageKey and leaves seeded URLs untouched', () => {
-  const [seed] = createSeedProjects();
+  const [seed] = INITIAL_SEED_PROJECTS;
   const originalSeedUrl = seed.assets[0].referenceImageUrl;
 
   const mutated = {
@@ -65,27 +65,52 @@ test('hydrateProjectAssetUrls updates only assets with desktop storageKey and le
   );
 });
 
-test('hydrateProjectAssetUrls also resolves shot previewImageStorageKey and generatedVideoStorageKey', () => {
-  const [seed] = createSeedProjects();
+test('hydrateProjectAssetUrls also resolves episode shot keyframeStorageKey and take storageKey', () => {
+  const [seed] = INITIAL_SEED_PROJECTS;
   const mutated = {
     ...seed,
-    shots: seed.shots.map((sh, idx) =>
-      idx === 0
+    episodes: seed.episodes.map((ep, epIdx) =>
+      epIdx === 0
         ? {
-            ...sh,
-            previewImageStorageKey: 'projects/p1/assets/frame.png',
-            generatedVideoStorageKey: 'projects/p1/assets/clip.mp4',
+            ...ep,
+            shots: ep.shots.map((sh, idx) =>
+              idx === 0
+                ? {
+                    ...sh,
+                    keyframeStorageKey: 'projects/p1/assets/frame.png',
+                  }
+                : sh
+            ),
+            takes: [
+              ...(ep.takes ?? []),
+              {
+                id: 'tk-local-video',
+                shotId: ep.shots[0].id,
+                takeNumber: 1,
+                providerId: 'test',
+                kind: 'video' as const,
+                mediaNote: 'test video take',
+                axisObserved: 'A侧（标准轴线内）' as const,
+                eyelineObserved: '向画面右侧' as const,
+                paletteAligned: true,
+                assetConsistent: true,
+                reviewStatus: 'pending' as const,
+                createdAt: '2026-11-28T00:00:00.000Z',
+                storageKey: 'projects/p1/assets/clip.mp4',
+              },
+            ],
           }
-        : sh
+        : ep
     ),
   };
   const hydrated = hydrateProjectAssetUrls(mutated, 'D:\\StudioData', (p) => `http://asset.localhost/${p}`);
   assert.equal(
-    hydrated.shots[0].previewImageUrl,
+    hydrated.episodes[0].shots[0].keyframeUrl,
     'http://asset.localhost/D:\\StudioData\\projects\\p1\\assets\\frame.png'
   );
+  const lastTake = hydrated.episodes[0].takes[hydrated.episodes[0].takes.length - 1];
   assert.equal(
-    hydrated.shots[0].generatedVideoUrl,
+    lastTake.videoUrl,
     'http://asset.localhost/D:\\StudioData\\projects\\p1\\assets\\clip.mp4'
   );
 });

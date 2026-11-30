@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   RefreshCw,
   Save,
@@ -7,17 +7,23 @@ import {
   Play,
   Copy,
   Download,
+  Film,
+  Sparkles,
+  Clapperboard,
 } from 'lucide-react';
 import type { Episode, Project, Shot, SkillCartridge } from '../types/studio';
 import {
   VIDEO_PROVIDER_ADAPTERS,
+  compileClipGroupPrompt,
   computeClipDeliveryGroups,
   computePromptDiff,
   deriveNegativeConstraints,
   getActivePromptVersion,
   getProviderAdapter,
+  hasUntranslatedH3Chinese,
   isPromptStale,
 } from '../machine/compileEngine';
+import { resolveCartridgeSoul } from '../packages/baseSouls';
 
 interface PromptWorkspaceProps {
   project: Project;
@@ -38,6 +44,12 @@ interface PromptWorkspaceProps {
   onSwitchPromptVersion: (episodeId: string, shotId: string, version: number) => void;
   onRunMockJob: (episodeId: string, shotId: string, providerId: string) => void;
   onExportMarkdown: (providerId: string) => void;
+  onChangeProviderId?: (providerId: string) => void;
+  onGenerateShotMedia?: (shot: Shot, kind: 'image' | 'video', providerId: string) => void;
+  generatingShotIds?: Set<string>;
+  onMergeFinalVideo?: (orderedNodeIds: string[], title?: string) => Promise<void> | void;
+  isMergingVideo?: boolean;
+  onTranslateH3Prompts?: (shotIds?: string[], force?: boolean) => void;
 }
 
 export function PromptWorkspace({
@@ -53,13 +65,34 @@ export function PromptWorkspace({
   onSwitchPromptVersion,
   onRunMockJob,
   onExportMarkdown,
+  onChangeProviderId,
+  onGenerateShotMedia,
+  generatingShotIds,
+  onMergeFinalVideo,
+  isMergingVideo,
+  onTranslateH3Prompts,
 }: PromptWorkspaceProps) {
-  const [providerId, setProviderId] = useState(VIDEO_PROVIDER_ADAPTERS[0].config.id);
+  const soul = resolveCartridgeSoul(cartridge);
+  const initialProviderId =
+    project.preferredProviderId ||
+    soul.promptRecipe.defaultProviderId ||
+    VIDEO_PROVIDER_ADAPTERS[0].config.id;
+  const [providerId, setProviderId] = useState(initialProviderId);
   const [draftMaster, setDraftMaster] = useState('');
   const [draftContinuity, setDraftContinuity] = useState('');
   const [draftNote, setDraftNote] = useState('');
   const [compareVersion, setCompareVersion] = useState<number | null>(null);
   const [copiedNotice, setCopiedNotice] = useState(false);
+  const [selectedClipGroupId, setSelectedClipGroupId] = useState<string | null>(null);
+  const [copiedClipNotice, setCopiedClipNotice] = useState(false);
+
+  useEffect(() => {
+    const next =
+      project.preferredProviderId ||
+      soul.promptRecipe.defaultProviderId ||
+      VIDEO_PROVIDER_ADAPTERS[0].config.id;
+    setProviderId(next);
+  }, [project.id, project.preferredProviderId, soul.promptRecipe.defaultProviderId]);
 
   const sortedShots = [...episode.shots].sort((a, b) => a.order - b.order);
   const activeShot: Shot | undefined =
@@ -94,8 +127,43 @@ export function PromptWorkspace({
     : null;
   const adapted =
     activeShot && activePv
-      ? adapter.adaptPrompt({ project, shot: activeShot, promptVersion: activePv })
+      ? adapter.adaptPrompt({ project, shot: activeShot, promptVersion: activePv, cartridge })
       : null;
+
+  const autoTranslatedH3KeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (
+      providerId !== 'minimax_h3' ||
+      !onTranslateH3Prompts ||
+      !activeShot ||
+      !activePv ||
+      !adapted
+    ) {
+      return;
+    }
+    const key = `${activeShot.id}:${activePv.sourceHash}`;
+    if (autoTranslatedH3KeysRef.current.has(key)) return;
+    if (hasUntranslatedH3Chinese(adapted.adaptedPrompt)) {
+      autoTranslatedH3KeysRef.current.add(key);
+      onTranslateH3Prompts([activeShot.id], false);
+    }
+  }, [providerId, activeShot?.id, activePv?.sourceHash]);
+
+  const readyVideoNodeIds = sortedShots
+    .map((sh) => {
+      const videoTake = [...episode.takes]
+        .filter((t) => t.shotId === sh.id && t.kind === 'video' && t.nodeId)
+        .sort((a, b) => b.takeNumber - a.takeNumber)[0];
+      return sh.selectedTakeNodeId || videoTake?.nodeId || null;
+    })
+    .filter((id): id is string => Boolean(id));
+
+  const selectedClipGroup = selectedClipGroupId
+    ? clipGroups.find((g) => g.groupId === selectedClipGroupId) ?? null
+    : null;
+  const selectedClipPrompt = selectedClipGroup
+    ? compileClipGroupPrompt(project, episode, selectedClipGroup, cartridge)
+    : '';
 
   const comparePv =
     activeShot && compareVersion !== null
@@ -140,7 +208,10 @@ export function PromptWorkspace({
             <select
               aria-label="选择导出适配通道"
               value={providerId}
-              onChange={(e) => setProviderId(e.target.value)}
+              onChange={(e) => {
+                setProviderId(e.target.value);
+                onChangeProviderId?.(e.target.value);
+              }}
               className="h-8 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
             >
               {VIDEO_PROVIDER_ADAPTERS.map((a) => (
@@ -149,6 +220,24 @@ export function PromptWorkspace({
                 </option>
               ))}
             </select>
+            {onMergeFinalVideo && (
+              <button
+                type="button"
+                disabled={isMergingVideo || readyVideoNodeIds.length < 2}
+                onClick={() => onMergeFinalVideo(readyVideoNodeIds, `${episode.id} 粗剪成片`)}
+                title={
+                  readyVideoNodeIds.length < 2
+                    ? '至少需要 2 个已出片分镜视频才能合成粗剪成片'
+                    : `按分镜顺序合成 ${readyVideoNodeIds.length} 段视频`
+                }
+                className="inline-flex items-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-emerald-700 text-white rounded-md hover:bg-emerald-800 disabled:opacity-45"
+              >
+                <Clapperboard className="w-3.5 h-3.5" />
+                {isMergingVideo
+                  ? '合成粗剪中…'
+                  : `合成全片粗剪 (${readyVideoNodeIds.length}/${sortedShots.length})`}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onExportMarkdown(providerId)}
@@ -161,21 +250,95 @@ export function PromptWorkspace({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-          {clipGroups.map((grp) => (
-            <div
-              key={grp.groupId}
-              className="border border-zinc-200 rounded-md px-3 py-2 bg-zinc-50/60 text-[11px]"
-            >
-              <div className="flex items-center justify-between font-mono">
-                <span className="font-semibold text-zinc-900">{grp.groupId}</span>
-                <span className="text-zinc-500 tabular-nums">{grp.totalDurationSec}s</span>
-              </div>
-              <div className="mt-0.5 text-zinc-700 font-mono truncate">
-                {grp.shotCodes.join(' → ')}
-              </div>
-            </div>
-          ))}
+          {clipGroups.map((grp) => {
+            const isPicked = selectedClipGroupId === grp.groupId;
+            return (
+              <button
+                key={grp.groupId}
+                type="button"
+                onClick={() =>
+                  setSelectedClipGroupId(isPicked ? null : grp.groupId)
+                }
+                className={`text-left border rounded-md px-3 py-2 text-[11px] transition-colors ${
+                  isPicked
+                    ? 'border-zinc-900 bg-zinc-900 text-white'
+                    : 'border-zinc-200 bg-zinc-50/60 hover:border-zinc-400'
+                }`}
+              >
+                <div className="flex items-center justify-between font-mono">
+                  <span className={`font-semibold ${isPicked ? 'text-white' : 'text-zinc-900'}`}>
+                    {grp.groupId}
+                  </span>
+                  <span className={`tabular-nums ${isPicked ? 'text-zinc-300' : 'text-zinc-500'}`}>
+                    {grp.totalDurationSec}s
+                  </span>
+                </div>
+                <div className={`mt-0.5 font-mono truncate ${isPicked ? 'text-zinc-200' : 'text-zinc-700'}`}>
+                  {grp.shotCodes.join(' → ')}
+                </div>
+              </button>
+            );
+          })}
         </div>
+
+        {selectedClipGroup && selectedClipPrompt && (
+          <div className="border border-zinc-200 rounded-md p-3 bg-zinc-50 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12px] font-semibold text-zinc-900">
+                {selectedClipGroup.groupId} 多镜连续时间轴提示词（{selectedClipGroup.totalDurationSec}s）
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(selectedClipPrompt);
+                    setCopiedClipNotice(true);
+                    setTimeout(() => setCopiedClipNotice(false), 1800);
+                  } catch {
+                    setCopiedClipNotice(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] bg-white border border-zinc-200 rounded hover:bg-zinc-100"
+              >
+                <Copy className="w-3 h-3" />
+                {copiedClipNotice ? '已复制时间轴词' : '复制多镜时间轴词'}
+              </button>
+            </div>
+            <pre className="p-3 bg-zinc-950 text-zinc-100 rounded text-[11px] font-mono whitespace-pre-wrap leading-relaxed overflow-x-auto">
+              {selectedClipPrompt}
+            </pre>
+          </div>
+        )}
+
+        {(project.deliverables?.length ?? 0) > 0 && (
+          <div className="border-t border-zinc-200 pt-3 space-y-2">
+            <div className="text-[12px] font-semibold text-zinc-900">
+              已合成粗剪成片（{project.deliverables!.length} 版）
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {project.deliverables!.slice(0, 2).map((item) => (
+                <div
+                  key={item.id}
+                  className="border border-zinc-200 rounded-md p-2.5 bg-zinc-50 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-zinc-900">{item.title}</span>
+                    <span className="font-mono text-zinc-500">
+                      {item.durationSec ? `${item.durationSec.toFixed(1)}s` : ''} {item.genSize || ''}
+                    </span>
+                  </div>
+                  {item.videoUrl && (
+                    <video
+                      src={item.videoUrl}
+                      controls
+                      className="w-full max-h-48 rounded bg-black"
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Main Split */}
@@ -358,7 +521,7 @@ export function PromptWorkspace({
                         {adapter.config.promptFormatNote}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={handleCopy}
@@ -367,13 +530,35 @@ export function PromptWorkspace({
                         <Copy className="w-3.5 h-3.5" />
                         {copiedNotice ? '已复制' : '复制适配词'}
                       </button>
+                      {onGenerateShotMedia && activeShot && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={generatingShotIds?.has(activeShot.id)}
+                            onClick={() => onGenerateShotMedia(activeShot, 'image', providerId)}
+                            className="inline-flex items-center gap-1 h-8 px-2.5 text-[12px] font-medium border border-zinc-300 bg-white text-zinc-800 rounded-md hover:bg-zinc-50 disabled:opacity-50"
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-[#C2410C]" />
+                            {generatingShotIds?.has(activeShot.id) ? '生成中…' : '生成首帧'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={generatingShotIds?.has(activeShot.id)}
+                            onClick={() => onGenerateShotMedia(activeShot, 'video', providerId)}
+                            className="inline-flex items-center gap-1 h-8 px-3 text-[12px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800 disabled:opacity-50"
+                          >
+                            <Film className="w-3.5 h-3.5" />
+                            按此适配词生视频
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         onClick={() => onRunMockJob(episode.id, activeShot.id, providerId)}
-                        className="inline-flex items-center gap-1 h-8 px-3 text-[12px] font-medium bg-zinc-900 text-white rounded-md hover:bg-zinc-800"
+                        className="inline-flex items-center gap-1 h-8 px-2.5 text-[11px] text-zinc-600 border border-zinc-200 rounded-md hover:bg-zinc-50"
                       >
-                        <Play className="w-3.5 h-3.5" />
-                        提交 Mock 校验任务
+                        <Play className="w-3 h-3" />
+                        Mock 校验
                       </button>
                     </div>
                   </div>
@@ -398,9 +583,30 @@ export function PromptWorkspace({
                     </div>
                   )}
 
-                  <pre className="p-3.5 bg-zinc-950 text-zinc-100 rounded-md text-[11px] font-mono whitespace-pre-wrap leading-relaxed overflow-x-auto">
-                    {adapted.adaptedPrompt}
-                  </pre>
+                  {adapted.chinesePrompt ? (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-zinc-700">
+                          英文交付 Prompt（复制 / 出片实际使用）
+                        </div>
+                        <pre className="p-3.5 bg-zinc-950 text-zinc-100 rounded-md text-[11px] font-mono whitespace-pre-wrap leading-relaxed overflow-x-auto">
+                          {adapted.adaptedPrompt}
+                        </pre>
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-zinc-600">
+                          中文对照 Prompt（方便核对镜头内容）
+                        </div>
+                        <pre className="p-3.5 bg-zinc-100 text-zinc-800 border border-zinc-200 rounded-md text-[11px] whitespace-pre-wrap leading-relaxed overflow-x-auto">
+                          {adapted.chinesePrompt}
+                        </pre>
+                      </div>
+                    </div>
+                  ) : (
+                    <pre className="p-3.5 bg-zinc-950 text-zinc-100 rounded-md text-[11px] font-mono whitespace-pre-wrap leading-relaxed overflow-x-auto">
+                      {adapted.adaptedPrompt}
+                    </pre>
+                  )}
 
                   <div className="text-[11px] font-mono text-zinc-500 flex flex-wrap gap-x-4 gap-y-1">
                     {Object.entries(adapted.parameters).map(([k, v]) => (

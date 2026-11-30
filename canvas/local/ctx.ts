@@ -46,6 +46,13 @@ import {
   getGeminiWebStatus,
   registerGeminiWebTask,
 } from "./gemini-web";
+import {
+  cancelComfyTask,
+  generateWithComfyui,
+  isComfyReady,
+  loadComfyMediaConfig,
+  registerComfyTask,
+} from "./comfyui";
 
 const handlerByName = Handlers as unknown as Record<
   string,
@@ -279,6 +286,22 @@ ${opts.prompt}`
       },
       cancelTask: cancelGeminiWebTask,
       generateImage: generateImageWithGeminiWeb,
+    },
+
+    localComfyui: {
+      isReady: isComfyReady,
+      getDefaultEngines() {
+        const cfg = loadComfyMediaConfig();
+        return {
+          image: cfg.defaultImageEngine,
+          video: cfg.defaultVideoEngine,
+        };
+      },
+      startTask(runner) {
+        return registerComfyTask(({ signal, taskId }) => runner({ signal, taskId }));
+      },
+      cancelTask: cancelComfyTask,
+      generate: generateWithComfyui,
     },
 
     emit() {},

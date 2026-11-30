@@ -253,6 +253,11 @@ export function EpisodeScenesWorkspace({
                 rows={4}
                 value={episode.inputScript}
                 onChange={(e) => onUpdateEpisode(episode.id, { inputScript: e.target.value })}
+                placeholder={
+                  project.synopsis.trim()
+                    ? `未单独填写本集原文时，拆场默认使用项目梗概：${project.synopsis.slice(0, 80)}${project.synopsis.length > 80 ? '…' : ''}`
+                    : '请输入本集剧情原文...'
+                }
                 className="w-full p-2.5 text-[12px] border border-zinc-200 rounded-md leading-relaxed"
               />
               {/* AI Scene Breakdown Action Bar */}
@@ -266,7 +271,7 @@ export function EpisodeScenesWorkspace({
                 />
                 <button
                   type="button"
-                  disabled={isAIScenesRunning || !episode.inputScript.trim()}
+                  disabled={isAIScenesRunning || (!episode.inputScript.trim() && !project.synopsis.trim())}
                   onClick={handleRunAI}
                   className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-[#C2410C] text-white rounded-md hover:bg-[#9A3412] disabled:opacity-40 shrink-0"
                 >

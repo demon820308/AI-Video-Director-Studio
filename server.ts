@@ -12,11 +12,16 @@ import {
   MissingApiKeyError,
   testProviderConnection,
 } from './server/llmGateway';
+import {
+  MINIMAX_H3_SHOT_FIELD_RULE,
+  MINIMAX_H3_TRANSLATE_SYSTEM_PROMPT,
+} from './src/machine/compileEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST?.trim() || '127.0.0.1';
 const isProduction = process.env.NODE_ENV === 'production';
 
 function handleLlmRouteError(res: express.Response, err: unknown, label: string): void {
@@ -218,13 +223,27 @@ async function startServer() {
         return;
       }
 
+      const cartridgeSoulPrompt =
+        typeof cartridge?.soul?.directorPrompt === 'string' ? cartridge.soul.directorPrompt.trim() : '';
+      const cartridgeExpertsBrief =
+        typeof cartridge?.soul?.expertsBrief === 'string' ? cartridge.soul.expertsBrief.trim() : '';
+      const cartridgeMediumStyle =
+        typeof cartridge?.soul?.aestheticDna?.mediumStyle === 'string'
+          ? cartridge.soul.aestheticDna.mediumStyle.trim()
+          : '';
       const systemInstruction = [
-        '你是 AI Video Director Studio 的筹备期总导演与制片架构师。',
-        '铁律 1（严禁无中生有）：所有人物档案、视觉宪法和资产草案必须严格从用户提供的 synopsis（原始剧情/Brief）中提取与影视化转译。原内容未提及的人物背景或性格缺项留空字符串，每条人物档案必须附带原文摘录 sourceQuote。',
+        cartridgeSoulPrompt
+          ? `【当前卡带灵魂·导演大脑】\n${cartridgeSoulPrompt}`
+          : '你是 AI Video Director Studio 的筹备期总导演与制片架构师。',
+        cartridgeExpertsBrief ? `【卡带专家团方法论与红线】\n${cartridgeExpertsBrief}` : '',
+        cartridgeMediumStyle ? `【卡带美学基因】${cartridgeMediumStyle}` : '',
+        '铁律 1（严禁无中生有剧情）：所有人物档案的剧情履历、动机与原文摘录（sourceQuote）必须严格从用户提供的 synopsis 提取，原内容未提及的剧情履历或动机缺项留空字符串；但资产定妆与美术字段（assetsDraft）必须完整影视化具象化，禁止留空。',
         '铁律 2（卡带路由匹配）：若提供了 cartridge.routing，则 routingRecommendation 的 genrePrimary / emotionPrimary / formatPrimary / constraintTags 必须严格从 cartridge.routing 声明的 value 中挑选，严禁自造不存在的标签值。',
-        '铁律 3（资产规范）：assetsDraft 的 type 仅可取 character / location / prop，code 按 CHR-01、LOC-01、PRP-01 编号；仅提取原文真实出现的核心主体、场景与关键道具，每项给出具体可落地的参考权威描述与结构化视觉属性。',
+        '铁律 3（资产规范与无头三视图）：assetsDraft 的 type 仅可取 character / wardrobe / location / prop，code 按 CHR-01、WRD-01、LOC-01、PRP-01 编号；仅提取原文真实出现的主体、场景与关键道具。每项资产的 summary（1句高密度视觉识别摘要）与 attributes（结构化视觉属性数组）均为必填且绝对禁止留空：若原文未写明角色穿着或场景陈设，必须结合角色职业、场次年代与项目基调做合理可拍的影视化定妆/置景设计（character/wardrobe 须含 年龄段与体型、面部与发型、上衣、下装、鞋履；location 须含 空间结构、材质与光影；prop 须含 基底材质、磨损与尺寸）。人物（character）严格「一项一人」，常服写在 character 中，仅剧情中途换装才建 wardrobe（名称须含角色名）；凡 character 与 wardrobe 的 referenceAuthority 一律填 "character_sheet_ignore_studio_bg"，遵循 16:9 yoyo-lira-nohead v2 纯正向三视图（#8a8a8a 中性灰幕布、左正脸近景 + 中幽灵模特正面全身 + 右背面全身，禁用负向词且不混入暗调电影颗粒）。',
         '铁律 4（卡带专属字段）：若 cartridge.schema.fields 中存在 level="project" 的字段，请在 projectExtensionsDraft 中按对应 key 生成提案值。',
-      ].join('\n');
+      ]
+        .filter(Boolean)
+        .join('\n');
 
       const contents = [
         `项目名称：${projectTitle || '未命名影片'}`,
@@ -296,6 +315,10 @@ async function startServer() {
                   motivation: { type: Type.STRING },
                   visualAnchor: { type: Type.STRING },
                   sourceQuote: { type: Type.STRING },
+                  want: { type: Type.STRING },
+                  need: { type: Type.STRING },
+                  arc: { type: Type.STRING },
+                  contradiction: { type: Type.STRING },
                 },
               },
             },
@@ -307,20 +330,26 @@ async function startServer() {
                   code: { type: Type.STRING },
                   name: { type: Type.STRING },
                   type: { type: Type.STRING },
-                  summary: { type: Type.STRING },
+                  summary: {
+                    type: Type.STRING,
+                    description: '必填非空：1句高密度视觉识别摘要（含颜色/材质/轮廓/穿搭）',
+                  },
                   referenceAuthority: { type: Type.STRING },
                   tags: { type: Type.ARRAY, items: { type: Type.STRING } },
                   attributes: {
                     type: Type.ARRAY,
+                    description: '必填非空：character/wardrobe 至少含年龄段与体型、面部与发型、上衣、下装、鞋履；location/prop 含材质与结构',
                     items: {
                       type: Type.OBJECT,
                       properties: {
                         key: { type: Type.STRING },
                         value: { type: Type.STRING },
                       },
+                      required: ['key', 'value'],
                     },
                   },
                 },
+                required: ['code', 'name', 'type', 'summary', 'attributes'],
               },
             },
           },
@@ -358,8 +387,15 @@ async function startServer() {
         return;
       }
 
+      const cartridgeSoulPrompt =
+        typeof cartridge?.soul?.directorPrompt === 'string' ? cartridge.soul.directorPrompt.trim() : '';
+      const cartridgeExpertsBrief =
+        typeof cartridge?.soul?.expertsBrief === 'string' ? cartridge.soul.expertsBrief.trim() : '';
       const systemInstruction = [
-        '你是 AI Video Director Studio 的分集剧本统筹与物理拆场专家。',
+        cartridgeSoulPrompt
+          ? `【当前卡带灵魂·拆场方法论】\n${cartridgeSoulPrompt}`
+          : '你是 AI Video Director Studio 的分集剧本统筹与物理拆场专家。',
+        cartridgeExpertsBrief ? `【卡带专家团方法论与红线】\n${cartridgeExpertsBrief}` : '',
         '铁律 1（严格忠于原文）：仅基于本集 inputScript 拆解物理场次（SC-01、SC-02…），严禁无中生有增加未出现的剧情事件或角色。',
         '铁律 2（场次预算与资产绑定）：场次数量尽量落在卡带 budget.recommendedScenesMin ~ recommendedScenesMax 区间内。locationAssetId、referencedAssetIds 与 recommendedCastAssetIds 必须严格使用提供的 assets[].id，找不到匹配资产时留空字符串或省略。',
         '铁律 3（时空与空间布局）：intExt 仅可取 内景 / 外景 / 内外景；spatialLayout 必须给出明确的左右参照物布局（便于下游建立 180° 轴线）；lightingNote 必须对齐 visualConstitution 与 routingSheet。',
@@ -417,9 +453,20 @@ async function startServer() {
                   scriptSegment: { type: Type.STRING },
                   referencedAssetIds: { type: Type.ARRAY, items: { type: Type.STRING } },
                 },
+                required: [
+                  'id',
+                  'title',
+                  'intExt',
+                  'timeOfDay',
+                  'weather',
+                  'dramaticGoal',
+                  'spatialLayout',
+                  'scriptSegment',
+                ],
               },
             },
           },
+          required: ['summary', 'scenes'],
         },
       });
 
@@ -445,6 +492,8 @@ async function startServer() {
         episodeId,
         scene,
         visualConstitution,
+        stylePlaybook,
+        characterProfiles,
         routingSheet,
         continuitySheet,
         assets,
@@ -458,17 +507,36 @@ async function startServer() {
         return;
       }
 
+      const cartridgeSoulPrompt =
+        typeof cartridge?.soul?.directorPrompt === 'string' ? cartridge.soul.directorPrompt.trim() : '';
+      const cartridgePromptPolish =
+        typeof cartridge?.soul?.promptPolish === 'string' ? cartridge.soul.promptPolish.trim() : '';
+      const cartridgeExpertsBrief =
+        typeof cartridge?.soul?.expertsBrief === 'string' ? cartridge.soul.expertsBrief.trim() : '';
+      const cartridgeMediumStyle =
+        typeof cartridge?.soul?.aestheticDna?.mediumStyle === 'string'
+          ? cartridge.soul.aestheticDna.mediumStyle.trim()
+          : '';
       const systemInstruction = [
-        '你是 AI Video Director Studio 的首席导演与分镜调度专家。',
+        cartridgeSoulPrompt
+          ? `【当前卡带灵魂·分镜导演大脑】\n${cartridgeSoulPrompt}`
+          : '你是 AI Video Director Studio 的首席导演与分镜调度专家。',
+        cartridgeExpertsBrief ? `【卡带专家团方法论与红线】\n${cartridgeExpertsBrief}` : '',
+        cartridgePromptPolish ? `【成词润色与校对清单】\n${cartridgePromptPolish}` : '',
+        cartridgeMediumStyle ? `【卡带美学与材质基因】${cartridgeMediumStyle}` : '',
         '铁律 1（枚举严格合规）：',
         '- shotScale 仅可取: EWS / WS / MS / MCU / CU / ECU',
         '- cameraMovement 仅可取: 固定机位 / 缓慢推轨 / 缓慢拉轨 / 横摇 / 纵摇 / 手持跟拍 / 侧移跟拍 / 升降俯拍',
         '- axisSide 仅可取: A侧（标准轴线内） / B侧（跨轴反转） / 中性轴线',
         '- eyelineDirection 仅可取: 向画面右侧 / 向画面左侧 / 直视镜头 / 向下凝视 / 向上仰望',
-        '铁律 2（180° 轴线与空间连贯）：同场相邻镜头默认保持「A侧（标准轴线内）」或「中性轴线」，严禁无动机跳到 B 侧；出入点（inPoint / outPoint）与剪辑衔接（editTransition）须前后咬合。',
-        '铁律 3（单镜单运镜与约束维否决）：严格遵守 routingSheet.activeVetoes 与 visualConstitution；每镜 durationSec 控制在 3–8 秒之间；linkedAssetIds 必须使用提供的 assets[].id。',
-        '铁律 4（忠于本场剧本段落）：每个镜头动作（action）严格从 scene.scriptSegment 与 scene.dramaticGoal 拆解，不得捏造新人物。',
-      ].join('\n');
+        '- narrativeGroupType（选填）仅可取: montage / progression / causal / contrast',
+        '铁律 2（180° 轴线、出入点与俯视坐标）：同场相邻镜头默认保持「A侧（标准轴线内）」或「中性轴线」；inPoint/outPoint 必须写首末帧具体可见姿态与落点（严禁写“承接上一镜/衔接下一镜”等套话）；blocking 为俯视调度百分比坐标（cameraX/Y、subjectX/Y 取 0-100，axisAngleDeg 取 0-180），须与 subjectPlacement 和 axisSide 一致。',
+        '铁律 3（单镜单运镜与约束维否决）：严格遵守 routingSheet.activeVetoes 与 visualConstitution；linkedAssetIds 必须使用提供的 assets[].id；若资产在本镜发生状态变化（如空杯/未上桌），请在 assetStates 写明。',
+        '铁律 4（忠于本场剧本段落 + 声画）：每个镜头动作（action）严格从 scene.scriptSegment 与 scene.dramaticGoal 拆解，不得捏造新人物；如有台词或关键音效请填入 dialogue / audioNotes。',
+        MINIMAX_H3_SHOT_FIELD_RULE,
+      ]
+        .filter(Boolean)
+        .join('\n');
 
       const contents = [
         `项目：${projectTitle || '未命名影片'}（画幅 ${aspectRatio || '16:9'}） · 分集 ${episodeId || 'EP-01'}`,
@@ -476,6 +544,10 @@ async function startServer() {
         userDirective ? `导演调度指令：${userDirective}` : '',
         `目标拆镜场次：\n${JSON.stringify(scene)}`,
         `视觉宪法：${JSON.stringify(visualConstitution ?? {})}`,
+        stylePlaybook ? `风格 Playbook 约束：${JSON.stringify(stylePlaybook)}` : '',
+        Array.isArray(characterProfiles) && characterProfiles.length > 0
+          ? `人物档案（Want/Need/弧光，表演须呼应）：${JSON.stringify(characterProfiles)}`
+          : '',
         `路由单裁决与否决约束：${JSON.stringify(routingSheet ?? {})}`,
         `本集《场记单》连续性事实：${JSON.stringify(continuitySheet ?? [])}`,
         `可用定版资产（linkedAssetIds 务必使用准确 id）：${JSON.stringify(assets ?? [])}`,
@@ -501,6 +573,7 @@ async function startServer() {
                 properties: {
                   title: { type: Type.STRING },
                   narrativeGroupId: { type: Type.STRING },
+                  narrativeGroupType: { type: Type.STRING },
                   narrativePurpose: { type: Type.STRING },
                   shotScale: { type: Type.STRING },
                   cameraPosition: { type: Type.STRING },
@@ -522,7 +595,23 @@ async function startServer() {
                   durationSec: { type: Type.NUMBER },
                   editTransition: { type: Type.STRING },
                   continuityNotes: { type: Type.STRING },
+                  dialogue: { type: Type.STRING },
+                  audioNotes: { type: Type.STRING },
                   linkedAssetIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  minimaxH3PromptEn: { type: Type.STRING },
+                  assetStates: { type: Type.OBJECT },
+                  blocking: {
+                    type: Type.OBJECT,
+                    properties: {
+                      cameraX: { type: Type.NUMBER },
+                      cameraY: { type: Type.NUMBER },
+                      subjectX: { type: Type.NUMBER },
+                      subjectY: { type: Type.NUMBER },
+                      secondaryX: { type: Type.NUMBER },
+                      secondaryY: { type: Type.NUMBER },
+                      axisAngleDeg: { type: Type.NUMBER },
+                    },
+                  },
                 },
               },
             },
@@ -642,6 +731,49 @@ async function startServer() {
     }
   });
 
+  app.post('/api/translate/h3', async (req, res) => {
+    try {
+      const { shots, aiConfig } = req.body ?? {};
+      if (!Array.isArray(shots) || shots.length === 0) {
+        res.status(400).json({ error: '缺少待翻译的分镜列表 shots。' });
+        return;
+      }
+      const prompt = [
+        'Translate and compile the following storyboard shots into pure English MiniMax H3 prompts.',
+        'Input shots JSON:',
+        JSON.stringify(shots, null, 2),
+      ].join('\n\n');
+
+      const { provider, model, data: parsed } = await callStructuredLlmJson({
+        aiConfig,
+        systemInstruction: MINIMAX_H3_TRANSLATE_SYSTEM_PROMPT,
+        contents: prompt,
+        featureLabel: 'MiniMax H3 纯英文编译',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            items: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  shotId: { type: Type.STRING },
+                  prompt: { type: Type.STRING },
+                },
+                required: ['shotId', 'prompt'],
+              },
+            },
+          },
+          required: ['items'],
+        },
+      });
+
+      res.json({ provider, model, items: Array.isArray(parsed.items) ? parsed.items : [] });
+    } catch (err: unknown) {
+      handleLlmRouteError(res, err, 'MiniMax H3 纯英文编译');
+    }
+  });
+
   if (!isProduction) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -656,8 +788,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AI Video Director Studio running on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`AI Video Director Studio running on http://${HOST}:${PORT}`);
   });
 }
 

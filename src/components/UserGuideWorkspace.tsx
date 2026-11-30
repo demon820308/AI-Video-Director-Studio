@@ -150,6 +150,12 @@ const CARTRIDGE_FIVE_PIECES = [
     role: '每名专家拆分「红线段（边界底线）」与「方法段（创作打法）」，并声明输入投影与写入白名单。',
     rule: '官方卡带红线处处只读；自建卡带作者仅可在卡带工坊修改红线；任何卡带进入项目运行期后红线一律强锁定。',
   },
+  {
+    file: 'soul (共魂底座 + 异魂覆盖)',
+    name: '卡带灵魂与美学基因',
+    role: '通过 extendsSoulIds 继承共魂底座（如物理实拍 / 商业工艺），再按题材覆盖流程开关（workflowModules）、AI 导演大脑（directorPrompts）、美学基因（aestheticDna）与成词配方（promptRecipe）。',
+    rule: '直接接管拆场/拆镜 LLM 指令、侧边栏轻量裁剪（如广告包自动隐藏多集与场记单）以及 Seedance/H3 视频成词质感，不再千篇一律。',
+  },
 ];
 
 const FAQ_ITEMS: { id: string; q: string; a: string; targetView?: WorkspaceView; targetLabel?: string }[] = [
@@ -705,10 +711,10 @@ export function UserGuideWorkspace({
                 </div>
 
                 <div className="space-y-2">
-                  <div className="font-semibold text-zinc-900">3. 开机总门（四项全绿）与正式解冻协议</div>
+                  <div className="font-semibold text-zinc-900">3. 开机总门（按卡带灵魂自动切换严审 / 轻量直拍）与解冻协议</div>
                   <div className="border border-zinc-200 rounded-lg p-4 space-y-2 text-[12px] text-zinc-600">
                     <div>
-                      进入拍摄期前，开机总门会强校验以下 4 项（裸机项目还会额外检查是否已完成插带）：
+                      <strong>轻量流程裁剪</strong>：电影剧情包默认开启开机总门强校验；竖屏短剧包与商业广告包默认进入「轻量直拍」模式（广告包还会自动隐藏多集切换与跨集场记单），避免多余表单拖慢节奏。开启开机门时校验以下 4 项：
                     </div>
                     <ol className="list-decimal pl-5 space-y-1 text-zinc-800 font-medium">
                       <li>视觉宪法已定稿锁定（光比、色温、色彩脚本齐全）</li>
@@ -819,10 +825,10 @@ export function UserGuideWorkspace({
                       </button>
                     </div>
                     <ul className="list-disc pl-5 space-y-1 text-[12px] text-zinc-600">
-                      <li><strong>AI 按场批量拆镜</strong>：选定物理场次与目标镜数（3–6 镜）点击「AI 按场生成分镜表」，遵循视觉宪法、180° 轴线与场记单输出连贯镜头提案，勾选确认写入后自动完成初始提示词编译。</li>
-                      <li><strong>结构化分镜契约</strong>：逐镜配置景别、机位、运镜、主体动作、表演情绪、轴线侧（A/B 侧）、视线方向、入/出点衔接、时长与关联资产。</li>
+                      <li><strong>AI 按场批量拆镜（由卡带灵魂驱动）</strong>：选定物理场次与目标镜数点击「AI 按场生成分镜表」，系统按当前卡带的导演方法论与美学基因输出连贯镜头提案（含对白/口型与音效设计），勾选写入后自动完成初始提示词编译。</li>
+                      <li><strong>结构化分镜契约 + 声画字段</strong>：逐镜配置景别、机位、运镜、主体动作、表演情绪、对白/口型、声音/音效、轴线侧（A/B 侧）、视线方向、入/出点衔接、时长与关联资产。</li>
                       <li><strong>交互式 180° 轴线机位图</strong>：直观核查机位与主体位置，预防同场相邻镜头无动机跨轴反转。</li>
-                      <li><strong>毛片回传审片环</strong>：从外部视频模型生成样片后，在镜头右侧「毛片回传与审片」面板登记 Take 并填写观察到的轴线、视线、影调与资产一致性，点击执行审片。越轴或穿帮会自动打回并记录原因；累计打回 ≥ 3 次触发人工升级决策。</li>
+                      <li><strong>毛片回传审片环</strong>：支持直接触发首帧图与视频生成，或从外部模型回流样片；在镜头右侧「毛片回传与审片」面板核对轴线、视线、影调与资产一致性，越轴或穿帮自动打回并记录原因，累计打回 ≥ 3 次触发人工升级决策。</li>
                     </ul>
                   </div>
 
@@ -830,7 +836,7 @@ export function UserGuideWorkspace({
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-zinc-900 flex items-center gap-2">
                         <TerminalSquare className="w-4 h-4 text-[#C2410C]" />
-                        步骤 10 · 确定性成词编译、CLIP 分组与非静默通道适配
+                        步骤 10 & 12 · 卡带灵魂成词、CLIP 多镜时间轴、真生视频与粗剪合成
                       </span>
                       <button
                         type="button"
@@ -841,9 +847,9 @@ export function UserGuideWorkspace({
                       </button>
                     </div>
                     <ul className="list-disc pl-5 space-y-1 text-[12px] text-zinc-600">
-                      <li><strong>确定性编译与防过期</strong>：点击「重编译过期镜头」按固定算法拼接视觉宪法、关联资产锚点、分镜契约与场记单事实，输出带校验哈希（<code className="font-mono">sourceHash</code>）的主提示词。</li>
-                      <li><strong>手工改稿与负面约束保护</strong>：支持直接编辑主提示词另存新版本并自由切换版本；手工补充的负面约束独立保存，重编译时自动合并永不丢失。</li>
-                      <li><strong>CLIP 交付分组与通道适配</strong>：系统按同场同轴线与时长上限自动合并 CLIP 交付单元；切换不同生成通道适配器（通用标准 / CinemaGen / MotionFlow）时，若某通道不支持 2.39:1 画幅或独立负面约束字段，界面与导出文档均会显式展示降级警告，绝不静默吞掉。</li>
+                      <li><strong>卡带灵魂编译与防过期</strong>：按当前卡带的美学基因（如电影胶片 vs 商业微距）、专属扩展重点与镜头对白/声效确定性编译，带校验哈希（<code className="font-mono">sourceHash</code>）与手工负面约束永久保留。</li>
+                      <li><strong>CLIP 多镜连续时间轴提示词</strong>：点击顶部任意 CLIP 交付组卡片，即可展开并复制该组多镜头合并的连续时间轴提示词（<code className="font-mono">【0s-4s】…【4s-9s】…</code>）。</li>
+                      <li><strong>按选中适配词直连生视频 + 一键合成粗剪</strong>：切换 Seedance 2.5 / MiniMax H3 / 首帧静态图等适配通道后，桌面端可直接点击「生成首帧」或「按此适配词生视频」（同步到画布时自动沿用该通道适配词，不再写死通用格式）；出片 ≥ 2 镜后点击顶部「合成全片粗剪」即可合并预览成片。</li>
                     </ul>
                   </div>
                 </div>

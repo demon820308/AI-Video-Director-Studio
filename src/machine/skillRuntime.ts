@@ -95,6 +95,34 @@ export function assembleExpertSystemPrompt(expert: CartridgeExpertSpec): string 
   ].join('\n\n');
 }
 
+const STAGE_EXPERT_IDS: Record<'prep' | 'scenes' | 'shots', string[]> = {
+  prep: ['director', 'asset', 'brand_director', 'product_look'],
+  scenes: ['director', 'staging', 'brand_director'],
+  shots: ['staging', 'shot', 'cinematography', 'commercial_shot', 'product_look'],
+};
+
+/**
+ * Collects all enabled cartridge experts relevant to the generation stage so
+ * staging / shot / cinematography / asset methods are never silently dropped.
+ */
+export function buildCartridgeStageExpertsBrief(
+  cartridge: SkillCartridge | null | undefined,
+  stage: 'prep' | 'scenes' | 'shots'
+): string {
+  if (!cartridge?.experts?.length) return '';
+  const preferred = new Set(STAGE_EXPERT_IDS[stage]);
+  const matched = cartridge.experts.filter(
+    (e) => e.enabled && (preferred.has(e.id) || e.id.startsWith('specialist'))
+  );
+  const selected = matched.length > 0 ? matched : cartridge.experts.filter((e) => e.enabled);
+  return selected
+    .map(
+      (e) =>
+        `[${e.name} (${e.stageScope})]\n方法：${e.method}\n红线：${e.redline}`
+    )
+    .join('\n\n');
+}
+
 /**
  * PRD v1.1 Section 4.3 Input Contract Projection Builder.
  * Projects ONLY declared inputContract fields + routingSheet summary + continuitySheet projection.

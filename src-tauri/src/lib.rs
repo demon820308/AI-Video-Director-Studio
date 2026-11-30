@@ -10,6 +10,7 @@ use tauri::ipc::InvokeBody;
 use tauri::{AppHandle, Manager, State};
 
 mod canvas;
+mod comfy_proxy;
 mod llm;
 mod media;
 
@@ -542,13 +543,25 @@ pub fn run() {
                 workspace_dir: Mutex::new(workspace_dir),
                 write_lock: Mutex::new(()),
             });
-            app.manage(llm::LlmState::load(llm_config_path));
+            let llm_state = llm::LlmState::load(llm_config_path);
+            if let Some(active) = llm_state.active_profile_snapshot() {
+                let daemon = llm_state.agy_daemon.clone();
+                tauri::async_runtime::spawn(async move {
+                    daemon.sync_with_profile(&active).await;
+                });
+            }
+            app.manage(llm_state);
             app.manage(canvas_state.clone());
             app.manage(media_state.clone());
 
-            // When YoYo Canvas is configured/present, it owns port 3737 exclusively;
+            // When YoYo Canvas is configured/present, start it alongside Studio;
             // only fall back to the built-in bridge if no Canvas directory exists.
-            if !canvas_state.has_valid_canvas_dir() {
+            if canvas_state.has_valid_canvas_dir() {
+                let canvas_bg = canvas_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = canvas::ensure_canvas_running_inner(&canvas_bg).await;
+                });
+            } else {
                 media::spawn_bridge_server(media_state);
             }
 
@@ -585,10 +598,33 @@ pub fn run() {
             canvas::ensure_canvas_running,
             canvas::yoyo_canvas_action,
             canvas::yoyo_replace_node_media_from_workspace,
-            canvas::import_canvas_file_to_workspace
+            canvas::import_canvas_file_to_workspace,
+            comfy_proxy::get_comfyui_status,
+            comfy_proxy::ensure_comfyui_running_cmd,
+            comfy_proxy::list_comfyui_workflows,
+            comfy_proxy::import_comfyui_workflow,
+            comfy_proxy::rescan_comfyui_workflow,
+            comfy_proxy::save_comfyui_workflow_binding,
+            comfy_proxy::delete_comfyui_workflow,
+            comfy_proxy::free_comfyui_vram,
+            comfy_proxy::list_remote_comfyui_workflows,
+            comfy_proxy::import_remote_comfyui_workflow,
+            comfy_proxy::get_comfyui_connections,
+            comfy_proxy::connect_comfyui_target,
+            comfy_proxy::configure_comfyui_target,
+            comfy_proxy::start_remote_comfyui_service,
+            comfy_proxy::update_comfyui_connection,
+            comfy_proxy::delete_comfyui_connection
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let canvas = app_handle.state::<canvas::CanvasState>();
+                comfy_proxy::shutdown_sidecar_comfy_sync(&canvas);
+                canvas.stop_owned();
+            }
+        });
 }
 
 #[cfg(test)]

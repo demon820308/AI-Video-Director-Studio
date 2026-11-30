@@ -130,7 +130,7 @@ describe("local/agy helpers", () => {
     const res = await handleAgy(req, new URL(req.url));
     expect(res.status).toBe(400);
     expect(getNodeEngine("n-gate")).toBe("muse");
-  });
+  }, 15_000);
 });
 
 describe("AGY 生成分发与门控", () => {

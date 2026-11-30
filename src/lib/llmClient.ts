@@ -1,5 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import type { QAIssue, Shot, SkillDefinition, SkillProposal, Project } from '../types/studio';
+import type { SkillProposal } from '../types/studio';
 
 export type LlmProtocol = 'agy' | 'openai_compatible' | 'gemini' | 'anthropic';
 
@@ -11,6 +11,7 @@ export interface LlmProfile {
   baseUrl: string;
   apiKey: string;
   model: string;
+  costPerCallUsd?: number;
 }
 
 export interface LlmConfigStore {
@@ -292,12 +293,62 @@ export function isLlmConfigured(
   );
 }
 
+function stripThinkBlocks(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+function extractBalancedJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '{') {
+      i += 1;
+      continue;
+    }
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = i; j < text.length; j += 1) {
+      const ch = text[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end > i) {
+      candidates.push(text.slice(i, end + 1));
+      i = end + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return candidates;
+}
+
 export function parseJsonObject<T>(raw: unknown): T | null {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     return raw as T;
   }
   if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
+  const trimmed = stripThinkBlocks(raw);
   if (!trimmed) return null;
 
   const tryParse = (candidate: string): T | null => {
@@ -314,16 +365,15 @@ export function parseJsonObject<T>(raw: unknown): T | null {
   const direct = tryParse(trimmed);
   if (direct) return direct;
 
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  if (fenceMatch?.[1]) {
-    const fromFence = tryParse(fenceMatch[1].trim());
-    if (fromFence) return fromFence;
+  for (const fenceMatch of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)) {
+    if (fenceMatch[1]) {
+      const fromFence = tryParse(fenceMatch[1].trim());
+      if (fromFence) return fromFence;
+    }
   }
 
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    const fromBraces = tryParse(trimmed.slice(firstBrace, lastBrace + 1));
+  for (const candidate of extractBalancedJsonObjects(trimmed)) {
+    const fromBraces = tryParse(candidate);
     if (fromBraces) return fromBraces;
   }
 
@@ -352,7 +402,7 @@ function asText(val: unknown): string {
 export function normalizeSkillProposal(
   rawInput: unknown,
   fallbackText: string,
-  skill: Pick<SkillDefinition, 'id' | 'name'>
+  skill: { id: string; name: string; cartridgeId?: string; projectedInputKeys?: string[] }
 ): SkillProposal {
   const root = parseJsonObject<Record<string, unknown>>(rawInput) ?? {};
   const payload =
@@ -404,64 +454,16 @@ export function normalizeSkillProposal(
   return {
     skillId: skill.id,
     skillName: skill.name,
+    cartridgeId: skill.cartridgeId ?? '',
     mode: 'gemini',
     summary,
     rationale,
     recommendations,
     continuityWarnings,
+    projectedInputKeys: skill.projectedInputKeys ?? [],
     createdAt: new Date().toISOString(),
   };
 }
-
-const SKILL_JSON_SCHEMA = {
-  type: 'object',
-  properties: {
-    summary: { type: 'string' },
-    rationale: { type: 'string' },
-    recommendations: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          title: { type: 'string' },
-          detail: { type: 'string' },
-          targetField: { type: 'string' },
-          suggestedValue: { type: 'string' },
-        },
-        required: ['title', 'detail'],
-      },
-    },
-    continuityWarnings: {
-      type: 'array',
-      items: { type: 'string' },
-    },
-  },
-  required: ['summary', 'rationale', 'recommendations', 'continuityWarnings'],
-};
-
-const QA_JSON_SCHEMA = {
-  type: 'object',
-  properties: {
-    issues: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          category: { type: 'string' },
-          severity: { type: 'string' },
-          title: { type: 'string' },
-          targetType: { type: 'string' },
-          targetId: { type: 'string' },
-          targetLabel: { type: 'string' },
-          evidence: { type: 'string' },
-          suggestedFix: { type: 'string' },
-        },
-        required: ['title', 'evidence', 'suggestedFix'],
-      },
-    },
-  },
-  required: ['issues'],
-};
 
 export async function testLlmConnectivity(
   profile: LlmProfile
@@ -482,247 +484,77 @@ export async function testLlmConnectivity(
   };
 }
 
-export async function executeSkillViaDesktopLlm(
-  skill: SkillDefinition,
-  project: Project,
-  shot?: Shot
-): Promise<SkillProposal> {
-  const userDirective = shot
-    ? `请重点分析镜头 ${shot.code}（${shot.title}）并提出可落地的专业改进建议。`
-    : `请针对项目《${project.title}》提供专业审查与创作提案。`;
-
-  const contextPayload = {
-    title: project.title,
-    synopsis: project.synopsis,
-    aspectRatio: project.aspectRatio,
-    bible: project.bible,
-    sceneCount: project.scenes.length,
-    shot: shot ?? project.shots[0] ?? null,
-  };
-
-  const prompt = [
-    `当前调用的专业 Skill：${skill.name} (${skill.id})`,
-    `创作者指令：${userDirective}`,
-    `当前项目上下文（JSON）：`,
-    JSON.stringify(contextPayload),
-    `请严格只输出一个 JSON 对象，summary 和 rationale 必须是纯中文字符串（禁止嵌套对象），格式如下：
-{
-  "summary": "1-2句核心结论字符串",
-  "rationale": "导演/专业视角的详细依据与推理说明",
-  "recommendations": [
-    { "title": "建议标题", "detail": "可执行改进详情", "targetField": "可选字段如 bible.toneAndPacing", "suggestedValue": "可选建议文本" }
-  ],
-  "continuityWarnings": ["连续性风险提示"]
-}`,
-  ].join('\n\n');
-
-  const res = await invoke<RustLlmCompleteResponse>('llm_complete', {
-    req: {
-      systemInstruction: skill.systemPrompt,
-      prompt,
-      jsonSchema: SKILL_JSON_SCHEMA,
-      timeoutSec: 240,
-    },
-  });
-
-  return normalizeSkillProposal(res.structuredOutput ?? res.text, res.text, skill);
-}
-
-export async function analyzeQaViaDesktopLlm(project: Project): Promise<Partial<QAIssue>[]> {
-  const snapshot = {
-    title: project.title,
-    aspectRatio: project.aspectRatio,
-    bible: project.bible,
-    assets: project.assets.map((a) => ({
-      id: a.id,
-      code: a.code,
-      name: a.name,
-      type: a.type,
-      status: a.status,
-      attributes: a.attributes,
-    })),
-    scenes: project.scenes,
-    shots: project.shots.map((s) => ({
-      id: s.id,
-      code: s.code,
-      sceneId: s.sceneId,
-      shotScale: s.shotScale,
-      cameraMovement: s.cameraMovement,
-      axisSide: s.axisSide,
-      eyelineDirection: s.eyelineDirection,
-      action: s.action,
-      lighting: s.lighting,
-      linkedAssetIds: s.linkedAssetIds,
-    })),
-  };
-
-  const prompt = `请作为资深电影场记与 AI 视频制作监制，审查以下项目数据的连续性、资产一致性、轴线视线逻辑和 Prompt 完整性，返回 2-4 条高价值问题（JSON 格式 {"issues": [...]}，勿重复显而易见的空值错误）：\n\n${JSON.stringify(snapshot)}`;
-
-  const res = await invoke<RustLlmCompleteResponse>('llm_complete', {
-    req: {
-      systemInstruction:
-        '你是 AI Video Director Studio 的连续性与制作 QA 审查员。你只提出可供人类导演确认的审查意见，绝不静默修改数据。严格输出 JSON。',
-      prompt,
-      jsonSchema: QA_JSON_SCHEMA,
-      timeoutSec: 240,
-    },
-  });
-
-  const parsed =
-    parseJsonObject<{ issues?: Partial<QAIssue>[] }>(res.structuredOutput) ??
-    parseJsonObject<{ issues?: Partial<QAIssue>[] }>(res.text);
-
-  return Array.isArray(parsed?.issues) ? parsed.issues : [];
-}
-
-export async function generateStudioContent(
-  kind: import('../engine/studioGeneration').StudioGenerationKind,
-  project: Project,
-  scene?: import('../types/studio').Scene
-): Promise<import('../engine/studioGeneration').StudioGenerationPreview> {
-  const {
-    STUDIO_GENERATION_SCHEMAS,
-    buildStudioGenerationPrompt,
-    normalizeGeneratedAssets,
-    normalizeGeneratedBible,
-    normalizeGeneratedShots,
-    normalizeGeneratedStoryScenes,
-  } = await import('../engine/studioGeneration');
-
-  const { systemInstruction, prompt } = buildStudioGenerationPrompt(kind, project, scene);
-  let rawOutput: unknown = null;
-
-  if (isTauri()) {
-    const res = await invoke<RustLlmCompleteResponse>('llm_complete', {
-      req: {
-        systemInstruction,
-        prompt,
-        jsonSchema: STUDIO_GENERATION_SCHEMAS[kind],
-        timeoutSec: 240,
-      },
-    });
-    rawOutput = res.structuredOutput ?? res.text;
-  } else {
-    const response = await fetch('/api/studio/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        kind,
-        systemInstruction,
-        prompt,
-        jsonSchema: STUDIO_GENERATION_SCHEMAS[kind],
-      }),
-    });
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data.error || 'AI 生成接口调用失败。');
+function describeSchemaNode(node: Record<string, unknown>, depth = 0): unknown {
+  if (!node || typeof node !== 'object' || depth > 5) return '<string>';
+  const rawType = String(node.type || '').toUpperCase();
+  if (rawType === 'OBJECT' && node.properties && typeof node.properties === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(
+      node.properties as Record<string, Record<string, unknown>>
+    )) {
+      out[key] = describeSchemaNode(val, depth + 1);
     }
-    rawOutput = data.result ?? data;
+    return out;
   }
-
-  if (kind === 'bible') {
-    return { kind: 'bible', data: normalizeGeneratedBible(rawOutput, project) };
+  if (rawType === 'ARRAY') {
+    const items = (node.items as Record<string, unknown>) || { type: 'STRING' };
+    return [describeSchemaNode(items, depth + 1)];
   }
-  if (kind === 'story_scenes') {
-    return { kind: 'story_scenes', data: normalizeGeneratedStoryScenes(rawOutput, project) };
-  }
-  if (kind === 'assets') {
-    return { kind: 'assets', data: normalizeGeneratedAssets(rawOutput, project) };
-  }
-  const targetScene = scene ?? project.scenes[0];
-  return {
-    kind: 'storyboard_shots',
-    sceneId: targetScene?.id ?? 'SC-01',
-    sceneTitle: targetScene?.title ?? '开场主场景',
-    data: normalizeGeneratedShots(rawOutput, project),
-  };
+  if (rawType === 'NUMBER' || rawType === 'INTEGER') return 0;
+  if (rawType === 'BOOLEAN') return true;
+  return typeof node.description === 'string' && node.description.trim()
+    ? `<string: ${node.description.trim()}>`
+    : '<string>';
 }
 
-export async function runStoryPrepPipeline(
-  initialProject: Project,
-  onProgress?: (step: number, total: number, message: string) => void
-): Promise<Project> {
-  const { applyGeneratedPreviewToProject } = await import('../engine/studioGeneration');
-  const { runProductionQA } = await import('../engine/qaEngine');
-
-  let current = initialProject;
-
-  onProgress?.(1, 2, '正在构思创作总纲与视觉基调 (1/2)...');
-  const biblePreview = await generateStudioContent('bible', current);
-  current = applyGeneratedPreviewToProject(current, biblePreview, true);
-
-  onProgress?.(2, 2, '正在编写剧本并拆解场次，完成后请您审核 (2/2)...');
-  const storyPreview = await generateStudioContent('story_scenes', current);
-  current = applyGeneratedPreviewToProject(current, storyPreview, true);
-
-  return {
-    ...current,
-    updatedAt: new Date().toISOString(),
-    qaIssues: runProductionQA(current),
-  };
+/**
+ * Formats a JSON schema into an explicit system prompt template so desktop LLM protocols
+ * without native schema enforcement still emit exact field names.
+ */
+export function buildJsonFormatDirective(schema: Record<string, unknown>): string {
+  const blueprint = JSON.stringify(describeSchemaNode(schema), null, 2);
+  return [
+    '【严格输出格式要求】',
+    '你必须只输出一个合法的 JSON 对象（UTF-8 中文内容），不要输出任何解释文字或 Markdown 代码块围栏。',
+    'JSON 字段名与嵌套结构必须严格匹配以下模板（不要改名或省略必填字段）：',
+    blueprint,
+  ].join('\n');
 }
 
-export async function runAssetsPipeline(
-  initialProject: Project,
-  onProgress?: (step: number, total: number, message: string) => void
-): Promise<Project> {
-  const { applyGeneratedPreviewToProject } = await import('../engine/studioGeneration');
-  const { runProductionQA } = await import('../engine/qaEngine');
-
-  onProgress?.(1, 1, '已确认剧本，正在提取角色/场景/道具资产与生图 Prompt...');
-  const assetsPreview = await generateStudioContent('assets', initialProject);
-  const current = applyGeneratedPreviewToProject(initialProject, assetsPreview, true);
-
-  return {
-    ...current,
-    updatedAt: new Date().toISOString(),
-    qaIssues: runProductionQA(current),
-  };
-}
-
-export async function runPrepPipeline(
-  initialProject: Project,
-  onProgress?: (step: number, total: number, message: string) => void
-): Promise<Project> {
-  const withStory = await runStoryPrepPipeline(initialProject, (step, _total, msg) => {
-    onProgress?.(step, 3, msg);
+export async function completeStructuredViaDesktopLlm<T = Record<string, unknown>>(params: {
+  systemInstruction: string;
+  prompt: string;
+  jsonSchema?: Record<string, unknown>;
+  timeoutSec?: number;
+  profileOverride?: LlmProfile;
+}): Promise<{ provider: string; model: string; data: T }> {
+  const directive = params.jsonSchema ? buildJsonFormatDirective(params.jsonSchema) : '';
+  const systemInstruction = directive
+    ? `${params.systemInstruction.trim()}\n\n${directive}`.trim()
+    : params.systemInstruction;
+  const res = await invoke<RustLlmCompleteResponse>('llm_complete', {
+    req: {
+      systemInstruction,
+      prompt: params.prompt,
+      jsonSchema: params.jsonSchema,
+      timeoutSec: params.timeoutSec ?? 240,
+      profileOverride: params.profileOverride,
+    },
   });
-  return runAssetsPipeline(withStory, (_step, _total, msg) => {
-    onProgress?.(3, 3, msg);
-  });
-}
-
-export async function runStoryboardPipeline(
-  initialProject: Project,
-  onProgress?: (step: number, total: number, message: string) => void
-): Promise<Project> {
-  const { applyGeneratedPreviewToProject } = await import('../engine/studioGeneration');
-  const { runProductionQA } = await import('../engine/qaEngine');
-
-  let current: Project = { ...initialProject, shots: [] };
-  const scenesToShot = current.scenes.slice(0, 12);
-  for (let i = 0; i < scenesToShot.length; i++) {
-    const sc = scenesToShot[i];
-    onProgress?.(
-      i + 1,
-      scenesToShot.length,
-      `正在基于已建档资产生成第 ${i + 1}/${scenesToShot.length} 场分镜与视频 Prompt（${sc.title}）...`
+  const parsed =
+    parseJsonObject<T>(res.structuredOutput) ??
+    parseJsonObject<T>(res.text);
+  if (!parsed) {
+    const preview = (res.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    throw new Error(
+      `桌面端 LLM (${res.provider}/${res.model}) 返回内容不是有效的 JSON 对象，请重试或切换模型。${preview ? `（返回片段：${preview}）` : '（模型返回为空）'}`
     );
-    const shotPreview = await generateStudioContent('storyboard_shots', current, sc);
-    current = applyGeneratedPreviewToProject(current, shotPreview, true);
   }
-
   return {
-    ...current,
-    updatedAt: new Date().toISOString(),
-    qaIssues: runProductionQA(current),
+    provider: res.provider,
+    model: res.model,
+    data: parsed,
   };
 }
 
-export async function runOneClickPipeline(
-  initialProject: Project,
-  onProgress?: (step: number, total: number, message: string) => void
-): Promise<Project> {
-  const prepped = await runPrepPipeline(initialProject, onProgress);
-  return runStoryboardPipeline(prepped, onProgress);
-}
+

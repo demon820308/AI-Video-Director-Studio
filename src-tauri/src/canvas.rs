@@ -7,6 +7,99 @@ use std::sync::{Arc, Mutex};
 use tauri::State;
 use tokio::process::Command;
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInfo {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInfo {
+        basic: BasicLimitInfo,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: i32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub struct JobGuard(*mut c_void);
+    unsafe impl Send for JobGuard {}
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Binds a child process to a Windows Job Object with KILL_ON_JOB_CLOSE so
+    /// the OS terminates it even if the parent is killed abruptly.
+    pub fn bind_kill_on_close(child: &tokio::process::Child) -> Option<JobGuard> {
+        let proc_handle = child.raw_handle()?;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = ExtendedLimitInfo::default();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_info = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<ExtendedLimitInfo>() as u32,
+            );
+            if ok_info == 0 || AssignProcessToJobObject(job, proc_handle as *mut c_void) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(JobGuard(job))
+        }
+    }
+}
+
 use crate::{atomic_write_bytes, validate_safe_id, WorkspaceState};
 
 #[cfg(windows)]
@@ -43,8 +136,6 @@ fn detect_default_canvas_dir() -> String {
     if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         candidates.push(repo_root.join("canvas"));
     }
-    candidates.push(PathBuf::from("G:\\YoYo-Local-For-Muse"));
-    candidates.push(PathBuf::from("D:\\YoYo-Local-For-Muse"));
 
     candidates
         .into_iter()
@@ -77,12 +168,24 @@ pub struct CanvasStatus {
 struct CanvasInner {
     config_path: PathBuf,
     config: CanvasConfig,
+    runtime_url: Option<String>,
     last_error: Option<String>,
+}
+
+impl CanvasInner {
+    fn effective_url(&self) -> String {
+        self.runtime_url
+            .clone()
+            .unwrap_or_else(|| self.config.canvas_url.clone())
+    }
 }
 
 #[derive(Clone)]
 pub struct CanvasState {
     inner: Arc<Mutex<CanvasInner>>,
+    owned_child: Arc<Mutex<Option<tokio::process::Child>>>,
+    #[cfg(windows)]
+    owned_job: Arc<Mutex<Option<win_job::JobGuard>>>,
 }
 
 impl CanvasState {
@@ -96,8 +199,12 @@ impl CanvasState {
             inner: Arc::new(Mutex::new(CanvasInner {
                 config_path,
                 config,
+                runtime_url: None,
                 last_error: None,
             })),
+            owned_child: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            owned_job: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -108,6 +215,44 @@ impl CanvasState {
         let dir = g.config.canvas_dir.trim();
         !dir.is_empty() && Path::new(dir).join("local").join("server.ts").is_file()
     }
+
+    pub fn cached_url(&self) -> Option<String> {
+        self.inner.lock().ok().map(|g| g.effective_url())
+    }
+
+    pub async fn running_url_if_alive(&self) -> Option<String> {
+        let url = self.cached_url()?;
+        match probe_healthz(&url).await {
+            Ok(Some(app)) if app == "yoyo-local" => Some(url),
+            _ => None,
+        }
+    }
+
+    pub fn stop_owned(&self) {
+        if let Ok(mut guard) = self.owned_child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.start_kill();
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(mut job) = self.owned_job.lock() {
+            job.take();
+        }
+    }
+}
+
+fn pick_free_local_port() -> Result<u16, String> {
+    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:3737") {
+        if let Ok(addr) = listener.local_addr() {
+            return Ok(addr.port());
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("无法分配本地空闲端口: {e}"))?;
+    listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("读取本地端口失败: {e}"))
 }
 
 fn normalize_url(raw: &str) -> String {
@@ -235,12 +380,11 @@ pub fn save_canvas_config(
     Ok(clean)
 }
 
-#[tauri::command]
-pub async fn get_canvas_status(state: State<'_, CanvasState>) -> Result<CanvasStatus, String> {
+async fn get_canvas_status_inner(state: &CanvasState) -> Result<CanvasStatus, String> {
     let (url, dir, last_err) = {
         let g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
         (
-            g.config.canvas_url.clone(),
+            g.effective_url(),
             g.config.canvas_dir.clone(),
             g.last_error.clone(),
         )
@@ -267,18 +411,32 @@ pub async fn get_canvas_status(state: State<'_, CanvasState>) -> Result<CanvasSt
 }
 
 #[tauri::command]
-pub async fn ensure_canvas_running(state: State<'_, CanvasState>) -> Result<CanvasStatus, String> {
-    let (url, dir) = {
+pub async fn get_canvas_status(state: State<'_, CanvasState>) -> Result<CanvasStatus, String> {
+    get_canvas_status_inner(&state).await
+}
+
+pub async fn ensure_canvas_running_inner(state: &CanvasState) -> Result<CanvasStatus, String> {
+    let (existing_runtime_url, dir) = {
         let g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
-        (g.config.canvas_url.clone(), g.config.canvas_dir.clone())
+        (g.runtime_url.clone(), g.config.canvas_dir.clone())
     };
-    if let Ok(Some(app)) = probe_healthz(&url).await {
-        if app == "yoyo-local" {
-            return get_canvas_status(state).await;
+    let has_owned = state
+        .owned_child
+        .lock()
+        .map(|mut guard| match guard.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        })
+        .unwrap_or(false);
+
+    if has_owned {
+        if let Some(ref rt_url) = existing_runtime_url {
+            if let Ok(Some(app)) = probe_healthz(rt_url).await {
+                if app == "yoyo-local" {
+                    return get_canvas_status_inner(state).await;
+                }
+            }
         }
-        return Err(format!(
-            "端口 3737 已被其他服务（{app}）占用，请先关闭旧进程后再连接 YoYo画布"
-        ));
     }
 
     let canvas_path = PathBuf::from(&dir);
@@ -286,20 +444,52 @@ pub async fn ensure_canvas_running(state: State<'_, CanvasState>) -> Result<Canv
         return Err("未找到有效的 YoYo画布目录（缺少 local/server.ts），请在「模型与设置」中配置画布路径".to_string());
     }
 
+    let port = pick_free_local_port()?;
+    let url = format!("http://127.0.0.1:{port}");
+    {
+        let mut g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
+        g.runtime_url = Some(url.clone());
+    }
+
+    let config_dir = state
+        .inner
+        .lock()
+        .ok()
+        .and_then(|g| g.config_path.parent().map(|p| p.to_path_buf()));
+
     let bun = resolve_bun_bin(&canvas_path)?;
     let mut cmd = Command::new(&bun);
     cmd.arg("./local/server.ts")
         .current_dir(&canvas_path)
+        .env("YOYO_LOCAL_PORT", port.to_string())
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(ref cfg_dir) = config_dir {
+        cmd.env("YOYO_STUDIO_CONFIG_DIR", cfg_dir);
+        cmd.env("YOYO_STUDIO_LLM_CONFIG_PATH", cfg_dir.join("llm-config.json"));
+    }
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let _child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("拉起 YoYo画布服务失败: {e}"))?;
+    #[cfg(windows)]
+    {
+        let job = win_job::bind_kill_on_close(&child);
+        if let Ok(mut job_guard) = state.owned_job.lock() {
+            *job_guard = job;
+        }
+    }
+    if let Ok(mut guard) = state.owned_child.lock() {
+        if let Some(mut old) = guard.take() {
+            let _ = old.start_kill();
+        }
+        *guard = Some(child);
+    }
 
     for _ in 0..24 {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -308,16 +498,21 @@ pub async fn ensure_canvas_running(state: State<'_, CanvasState>) -> Result<Canv
                 if let Ok(mut g) = state.inner.lock() {
                     g.last_error = None;
                 }
-                return get_canvas_status(state).await;
+                return get_canvas_status_inner(state).await;
             }
         }
     }
 
-    let err = "已启动 YoYo画布进程，但 12 秒内未检测到 3737 端口就绪".to_string();
+    let err = format!("已启动 YoYo画布进程，但 12 秒内未检测到端口 {port} 就绪");
     if let Ok(mut g) = state.inner.lock() {
         g.last_error = Some(err.clone());
     }
     Err(err)
+}
+
+#[tauri::command]
+pub async fn ensure_canvas_running(state: State<'_, CanvasState>) -> Result<CanvasStatus, String> {
+    ensure_canvas_running_inner(&state).await
 }
 
 #[tauri::command]
@@ -328,7 +523,7 @@ pub async fn yoyo_canvas_action(
 ) -> Result<Value, String> {
     let url = {
         let g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
-        g.config.canvas_url.clone()
+        g.effective_url()
     };
     call_canvas_action(&url, &action, args).await
 }
@@ -367,7 +562,7 @@ pub async fn yoyo_replace_node_media_from_workspace(
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let url = {
         let g = canvas_state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
-        g.config.canvas_url.clone()
+        g.effective_url()
     };
     call_canvas_action(
         &url,
@@ -400,4 +595,30 @@ pub async fn import_canvas_file_to_workspace(
         .unwrap_or("canvas-output.png");
     let ws_dir = ws_state.current_dir()?;
     crate::import_asset_in_dir(&ws_dir, &project_id, fname, &bytes)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_job;
+
+    #[test]
+    fn job_guard_kills_child_on_drop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.args(["/c", "ping -n 10 127.0.0.1 >nul"])
+                .creation_flags(super::CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().expect("spawn cmd");
+            let job = win_job::bind_kill_on_close(&child).expect("bind job");
+            drop(job);
+            let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+                .await
+                .expect("child should exit when job drops")
+                .expect("wait status");
+            assert!(!status.success() || status.code().is_some());
+        });
+    }
 }

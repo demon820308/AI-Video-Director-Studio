@@ -135,7 +135,7 @@ export const SHORT_DRAMA_CARTRIDGE: SkillCartridge = {
   ],
   experts: DRAMA_CARTRIDGE.experts.map((expert) => ({
     ...expert,
-    version: '1.0.0-sd',
+    version: '1.2.0-sd',
     writableFields:
       expert.id === 'director'
         ? [
@@ -146,7 +146,38 @@ export const SHORT_DRAMA_CARTRIDGE: SkillCartridge = {
         : expert.writableFields,
     method:
       expert.id === 'director'
-        ? '遵循竖屏短剧“前 3 秒抛强冲突 → 每 15 秒小反转 → 集末强卡点”结构，并确保每集结尾的服装/道具/伤妆事实精准写入下集场记单。'
+        ? '遵循竖屏短剧“前 3 秒抛强冲突 → 每 15 秒小反转 → 集末强卡点”结构；对白采用言前/言中/言后三拍与断奏短句防喃喃，倾听者写清 Eye Life 眼任务，并将每集结尾的服装/道具/伤妆不可逆状态精准写入下集场记单。'
+        : expert.id === 'shot'
+        ? '竖屏 9:16 原生构图：MCU/CU 占比 ≥60%，每 2.5–4s 切镜但保持相邻镜至少改变 2 项语言维度；带台词镜遵循“嘴说词、眼演戏”AU 分工（唇颌让位口型，眉眼演潜台词），亚洲角色禁用“抿嘴”，非说话人锁定嘴唇静止，底部预留 18% 字幕安全区。'
         : expert.method,
   })),
+  soul: {
+    extendsSoulIds: ['physical_cinema'],
+    workflowModules: {
+      enablePrepGate: false,
+      enableMemoryLedger: true,
+      enableMultiEpisode: true,
+      enableSceneBreakdown: true,
+    },
+    directorPrompts: {
+      prep: '专攻 9:16 竖屏强爽点连载短剧：人物关系与欲望冲突立即可见，服装、随身道具与不可逆痕迹（伤痕/湿衣/破损）具备跨集版本化高辨识度；严禁年龄风控词。',
+      scenes: '每集控制在 2–4 场，第一场前 3 秒直接丢出高张力冲突钩子（openingHook3s），最后一场结尾定格强悬念卡点（episodeCliffhanger）；每场明确 GEO 固定地标、180° 轴线与跨集交接末态。',
+      shots: '竖屏紧构图（29°/18° 离散 FOV 为主力，MCU/CU ≥60%），每 2.5–4 秒切镜推进信息且避免连续同景别；对白用言前/言中/言后三拍与断奏短句（4s 镜尽量给足信息或用音效占满沉默窗口防喃喃），未开口人写清嘴唇闭合静止，底部预留字幕安全区。',
+      promptPolish: '确保面部眼神光与 Eye Life 眼任务清晰可读，清除非台词引号、防御否定词与亚洲角色“抿嘴”描述。',
+    },
+    aestheticDna: {
+      mediumStyle: '竖屏精品短剧实拍质感·人物面部眼神光清晰·高对比冷暖分离·移动端小屏高可读性',
+      defaultAudioRule: '保留清晰贴耳的人声对白与强节奏物理拟音，关键反转瞬间留白停顿；无无关背景音乐干扰对白。',
+      extraNegativeConstraints: [
+        '禁止人物过小淹没在远景背景中，禁止底部字幕区遮挡核心动作',
+        'characters looking at the camera（人物不看镜头）',
+      ],
+    },
+    promptRecipe: {
+      defaultProviderId: 'seedance_2_5',
+      stylePrefix: '9:16 竖屏强戏剧冲突短剧',
+      includeEpisodeExtensionKeys: ['openingHook3s', 'episodeCliffhanger'],
+      enableClipTimelineGrouping: true,
+    },
+  },
 };

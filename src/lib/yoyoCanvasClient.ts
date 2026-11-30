@@ -6,10 +6,20 @@ import type {
   Project,
   Shot,
   ShotTake,
+  SkillCartridge,
 } from '../types/studio';
-import { getActivePromptVersion, synthesizeAssetImagePrompt } from '../engine/promptEngine';
-import { getProviderAdapter } from '../providers/providerRegistry';
+import {
+  getActivePromptVersion,
+  getProviderAdapter,
+  isCharacterTurnaroundAssetType,
+  synthesizeAssetImagePrompt,
+} from '../machine/compileEngine';
+import { resolveCartridgeSoul } from '../packages/baseSouls';
 import { resolveAssetUrl } from './storageAdapter';
+
+function getActiveEpisode(project: Project) {
+  return project.episodes.find((e) => e.id === project.activeEpisodeId) ?? project.episodes[0];
+}
 
 export interface CanvasConfig {
   canvasUrl: string;
@@ -105,6 +115,22 @@ export function matchesCanvasNodeCode(title: string, code: string): boolean {
   return bareRe.test(trimmed);
 }
 
+/**
+ * Picks the newly landed candidate after an asset regeneration by ignoring
+ * canvas node IDs that already held a file before generation started.
+ */
+export function pickRegeneratedAssetCandidate(
+  candidates: CanvasCandidate[],
+  knownFileNodeIdsBefore?: Set<string>
+): CanvasCandidate | undefined {
+  const withFile = candidates.filter((c) => Boolean(c.filePath));
+  if (withFile.length === 0) return undefined;
+  if (!knownFileNodeIdsBefore || knownFileNodeIdsBefore.size === 0) {
+    return withFile[withFile.length - 1];
+  }
+  return [...withFile].reverse().find((c) => !knownFileNodeIdsBefore.has(c.nodeId));
+}
+
 export interface CanvasSyncReport {
   project: Project;
   canvasProjectId: string;
@@ -118,6 +144,7 @@ export interface CanvasPullResult {
   project: Project;
   queueStats: CanvasQueueStats;
   assetCandidates: Record<string, CanvasCandidate[]>;
+  generatingAssetIds: string[];
   generatingShotIds: string[];
   importedAssetsCount: number;
   importedShotsCount: number;
@@ -216,7 +243,11 @@ export const yoyoCanvasClient = {
   async syncProjectToCanvas(
     project: Project,
     workspaceDir: string | null,
-    options: { overwriteModifiedPrompts?: boolean } = {}
+    options: {
+      overwriteModifiedPrompts?: boolean;
+      providerId?: string;
+      cartridge?: SkillCartridge | null;
+    } = {}
   ): Promise<CanvasSyncReport> {
     await this.ensureRunning();
 
@@ -227,6 +258,7 @@ export const yoyoCanvasClient = {
           assetNodeMap: { ...project.canvasBinding.assetNodeMap },
           shotNodeMap: { ...project.canvasBinding.shotNodeMap },
           lastSyncedPromptHash: { ...(project.canvasBinding.lastSyncedPromptHash ?? {}) },
+          lastSyncedAssetMediaKey: { ...(project.canvasBinding.lastSyncedAssetMediaKey ?? {}) },
           lastSyncedAt: project.canvasBinding.lastSyncedAt,
         }
       : {
@@ -275,8 +307,10 @@ export const yoyoCanvasClient = {
 
     // 0. Prune stale Studio-managed asset/shot nodes that no longer exist in the project
     // (leaves user-created freeform canvas nodes untouched)
+    const activeEpisode = getActiveEpisode(project);
+    const episodeShots = activeEpisode?.shots ?? [];
     const validAssetIds = new Set(project.assets.map((a) => a.id));
-    const validShotIds = new Set(project.shots.map((s) => s.id));
+    const validShotIds = new Set(episodeShots.map((s) => s.id));
     const prunedNodeIds = new Set<string>();
 
     for (const [assetId, nodeId] of Object.entries(binding.assetNodeMap)) {
@@ -304,7 +338,9 @@ export const yoyoCanvasClient = {
       const targetTitle = `[${asset.code}] ${asset.name}`;
       const desiredPrompt = asset.imagePrompt?.trim() || synthesizeAssetImagePrompt(project, asset);
       const desiredHash = hashText(desiredPrompt);
-      const ratio = asset.type === 'character' ? '16:9' : normalizeCanvasRatio(project.aspectRatio);
+      const ratio = isCharacterTurnaroundAssetType(asset.type)
+        ? '16:9'
+        : normalizeCanvasRatio(project.aspectRatio);
 
       const mappedId = binding.assetNodeMap[asset.id];
       const existing = mappedId ? nodeById.get(mappedId) : undefined;
@@ -329,8 +365,9 @@ export const yoyoCanvasClient = {
           nextHashes[existing.id] = desiredHash;
         }
 
-        const nextRatio =
-          asset.type === 'character' ? '16:9' : existing.genRatio || ratio;
+        const nextRatio = isCharacterTurnaroundAssetType(asset.type)
+          ? '16:9'
+          : existing.genRatio || ratio;
         if (
           existing.title !== targetTitle ||
           existing.prompt !== nextPrompt ||
@@ -369,7 +406,7 @@ export const yoyoCanvasClient = {
           title: targetTitle,
           x: 80 + col * 290,
           y: 80 + row * 340,
-          width: asset.type === 'character' ? 320 : 250,
+          width: isCharacterTurnaroundAssetType(asset.type) ? 320 : 250,
           height: 180,
           content: '',
           prompt: desiredPrompt,
@@ -401,19 +438,55 @@ export const yoyoCanvasClient = {
       }
     });
 
-    // 2. Sync Shots (Right column: x=760)
-    const adapter = getProviderAdapter('universal');
-    project.shots.forEach((shot, idx) => {
+    // 2. Sync Shots (Right column: x=760) using the active cartridge Soul + chosen video provider adapter
+    const effectiveCartridge = options.cartridge ?? project.pinnedCartridgeSnapshot ?? null;
+    const effectiveSoul = resolveCartridgeSoul(effectiveCartridge);
+    const effectiveProviderId =
+      options.providerId ||
+      project.preferredProviderId ||
+      effectiveSoul.promptRecipe.defaultProviderId ||
+      'seedance_2_5';
+    const adapter = getProviderAdapter(effectiveProviderId);
+    episodeShots.forEach((shot, idx) => {
       const targetTitle = `[${shot.code}] ${shot.title}`;
       const activeVer = getActivePromptVersion(shot);
       const adapted = adapter.adaptPrompt({
         project,
         shot,
-        masterPrompt: activeVer?.masterPrompt ?? shot.action,
-        negativeConstraints: '',
-        continuityConstraints: activeVer?.continuityConstraints ?? '',
+        cartridge: effectiveCartridge,
+        promptVersion: activeVer ?? {
+          id: `fallback-${shot.id}`,
+          version: shot.activePromptVersion ?? 1,
+          createdAt: project.updatedAt,
+          author: 'canvas-sync',
+          note: '',
+          sourceHash: '',
+          isManualOverride: false,
+          masterPrompt: shot.action,
+          negativeConstraints: '',
+          continuityConstraints: '',
+        },
       });
-      const desiredPrompt = adapted.adaptedPrompt;
+      const linkedAssetsInOrder = shot.linkedAssetIds
+        .map((id) => project.assets.find((a) => a.id === id))
+        .filter((a): a is Asset => Boolean(a));
+      const refBindingLines = linkedAssetsInOrder.map((asset, refIdx) => {
+        const refLabel = `参考图 ${refIdx + 1}（${asset.code} ${asset.name}）`;
+        if (
+          isCharacterTurnaroundAssetType(asset.type) ||
+          asset.referenceAuthority === 'character_sheet_ignore_studio_bg'
+        ) {
+          return `${refLabel}：仅提取面部五官、发型与全身穿搭（左正脸+中无头正面+右背面三视图），忽略棚拍中性灰底与三视图拼版结构`;
+        }
+        if (asset.type === 'location') {
+          return `${refLabel}：仅提供场景空间结构与自然光色参考`;
+        }
+        return `${refLabel}：提供道具外观与材质参考`;
+      });
+      const desiredPrompt =
+        adapted.providerId === 'minimax_h3' || refBindingLines.length === 0
+          ? adapted.adaptedPrompt
+          : `${adapted.adaptedPrompt}\n\n[参考图映射]\n${refBindingLines.join('\n')}`;
       const desiredHash = hashText(desiredPrompt);
       const ratio = normalizeCanvasRatio(project.aspectRatio);
       const duration = Math.max(1, Math.min(30, Math.round(shot.durationSec || 5)));
@@ -505,7 +578,7 @@ export const yoyoCanvasClient = {
     });
     const edgeSet = new Set(edgeList.map((e) => `${e.fromNodeId}->${e.toNodeId}`));
 
-    for (const shot of project.shots) {
+    for (const shot of episodeShots) {
       const shotNodeId = binding.shotNodeMap[shot.id];
       if (!shotNodeId) continue;
       for (const assetId of shot.linkedAssetIds) {
@@ -605,6 +678,7 @@ export const yoyoCanvasClient = {
         project,
         queueStats: { queued: 0, working: 0, failed: 0, done: 0 },
         assetCandidates: {},
+        generatingAssetIds: [],
         generatingShotIds: [],
         importedAssetsCount: 0,
         importedShotsCount: 0,
@@ -617,6 +691,7 @@ export const yoyoCanvasClient = {
         project,
         queueStats: { queued: 0, working: 0, failed: 0, done: 0 },
         assetCandidates: {},
+        generatingAssetIds: [],
         generatingShotIds: [],
         importedAssetsCount: 0,
         importedShotsCount: 0,
@@ -647,18 +722,26 @@ export const yoyoCanvasClient = {
       set.add(edge.toNodeId);
     }
 
+    const nextAssetNodeMap: Record<string, string> = { ...binding.assetNodeMap };
+    const nextAssetMediaKeys: Record<string, string> = {
+      ...(binding.lastSyncedAssetMediaKey ?? {}),
+    };
     const nextAssets: Asset[] = [];
+    const generatingAssetIds: string[] = [];
     for (const asset of project.assets) {
       const primaryId = binding.assetNodeMap[asset.id];
       const derivedIds = primaryId ? outgoingByNode.get(primaryId) ?? new Set<string>() : new Set<string>();
-      const matchingNodes = graph.nodes.filter(
+      const allAssetImages = graph.nodes.filter(
         (n) =>
           n.type === 'image' &&
-          Boolean(n.filePath || n.mediaBlobKey) &&
           (n.id === primaryId ||
-            ((n.id === primaryId || !allPrimaryAssetNodes.has(n.id)) &&
+            (!allPrimaryAssetNodes.has(n.id) &&
               (matchesCanvasNodeCode(n.title, asset.code) || derivedIds.has(n.id))))
       );
+      if (allAssetImages.some((n) => n.genStatus === 'queued' || n.genStatus === 'working')) {
+        generatingAssetIds.push(asset.id);
+      }
+      const matchingNodes = allAssetImages.filter((n) => Boolean(n.filePath || n.mediaBlobKey));
 
       assetCandidates[asset.id] = matchingNodes.map((n) => ({
         nodeId: n.id,
@@ -680,6 +763,8 @@ export const yoyoCanvasClient = {
             ? resolveAssetUrl(imp.storageKey, workspaceDir)
             : newestWithFile.mediaUrl || '';
           importedAssetsCount += 1;
+          nextAssetNodeMap[asset.id] = newestWithFile.id;
+          nextAssetMediaKeys[newestWithFile.id] = imp.storageKey;
           nextAssets.push({
             ...asset,
             referenceImageUrl: url,
@@ -694,44 +779,78 @@ export const yoyoCanvasClient = {
       nextAssets.push(asset);
     }
 
+    const activeEpisode = getActiveEpisode(project);
+    const episodeShots = activeEpisode?.shots ?? [];
+    const existingEpTakes = activeEpisode?.takes ?? [];
+    const allPrimaryShotNodes = new Set(Object.values(binding.shotNodeMap));
     const nextShots: Shot[] = [];
+    const nextEpTakes: ShotTake[] = [...existingEpTakes.filter((t) => !t.nodeId)];
     const generatingShotIds: string[] = [];
-    for (const shot of project.shots) {
+    for (const shot of episodeShots) {
       const primaryId = binding.shotNodeMap[shot.id];
+      const derivedIds = primaryId ? outgoingByNode.get(primaryId) ?? new Set<string>() : new Set<string>();
       const allShotVideos = graph.nodes.filter(
-        (n) => n.type === 'video' && (n.id === primaryId || matchesCanvasNodeCode(n.title, shot.code))
+        (n) =>
+          n.type === 'video' &&
+          (n.id === primaryId ||
+            (!allPrimaryShotNodes.has(n.id) &&
+              (matchesCanvasNodeCode(n.title, shot.code) || derivedIds.has(n.id))))
       );
       if (allShotVideos.some((n) => n.genStatus === 'queued' || n.genStatus === 'working')) {
         generatingShotIds.push(shot.id);
       }
       const matchingVideos = allShotVideos.filter((n) => Boolean(n.filePath || n.mediaBlobKey));
 
-      const prevTakeMap = new Map((shot.takes ?? []).map((t) => [t.nodeId, t]));
-      const takes: ShotTake[] = matchingVideos.map((n) => {
+      const shotTakes = existingEpTakes.filter((t) => t.shotId === shot.id && t.nodeId);
+      const prevTakeMap = new Map(shotTakes.map((t) => [t.nodeId!, t]));
+      let takeSeq = existingEpTakes.filter((t) => t.shotId === shot.id).length;
+
+      const canvasTakes: ShotTake[] = matchingVideos.map((n) => {
         const existingTake = prevTakeMap.get(n.id);
+        const mediaChanged = Boolean(
+          existingTake &&
+            (n.mediaBlobKey && existingTake.mediaBlobKey
+              ? existingTake.mediaBlobKey !== n.mediaBlobKey
+              : n.filePath && existingTake.canvasFilePath && existingTake.canvasFilePath !== n.filePath)
+        );
+        takeSeq += existingTake ? 0 : 1;
         return {
+          id: existingTake?.id ?? `take-canvas-${n.id}`,
+          shotId: shot.id,
+          takeNumber: existingTake?.takeNumber ?? takeSeq,
+          providerId: existingTake?.providerId ?? 'yoyo-canvas',
           nodeId: n.id,
           title: n.title,
-          videoUrl: existingTake?.videoUrl ?? (n.mediaUrl || undefined),
-          storageKey: existingTake?.storageKey,
+          kind: 'video',
+          videoUrl: mediaChanged ? n.mediaUrl || undefined : existingTake?.videoUrl ?? (n.mediaUrl || undefined),
+          previewUrl: existingTake?.previewUrl,
+          storageKey: mediaChanged ? undefined : existingTake?.storageKey,
           canvasFilePath: n.filePath || existingTake?.canvasFilePath,
+          mediaBlobKey: n.mediaBlobKey || existingTake?.mediaBlobKey,
           genSize: n.genSize || existingTake?.genSize,
           durationSec: n.genDuration ?? existingTake?.durationSec,
+          mediaNote: existingTake?.mediaNote ?? `画布回流视频 ${n.title}`,
+          axisObserved: existingTake?.axisObserved ?? shot.axisSide,
+          eyelineObserved: existingTake?.eyelineObserved ?? shot.eyelineDirection,
+          paletteAligned: existingTake?.paletteAligned ?? true,
+          assetConsistent: existingTake?.assetConsistent ?? true,
+          reviewStatus: existingTake?.reviewStatus ?? 'pending',
+          rejectionReason: existingTake?.rejectionReason,
+          reviewedAt: existingTake?.reviewedAt,
           createdAt: existingTake?.createdAt ?? nowIso,
         };
       });
 
-      let updatedShot: Shot = { ...shot, takes };
-      const chosenId = shot.selectedTakeNodeId;
+      const newlyAddedNodes = matchingVideos.filter((n) => !prevTakeMap.has(n.id) && n.filePath);
+      const latestNewNode = newlyAddedNodes[newlyAddedNodes.length - 1];
+      const chosenId = latestNewNode ? latestNewNode.id : shot.selectedTakeNodeId;
       const targetNode =
         (chosenId ? matchingVideos.find((n) => n.id === chosenId) : undefined) ??
         [...matchingVideos].reverse().find((n) => n.filePath);
 
-      if (
-        targetNode?.filePath &&
-        (!shot.generatedVideoStorageKey ||
-          (chosenId && chosenId === targetNode.id && !prevTakeMap.get(chosenId)?.storageKey))
-      ) {
+      let updatedShot: Shot = { ...shot };
+      const targetTake = targetNode ? canvasTakes.find((t) => t.nodeId === targetNode.id) : undefined;
+      if (targetNode?.filePath && !targetTake?.storageKey) {
         try {
           const imp = await this.importFileToStudio(project.id, targetNode.filePath);
           const url = workspaceDir
@@ -741,27 +860,40 @@ export const yoyoCanvasClient = {
           updatedShot = {
             ...updatedShot,
             selectedTakeNodeId: targetNode.id,
-            generatedVideoUrl: url,
-            generatedVideoStorageKey: imp.storageKey,
-            takes: takes.map((t) =>
-              t.nodeId === targetNode.id ? { ...t, storageKey: imp.storageKey, videoUrl: url } : t
-            ),
           };
+          for (let i = 0; i < canvasTakes.length; i++) {
+            if (canvasTakes[i].nodeId === targetNode.id) {
+              canvasTakes[i] = { ...canvasTakes[i], storageKey: imp.storageKey, videoUrl: url };
+            }
+          }
         } catch {
           // ignore
         }
       }
+      nextEpTakes.push(...canvasTakes);
       nextShots.push(updatedShot);
     }
+
+    const nextEpisodes = activeEpisode
+      ? project.episodes.map((ep) =>
+          ep.id === activeEpisode.id ? { ...ep, shots: nextShots, takes: nextEpTakes } : ep
+        )
+      : project.episodes;
 
     return {
       project: {
         ...project,
+        canvasBinding: {
+          ...binding,
+          assetNodeMap: nextAssetNodeMap,
+          lastSyncedAssetMediaKey: nextAssetMediaKeys,
+        },
         assets: nextAssets,
-        shots: nextShots,
+        episodes: nextEpisodes,
       },
       queueStats,
       assetCandidates,
+      generatingAssetIds,
       generatingShotIds,
       importedAssetsCount,
       importedShotsCount,
@@ -773,7 +905,8 @@ export const yoyoCanvasClient = {
     assetId: string,
     candidate: CanvasCandidate,
     workspaceDir: string | null,
-    bumpVersion = true
+    bumpVersion = true,
+    options?: { preserveStatus?: boolean }
   ): Promise<Project> {
     if (!candidate.filePath) {
       throw new Error('该画布节点尚未生成落盘文件');
@@ -789,6 +922,10 @@ export const yoyoCanvasClient = {
             ...project.canvasBinding.assetNodeMap,
             [assetId]: candidate.nodeId,
           },
+          lastSyncedAssetMediaKey: {
+            ...(project.canvasBinding.lastSyncedAssetMediaKey ?? {}),
+            [candidate.nodeId]: imp.storageKey,
+          },
         }
       : undefined;
 
@@ -799,7 +936,8 @@ export const yoyoCanvasClient = {
         if (graph.project) {
           const oldPrimary = project.canvasBinding?.assetNodeMap[assetId];
           const shotNodeIds = new Set(
-            project.shots
+            project.episodes
+              .flatMap((ep) => ep.shots)
               .filter((sh) => sh.linkedAssetIds.includes(assetId))
               .map((sh) => nextBinding.shotNodeMap[sh.id])
               .filter((id): id is string => Boolean(id))
@@ -861,29 +999,48 @@ export const yoyoCanvasClient = {
     return {
       ...project,
       canvasBinding: nextBinding,
-      assets: project.assets.map((a) =>
-        a.id === assetId
-          ? {
-              ...a,
-              version: bumpVersion ? a.version + 1 : a.version,
-              status: '已锁定',
-              referenceImageUrl: url,
-              referenceStorageKey: imp.storageKey,
-              attachments: [
+      assets: project.assets.map((a) => {
+        if (a.id !== assetId) return a;
+        const nextVer = bumpVersion ? a.version + 1 : a.version;
+        const hasPrevInAttachments = a.attachments.some(
+          (att) =>
+            (a.referenceStorageKey && att.storageKey === a.referenceStorageKey) ||
+            (a.referenceImageUrl && att.url === a.referenceImageUrl)
+        );
+        const preservedPrev =
+          (a.referenceImageUrl || a.referenceStorageKey) && !hasPrevInAttachments
+            ? [
                 {
-                  id: `att-${Date.now().toString(36)}`,
-                  name: `${a.code}-v${bumpVersion ? a.version + 1 : a.version}.png`,
-                  url,
-                  storageKey: imp.storageKey,
-                  kind: 'image',
-                  uploadedAt: nowIso,
+                  id: `att-prev-${Date.now().toString(36)}`,
+                  name: `${a.code}-v${a.version}.png`,
+                  url: a.referenceImageUrl || '',
+                  storageKey: a.referenceStorageKey,
+                  kind: 'image' as const,
+                  uploadedAt: a.updatedAt || nowIso,
                 },
-                ...a.attachments,
-              ],
-              updatedAt: nowIso,
-            }
-          : a
-      ),
+              ]
+            : [];
+        return {
+          ...a,
+          version: nextVer,
+          status: options?.preserveStatus ? a.status : '已定版',
+          referenceImageUrl: url,
+          referenceStorageKey: imp.storageKey,
+          attachments: [
+            {
+              id: `att-${Date.now().toString(36)}`,
+              name: `${a.code}-v${nextVer}.png`,
+              url,
+              storageKey: imp.storageKey,
+              kind: 'image',
+              uploadedAt: nowIso,
+            },
+            ...preservedPrev,
+            ...a.attachments,
+          ],
+          updatedAt: nowIso,
+        };
+      }),
     };
   },
 
@@ -933,7 +1090,7 @@ export const yoyoCanvasClient = {
       canvasFilePath: resultNode?.filePath || undefined,
       genSize: resultNode?.genSize || undefined,
       durationSec: resultNode?.genDuration ?? undefined,
-      shotIds: project.shots.map((s) => s.id),
+      shotIds: (getActiveEpisode(project)?.shots ?? []).map((s) => s.id),
       createdAt: new Date().toISOString(),
     };
     return {
@@ -943,5 +1100,41 @@ export const yoyoCanvasClient = {
       },
       deliverable,
     };
+  },
+
+  async triggerNodeGeneration(
+    canvasProjectId: string,
+    nodeId: string,
+    kind: 'image' | 'video',
+    durationSec?: number
+  ): Promise<{ status: string; error?: string | null }> {
+    let defaultEngine: string | undefined;
+    try {
+      const status = await this.getStatus();
+      const cfgResp = await fetch(`${status.url}/comfyui/config`);
+      if (cfgResp.ok) {
+        const cfg = (await cfgResp.json()) as {
+          defaultImageEngine?: string;
+          defaultVideoEngine?: string;
+        };
+        defaultEngine = kind === 'video' ? cfg.defaultVideoEngine : cfg.defaultImageEngine;
+      }
+    } catch {
+      // fall back to Canvas server default
+    }
+
+    if (kind === 'video') {
+      return this.action('generateVideo', {
+        projectId: canvasProjectId,
+        nodeId,
+        ...(durationSec ? { duration: Math.max(1, Math.min(30, Math.round(durationSec))) } : {}),
+        ...(defaultEngine ? { engine: defaultEngine } : {}),
+      });
+    }
+    return this.action('generateImage', {
+      projectId: canvasProjectId,
+      nodeId,
+      ...(defaultEngine ? { engine: defaultEngine } : {}),
+    });
   },
 };

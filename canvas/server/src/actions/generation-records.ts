@@ -22,7 +22,7 @@ import {
 
 export type GenerationOutcomeStatus = "done" | "failed" | "stopped" | "cancelled";
 
-export const genEngineSchema = z.enum(["muse", "agy", "gemini-web", "local"]);
+export const genEngineSchema = z.enum(["muse", "agy", "gemini-web", "comfyui", "local"]);
 export type GenEngineSource = z.infer<typeof genEngineSchema>;
 
 const LOCAL_TOOL_NODE_TYPES = new Set([
@@ -36,6 +36,7 @@ function inferEngineFromFilePath(filePath: string | null | undefined): GenEngine
   const base = filePath.split(/[\\/]/).pop() ?? "";
   if (base.startsWith("gw-")) return "gemini-web";
   if (base.startsWith("nb-")) return "agy";
+  if (base.startsWith("cf-") || base.startsWith("cfv-")) return "comfyui";
   return null;
 }
 
@@ -46,6 +47,7 @@ export function inferGenerationEngine(node: {
 }): GenEngineSource {
   if (node.genTaskId?.startsWith("gweb-")) return "gemini-web";
   if (node.genTaskId?.startsWith("agy-")) return "agy";
+  if (node.genTaskId?.startsWith("cf-")) return "comfyui";
   if (LOCAL_TOOL_NODE_TYPES.has(node.type)) return "local";
   if (node.genTaskId?.startsWith("bridge-")) return "muse";
   return inferEngineFromFilePath(node.filePath) ?? "muse";
@@ -208,7 +210,7 @@ export const GenerationRecordsActions = {
         .where(eq(schema.canvasNodes.projectId, args.projectId));
       const liveIds = new Set(nodeRows.map((n) => n.id));
       const parseStoredEngine = (v: string | null): GenEngineSource | null =>
-        v === "muse" || v === "agy" || v === "gemini-web" || v === "local" ? v : null;
+        v === "muse" || v === "agy" || v === "gemini-web" || v === "comfyui" || v === "local" ? v : null;
       const records = await Promise.all(
         rows.map(async (r) => ({
           id: r.id,

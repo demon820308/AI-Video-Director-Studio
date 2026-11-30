@@ -60,6 +60,10 @@ const GEN_ENGINE_META: Record<
     label: "Gemini 网页版",
     cls: "bg-[var(--teal-soft)] text-[var(--teal)]",
   },
+  comfyui: {
+    label: "ComfyUI",
+    cls: "bg-[var(--accent-soft)] text-[var(--accent)]",
+  },
   agy: {
     label: "AGY",
     cls: "bg-[var(--accent-soft)] text-[var(--accent)]",

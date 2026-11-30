@@ -38,6 +38,9 @@ const VALID_QA_CHECK_TYPES = new Set<CartridgeQARuleSpec['checkType']>([
   'memory_audit',
   'dailies_unreviewed_or_rejected',
   'required_extension_field',
+  'adjacent_scale_repeat',
+  'prompt_hygiene_risk',
+  'physics_density_overload',
 ]);
 
 const SEMVER_REGEX = /^\d+\.\d+\.\d+$/;

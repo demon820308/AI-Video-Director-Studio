@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import type {
   AIModelConfig,
   AIPrepProposal,
@@ -7,6 +8,8 @@ import type {
   Asset,
   CharacterProfile,
   Episode,
+  MediaConfig,
+  MediaGenerationJob,
   MemoryProposal,
   MountPointGapReport,
   Project,
@@ -68,11 +71,31 @@ import {
 } from './machine/exportEngine';
 import {
   DEFAULT_AI_MODEL_CONFIG,
+  materializeAssetsFromPrepDraft,
   requestAIContinuityQA,
   requestAIPrepProposal,
   requestAISceneBreakdown,
   requestAIShotStoryboard,
+  runEpisodeStoryboardBatch,
+  executeSkillWithAI,
+  translateShotsToMinimaxH3En,
 } from './machine/aiGeneratorClient';
+import {
+  DEFAULT_LLM_STORE,
+  getLlmStore,
+  probeAgyStatus,
+  saveLlmStore,
+  type AgyStatus,
+  type LlmConfigStore,
+} from './lib/llmClient';
+import { DEFAULT_MEDIA_CONFIG, mediaClient } from './lib/mediaClient';
+import { resolveAssetUrl, storageAdapter } from './lib/storageAdapter';
+import {
+  pickRegeneratedAssetCandidate,
+  yoyoCanvasClient,
+  type CanvasCandidate,
+  type CanvasStatus,
+} from './lib/yoyoCanvasClient';
 
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
@@ -89,6 +112,15 @@ import { UserGuideWorkspace } from './components/UserGuideWorkspace';
 import { SettingsExtensions } from './components/SettingsExtensions';
 import { NewProjectModal } from './components/NewProjectModal';
 import { SkillProposalModal } from './components/SkillProposalModal';
+import { SimpleStudioView, type SimpleOneClickInput } from './components/SimpleStudioView';
+import {
+  composePrepInput,
+  getActiveShotVideoTake,
+  loadStudioMode,
+  resolveSimpleStoryInputs,
+  saveStudioMode,
+  type StudioMode,
+} from './lib/simpleModeHelpers';
 
 const STORAGE_KEY_PROJECTS = 'ai_video_director_studio_v1_1_projects';
 const STORAGE_KEY_EXPERT_OVERRIDES = 'ai_video_director_studio_v1_1_expert_overrides';
@@ -209,7 +241,15 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState<string>(
     () => loadInitialProjects()[0]?.id ?? INITIAL_SEED_PROJECTS[0].id
   );
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) ?? projects[0],
+    [projects, activeProjectId]
+  );
+  const [studioMode, setStudioMode] = useState<StudioMode>(() => loadStudioMode());
   const [activeView, setActiveView] = useState<WorkspaceView>('prep');
+  const [simplePipelineBusy, setSimplePipelineBusy] = useState(false);
+  const [simplePipelineProgress, setSimplePipelineProgress] = useState('');
+  const [translatingH3, setTranslatingH3] = useState(false);
   const [selectedShotId, setSelectedShotId] = useState<string>('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
@@ -234,7 +274,27 @@ export default function App() {
   const [isAIQARunning, setIsAIQARunning] = useState(false);
   const [aiQAError, setAiQAError] = useState<string | null>(null);
   const [aiModelConfig, setAiModelConfig] = useState<AIModelConfig>(() => loadAIModelConfig());
+  const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
+  const [llmStore, setLlmStore] = useState<LlmConfigStore>(DEFAULT_LLM_STORE);
+  const [agyStatus, setAgyStatus] = useState<AgyStatus | null>(null);
+  const [mediaConfig, setMediaConfig] = useState<MediaConfig>(DEFAULT_MEDIA_CONFIG);
+  const [mediaJobs, setMediaJobs] = useState<MediaGenerationJob[]>([]);
+  const handledMediaJobsRef = useRef<Set<string>>(new Set());
+  const [canvasOpen, setCanvasOpen] = useState(false);
+  const [canvasStatus, setCanvasStatus] = useState<CanvasStatus | null>(null);
+  const [canvasBusy, setCanvasBusy] = useState(false);
+  const [canvasGeneratingAssetIds, setCanvasGeneratingAssetIds] = useState<Set<string>>(() => new Set());
+  const [canvasGeneratingShotIds, setCanvasGeneratingShotIds] = useState<Set<string>>(() => new Set());
+  const [canvasCandidates, setCanvasCandidates] = useState<Record<string, CanvasCandidate[]>>({});
+  const canvasCandidatesRef = useRef<Record<string, CanvasCandidate[]>>({});
+  const pendingReplaceAssetsRef = useRef<Map<string, Set<string>>>(new Map());
+  const inFlightAssetTriggerRef = useRef<Set<string>>(new Set());
+  const canvasIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveStudioMode(studioMode);
+  }, [studioMode]);
 
   useEffect(() => {
     try {
@@ -290,6 +350,262 @@ export default function App() {
     }, 3400);
   };
 
+  useEffect(() => {
+    if (!storageAdapter.isDesktop()) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [dir, store, agy, mCfg, cStatus] = await Promise.all([
+          storageAdapter.getWorkspaceDir().catch(() => null),
+          getLlmStore().catch(() => DEFAULT_LLM_STORE),
+          probeAgyStatus().catch(() => null),
+          mediaClient.getConfig().catch(() => DEFAULT_MEDIA_CONFIG),
+          yoyoCanvasClient.getStatus().catch(() => null),
+        ]);
+        if (cancelled) return;
+        if (dir) setWorkspaceDir(dir);
+        setLlmStore(store);
+        setAgyStatus(agy);
+        setMediaConfig(mCfg);
+        if (cStatus) setCanvasStatus(cStatus);
+      } catch {
+        // ignore desktop startup errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const hasPendingMediaJobs = useMemo(
+    () => mediaJobs.some((j) => j.status === 'queued' || j.status === 'claimed' || j.status === 'running'),
+    [mediaJobs]
+  );
+
+  const generatingAssetIds = useMemo(
+    () =>
+      new Set([
+        ...canvasGeneratingAssetIds,
+        ...mediaJobs
+          .filter(
+            (j) =>
+              j.targetType === 'asset' &&
+              (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
+          )
+          .map((j) => j.targetId),
+      ]),
+    [mediaJobs, canvasGeneratingAssetIds]
+  );
+
+  const generatingShotIds = useMemo(
+    () =>
+      new Set([
+        ...canvasGeneratingShotIds,
+        ...mediaJobs
+          .filter(
+            (j) =>
+              j.targetType === 'shot' &&
+              (j.status === 'queued' || j.status === 'claimed' || j.status === 'running')
+          )
+          .map((j) => j.targetId),
+      ]),
+    [mediaJobs, canvasGeneratingShotIds]
+  );
+
+  const pullAndSyncCanvas = async (targetProject: Project) => {
+    const res = await yoyoCanvasClient.pullCanvasResults(targetProject, workspaceDir);
+    canvasCandidatesRef.current = res.assetCandidates;
+    setCanvasCandidates(res.assetCandidates);
+    setCanvasGeneratingAssetIds(new Set(res.generatingAssetIds));
+    setCanvasGeneratingShotIds(new Set(res.generatingShotIds));
+
+    let nextProj = res.project;
+    let adoptedCount = 0;
+    const stillGenerating = new Set(res.generatingAssetIds);
+
+    for (const [assetId, knownBefore] of Array.from(pendingReplaceAssetsRef.current.entries())) {
+      if (!nextProj.assets.some((a) => a.id === assetId)) continue;
+      if (inFlightAssetTriggerRef.current.has(assetId) || stillGenerating.has(assetId)) continue;
+      pendingReplaceAssetsRef.current.delete(assetId);
+      const freshCandidate = pickRegeneratedAssetCandidate(
+        res.assetCandidates[assetId] ?? [],
+        knownBefore
+      );
+      if (freshCandidate) {
+        try {
+          nextProj = await yoyoCanvasClient.adoptAssetCandidate(
+            nextProj,
+            assetId,
+            freshCandidate,
+            workspaceDir,
+            true,
+            { preserveStatus: true }
+          );
+          adoptedCount += 1;
+        } catch {
+          // Keep existing reference image if import fails
+        }
+      }
+    }
+
+    if (res.importedAssetsCount > 0 || res.importedShotsCount > 0 || adoptedCount > 0) {
+      setProjects((prev) => prev.map((p) => (p.id === nextProj.id ? nextProj : p)));
+      if (adoptedCount > 0) {
+        showToast(
+          adoptedCount === 1
+            ? '已自动更新重生成参考图（可在画布抽卡区切回历史版本）。'
+            : `已自动更新 ${adoptedCount} 项重生成参考图（可在画布抽卡区切回历史版本）。`
+        );
+      }
+    }
+    return { res, project: nextProj, adoptedCount };
+  };
+
+  useEffect(() => {
+    if (!storageAdapter.isDesktop() || !canvasStatus?.running) return;
+    if (!activeProject?.canvasBinding?.canvasProjectId) {
+      canvasCandidatesRef.current = {};
+      setCanvasCandidates({});
+      return;
+    }
+    let cancelled = false;
+    void pullAndSyncCanvas(activeProject).catch(() => {
+      if (!cancelled) {
+        // ignore initial pull errors
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject?.id, activeProject?.canvasBinding?.canvasProjectId, canvasStatus?.running, workspaceDir]);
+
+  useEffect(() => {
+    const hasCanvasActive =
+      canvasGeneratingAssetIds.size > 0 ||
+      canvasGeneratingShotIds.size > 0 ||
+      pendingReplaceAssetsRef.current.size > 0 ||
+      canvasOpen;
+    if (!storageAdapter.isDesktop() || !canvasStatus?.running || !hasCanvasActive) return;
+    if (!activeProject.canvasBinding?.canvasProjectId) return;
+    const timer = window.setInterval(async () => {
+      try {
+        await pullAndSyncCanvas(activeProject);
+      } catch {
+        // ignore transient poll error
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [
+    canvasOpen,
+    canvasStatus?.running,
+    canvasGeneratingAssetIds.size,
+    canvasGeneratingShotIds.size,
+    activeProject,
+    workspaceDir,
+  ]);
+
+  useEffect(() => {
+    if (!storageAdapter.isDesktop() || !hasPendingMediaJobs) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const latest = await mediaClient.listJobs();
+        setMediaJobs(latest);
+        for (const job of latest) {
+          if (handledMediaJobsRef.current.has(job.jobId)) continue;
+          if (job.status === 'succeeded' && job.outputStorageKey) {
+            handledMediaJobsRef.current.add(job.jobId);
+            const resolvedUrl = resolveAssetUrl(job.outputStorageKey, workspaceDir ?? '');
+            const nowIso = new Date().toISOString();
+            setProjects((prev) =>
+              prev.map((proj) => {
+                if (proj.id !== job.projectId) return proj;
+                if (job.targetType === 'asset') {
+                  return {
+                    ...proj,
+                    updatedAt: nowIso,
+                    assets: proj.assets.map((a) =>
+                      a.id === job.targetId
+                        ? {
+                            ...a,
+                            referenceImageUrl: resolvedUrl,
+                            referenceStorageKey: job.outputStorageKey ?? undefined,
+                            attachments: [
+                              {
+                                id: `att-${job.jobId}`,
+                                name: job.outputFileName || `${a.code}-gen.png`,
+                                url: resolvedUrl,
+                                storageKey: job.outputStorageKey ?? undefined,
+                                kind: 'image',
+                                uploadedAt: nowIso,
+                              },
+                              ...a.attachments,
+                            ],
+                            updatedAt: nowIso,
+                          }
+                        : a
+                    ),
+                  };
+                }
+                return {
+                  ...proj,
+                  updatedAt: nowIso,
+                  episodes: proj.episodes.map((ep) => {
+                    const hasShot = ep.shots.some((sh) => sh.id === job.targetId);
+                    if (!hasShot) return ep;
+                    const targetShot = ep.shots.find((sh) => sh.id === job.targetId)!;
+                    const nextShots =
+                      job.kind === 'image'
+                        ? ep.shots.map((sh) =>
+                            sh.id === job.targetId
+                              ? {
+                                  ...sh,
+                                  keyframeUrl: resolvedUrl,
+                                  keyframeStorageKey: job.outputStorageKey ?? undefined,
+                                }
+                              : sh
+                          )
+                        : ep.shots;
+                    const nextTakes =
+                      job.kind === 'video'
+                        ? [
+                            ...ep.takes,
+                            {
+                              id: `take-${job.jobId}`,
+                              shotId: job.targetId,
+                              takeNumber:
+                                ep.takes.filter((t) => t.shotId === job.targetId).length + 1,
+                              providerId: job.engine,
+                              videoUrl: resolvedUrl,
+                              storageKey: job.outputStorageKey ?? undefined,
+                              kind: 'video' as const,
+                              mediaNote: `${job.engine} 生成视频 ${job.outputFileName ?? ''}`.trim(),
+                              axisObserved: targetShot.axisSide,
+                              eyelineObserved: targetShot.eyelineDirection,
+                              paletteAligned: true,
+                              assetConsistent: true,
+                              reviewStatus: 'pending' as const,
+                              createdAt: nowIso,
+                            },
+                          ]
+                        : ep.takes;
+                    return { ...ep, shots: nextShots, takes: nextTakes };
+                  }),
+                };
+              })
+            );
+            showToast(`${job.kind === 'video' ? '视频' : '图片'}生成完成并已自动回填！`);
+          } else if (job.status === 'failed') {
+            handledMediaJobsRef.current.add(job.jobId);
+            showToast(job.error || '媒体生成任务失败');
+          }
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasPendingMediaJobs, workspaceDir]);
+
   const allPouchCartridges = useMemo(
     () => [...OFFICIAL_CARTRIDGES, ...userPouchCartridges],
     [userPouchCartridges]
@@ -298,11 +614,6 @@ export default function App() {
   const publishedCartridges = useMemo(
     () => allPouchCartridges.filter((c) => c.manifest.published),
     [allPouchCartridges]
-  );
-
-  const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeProjectId) ?? projects[0],
-    [projects, activeProjectId]
   );
 
   const activeCartridge = useMemo(
@@ -364,6 +675,7 @@ export default function App() {
     cartridgeId: string | null;
     aspectRatio: Project['aspectRatio'];
     targetDurationSec: number;
+    stylePlaybook?: import('./types/studio').StylePlaybook;
   }) => {
     const cartridge = input.cartridgeId
       ? publishedCartridges.find((c) => c.manifest.id === input.cartridgeId) ??
@@ -465,7 +777,7 @@ export default function App() {
           id: 'EP-01',
           order: 1,
           title: '第 1 集',
-          inputScript: input.synopsis,
+          inputScript: '',
           castAssetIds: [],
           castConfirmed: false,
           scenes: [],
@@ -479,6 +791,7 @@ export default function App() {
       qaIssues: [],
       skillHistory: [],
       mockJobs: [],
+      ...(input.stylePlaybook ? { stylePlaybook: input.stylePlaybook } : {}),
       activityLog: [
         {
           id: `act-${Date.now().toString(36)}`,
@@ -500,6 +813,7 @@ export default function App() {
         ? `已创建项目《${created.title}》并钉死「${cartridge.manifest.name} v${cartridge.manifest.version}」。`
         : `已以裸机模式创建项目《${created.title}》，请在筹备期从收纳包补插卡带。`
     );
+    return created;
   };
 
   const handleDuplicateProject = (projectId: string) => {
@@ -977,21 +1291,16 @@ export default function App() {
     );
 
     try {
-      const resp = await fetch('/api/skills/execute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          skillId: expert.id,
-          skillName: `${activeCartridge.manifest.name} · ${expert.name}`,
-          systemInstruction,
-          contextPayload: payload,
-          userDirective: `请基于投影字段 (${projectedKeys.join(', ')}) 输出可执行的结构化中文提案，目标字段仅限白名单：${expert.writableFields.join(', ')}。`,
-          aiConfig: aiModelConfig,
-        }),
+      const data = await executeSkillWithAI({
+        skillId: expert.id,
+        skillName: `${activeCartridge.manifest.name} · ${expert.name}`,
+        systemInstruction,
+        contextPayload: payload,
+        userDirective: `请基于投影字段 (${projectedKeys.join(', ')}) 输出可执行的结构化中文提案，目标字段仅限白名单：${expert.writableFields.join(', ')}。`,
+        aiConfig: aiModelConfig,
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        const r = data.result ?? {};
+      if (data?.result) {
+        const r = data.result;
         setActiveProposal({
           skillId: expert.id,
           skillName: expert.name,
@@ -1172,6 +1481,10 @@ export default function App() {
                 motivationFromScript: draft.motivation || prev.motivationFromScript,
                 visualAnchorFromScript: draft.visualAnchor || prev.visualAnchorFromScript,
                 sourceQuote: draft.sourceQuote || prev.sourceQuote,
+                ...(draft.want ? { want: draft.want } : {}),
+                ...(draft.need ? { need: draft.need } : {}),
+                ...(draft.arc ? { arc: draft.arc } : {}),
+                ...(draft.contradiction ? { contradiction: draft.contradiction } : {}),
               };
             }
           } else {
@@ -1182,6 +1495,10 @@ export default function App() {
               motivationFromScript: draft.motivation,
               visualAnchorFromScript: draft.visualAnchor,
               sourceQuote: draft.sourceQuote,
+              ...(draft.want ? { want: draft.want } : {}),
+              ...(draft.need ? { need: draft.need } : {}),
+              ...(draft.arc ? { arc: draft.arc } : {}),
+              ...(draft.contradiction ? { contradiction: draft.contradiction } : {}),
             });
           }
         });
@@ -1190,31 +1507,12 @@ export default function App() {
       }
 
       if (options.applyAssets && proposal.assetsDraft.length > 0) {
-        const existingNames = new Set(next.assets.map((a) => a.name.trim().toLowerCase()));
-        const addedAssets: Asset[] = [];
-        proposal.assetsDraft.forEach((draft, idx) => {
-          if (existingNames.has(draft.name.trim().toLowerCase())) return;
-          existingNames.add(draft.name.trim().toLowerCase());
-          const attrRecord: Record<string, string> = {};
-          for (const kv of draft.attributes) {
-            attrRecord[kv.key] = kv.value;
-          }
-          addedAssets.push({
-            id: `ast-${Date.now().toString(36)}-${idx}`,
-            code: draft.code,
-            name: draft.name,
-            type: draft.type,
-            status: '草稿',
-            humanConfirmed: false,
-            version: 1,
-            summary: draft.summary,
-            referenceAuthority: draft.referenceAuthority,
-            tags: draft.tags,
-            attributes: attrRecord,
-            attachments: [],
-            updatedAt: now,
-          });
-        });
+        const addedAssets = materializeAssetsFromPrepDraft(
+          next,
+          proposal.assetsDraft,
+          now,
+          proposal.characterProfiles
+        );
         next = { ...next, assets: [...next.assets, ...addedAssets] };
         appliedParts.push(`${addedAssets.length} 项草案资产`);
       }
@@ -1402,6 +1700,7 @@ export default function App() {
           order,
           title: draft.title,
           narrativeGroupId: draft.narrativeGroupId,
+          ...(draft.narrativeGroupType ? { narrativeGroupType: draft.narrativeGroupType } : {}),
           narrativePurpose: draft.narrativePurpose,
           shotScale: draft.shotScale,
           cameraPosition: draft.cameraPosition,
@@ -1423,9 +1722,12 @@ export default function App() {
           durationSec: draft.durationSec,
           editTransition: draft.editTransition,
           continuityNotes: draft.continuityNotes,
+          dialogue: draft.dialogue,
+          audioNotes: draft.audioNotes,
           linkedAssetIds: draft.linkedAssetIds,
+          ...(draft.assetStates ? { assetStates: draft.assetStates } : {}),
           status: '规划中',
-          blocking: {
+          blocking: draft.blocking ?? {
             cameraX: 50,
             cameraY: draft.axisSide.includes('B侧') ? 22 : 76,
             subjectX: 50,
@@ -1450,6 +1752,16 @@ export default function App() {
               masterPrompt: compiled.masterPrompt,
               negativeConstraints: compiled.negativeConstraints,
               continuityConstraints: compiled.continuityConstraints,
+              ...(draft.minimaxH3PromptEn
+                ? {
+                    providerPromptsEn: {
+                      minimax_h3: {
+                        prompt: draft.minimaxH3PromptEn,
+                        sourceHash: compiled.sourceHash,
+                      },
+                    },
+                  }
+                : {}),
             },
           ],
         };
@@ -1628,29 +1940,635 @@ export default function App() {
 
   const viewExpertId = quickExpertForView();
 
+  // ---------- Simple Mode Pipelines & Shared Canvas Actions ----------
+  const handleSimpleSyncToCanvas = async () => {
+    if (!storageAdapter.isDesktop()) return;
+    setCanvasBusy(true);
+    try {
+      const st = canvasStatus?.running ? canvasStatus : await yoyoCanvasClient.ensureRunning();
+      setCanvasStatus(st);
+      const report = await yoyoCanvasClient.syncProjectToCanvas(activeProject, workspaceDir, {
+        cartridge: activeCartridge,
+        providerId: activeProject.preferredProviderId,
+      });
+      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      showToast('已将当前项目同步至 YoYo 画布。');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '同步画布失败');
+    } finally {
+      setCanvasBusy(false);
+    }
+  };
+
+  const handleSimpleGenerateAssetInCanvas = async (asset: Asset) => {
+    if (!storageAdapter.isDesktop()) return;
+    const hadRef = Boolean(asset.referenceImageUrl || asset.referenceStorageKey);
+    if (
+      asset.status === '已定版' &&
+      hadRef &&
+      !window.confirm(`资产《${asset.name}》当前为「已定版」状态，重新生图将覆盖当前参考图，是否继续？`)
+    ) {
+      return;
+    }
+    inFlightAssetTriggerRef.current.add(asset.id);
+    try {
+      const st = canvasStatus?.running ? canvasStatus : await yoyoCanvasClient.ensureRunning();
+      setCanvasStatus(st);
+      const report = await yoyoCanvasClient.syncProjectToCanvas(activeProject, workspaceDir, {
+        cartridge: activeCartridge,
+      });
+      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      const nodeId = report.project.canvasBinding?.assetNodeMap[asset.id];
+      const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
+      if (!nodeId || !canvasProjectId) throw new Error('未能定位该资产在画布中的节点');
+
+      const prePull = await yoyoCanvasClient.pullCanvasResults(report.project, workspaceDir);
+      canvasCandidatesRef.current = prePull.assetCandidates;
+      setCanvasCandidates(prePull.assetCandidates);
+      const knownFileNodeIds = new Set(
+        (prePull.assetCandidates[asset.id] ?? [])
+          .filter((c) => Boolean(c.filePath))
+          .map((c) => c.nodeId)
+      );
+      pendingReplaceAssetsRef.current.set(asset.id, knownFileNodeIds);
+
+      setCanvasGeneratingAssetIds((prev) => new Set([...prev, asset.id]));
+      const res = await yoyoCanvasClient.triggerNodeGeneration(canvasProjectId, nodeId, 'image');
+      inFlightAssetTriggerRef.current.delete(asset.id);
+      if (res.status === 'failed') {
+        pendingReplaceAssetsRef.current.delete(asset.id);
+        setCanvasGeneratingAssetIds((prev) => {
+          const next = new Set(prev);
+          next.delete(asset.id);
+          return next;
+        });
+        showToast(res.error || '画布生图启动失败');
+      } else if (res.status === 'done') {
+        await pullAndSyncCanvas(report.project);
+      } else {
+        showToast(`已提交 ${asset.code} 到 YoYo 画布生图，完成后将自动更新参考图。`);
+      }
+    } catch (err) {
+      pendingReplaceAssetsRef.current.delete(asset.id);
+      setCanvasGeneratingAssetIds((prev) => {
+        if (!prev.has(asset.id)) return prev;
+        const next = new Set(prev);
+        next.delete(asset.id);
+        return next;
+      });
+      showToast(err instanceof Error ? err.message : '提交生图失败');
+    } finally {
+      inFlightAssetTriggerRef.current.delete(asset.id);
+    }
+  };
+
+  const handleAdoptAssetCandidate = async (assetId: string, candidate: CanvasCandidate) => {
+    if (!storageAdapter.isDesktop()) return;
+    setCanvasBusy(true);
+    try {
+      const updated = await yoyoCanvasClient.adoptAssetCandidate(
+        activeProject,
+        assetId,
+        candidate,
+        workspaceDir,
+        true,
+        { preserveStatus: true }
+      );
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      const target = updated.assets.find((a) => a.id === assetId);
+      showToast(`已切换 ${target?.code ?? ''} 参考图并同步下游分镜连线。`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '切换参考图失败');
+    } finally {
+      setCanvasBusy(false);
+    }
+  };
+
+  const handleSimpleBatchGenerateAssetsInCanvas = async () => {
+    if (!storageAdapter.isDesktop()) return;
+    const pending = activeProject.assets.filter(
+      (a) => !a.referenceImageUrl && !a.referenceStorageKey
+    );
+    if (pending.length === 0) {
+      showToast('全部资产均已有参考图。');
+      return;
+    }
+    setCanvasBusy(true);
+    try {
+      const st = canvasStatus?.running ? canvasStatus : await yoyoCanvasClient.ensureRunning();
+      setCanvasStatus(st);
+      const report = await yoyoCanvasClient.syncProjectToCanvas(activeProject, workspaceDir, {
+        cartridge: activeCartridge,
+      });
+      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
+      if (!canvasProjectId) throw new Error('未能定位画布项目');
+      let submitted = 0;
+      for (const asset of pending) {
+        const nodeId = report.project.canvasBinding?.assetNodeMap[asset.id];
+        if (!nodeId) continue;
+        setCanvasGeneratingAssetIds((prev) => new Set([...prev, asset.id]));
+        const res = await yoyoCanvasClient.triggerNodeGeneration(canvasProjectId, nodeId, 'image');
+        if (res.status !== 'failed') submitted += 1;
+      }
+      showToast(`已向画布批量提交 ${submitted} 项资产的生图任务。`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '批量提交生图失败');
+    } finally {
+      setCanvasBusy(false);
+    }
+  };
+
+  const handleSimpleGenerateShotInCanvas = async (shot: Shot, providerId: string) => {
+    if (!storageAdapter.isDesktop()) return;
+    try {
+      let projectForSync = activeProject;
+      if (providerId === 'minimax_h3') {
+        const updated = await handleTranslateH3Prompts([shot.id], false);
+        if (updated) projectForSync = updated;
+      }
+      const st = canvasStatus?.running ? canvasStatus : await yoyoCanvasClient.ensureRunning();
+      setCanvasStatus(st);
+      const report = await yoyoCanvasClient.syncProjectToCanvas(
+        { ...projectForSync, preferredProviderId: providerId },
+        workspaceDir,
+        { providerId, cartridge: activeCartridge, overwriteModifiedPrompts: true }
+      );
+      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      const nodeId = report.project.canvasBinding?.shotNodeMap[shot.id];
+      const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
+      if (!nodeId || !canvasProjectId) throw new Error('未能定位该分镜在画布中的节点');
+      setCanvasGeneratingShotIds((prev) => new Set([...prev, shot.id]));
+      const res = await yoyoCanvasClient.triggerNodeGeneration(
+        canvasProjectId,
+        nodeId,
+        'video',
+        shot.durationSec
+      );
+      if (res.status === 'failed') {
+        setCanvasGeneratingShotIds((prev) => {
+          const next = new Set(prev);
+          next.delete(shot.id);
+          return next;
+        });
+        showToast(res.error || '画布视频生成启动失败');
+      } else {
+        showToast(`已提交 ${shot.code} 视频生成任务到 YoYo 画布。`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '提交视频生成失败');
+    }
+  };
+
+  const handleSimpleBatchGenerateShotsInCanvas = async (providerId: string) => {
+    if (!storageAdapter.isDesktop() || !activeEpisode) return;
+    const pending = activeEpisode.shots.filter(
+      (sh) => !getActiveShotVideoTake(activeEpisode, sh)?.videoUrl
+    );
+    if (pending.length === 0) {
+      showToast('当前分集全部镜头均已有出片视频。');
+      return;
+    }
+    setCanvasBusy(true);
+    try {
+      let projectForSync = activeProject;
+      if (providerId === 'minimax_h3') {
+        const updated = await handleTranslateH3Prompts(pending.map((sh) => sh.id), false);
+        if (updated) projectForSync = updated;
+      }
+      const st = canvasStatus?.running ? canvasStatus : await yoyoCanvasClient.ensureRunning();
+      setCanvasStatus(st);
+      const report = await yoyoCanvasClient.syncProjectToCanvas(
+        { ...projectForSync, preferredProviderId: providerId },
+        workspaceDir,
+        { providerId, cartridge: activeCartridge, overwriteModifiedPrompts: true }
+      );
+      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
+      if (!canvasProjectId) throw new Error('未能定位画布项目');
+      let submitted = 0;
+      for (const shot of pending) {
+        const nodeId = report.project.canvasBinding?.shotNodeMap[shot.id];
+        if (!nodeId) continue;
+        setCanvasGeneratingShotIds((prev) => new Set([...prev, shot.id]));
+        const res = await yoyoCanvasClient.triggerNodeGeneration(
+          canvasProjectId,
+          nodeId,
+          'video',
+          shot.durationSec
+        );
+        if (res.status !== 'failed') submitted += 1;
+      }
+      showToast(`已向画布批量提交 ${submitted} 个镜头的视频生成任务。`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '批量提交视频生成失败');
+    } finally {
+      setCanvasBusy(false);
+    }
+  };
+
+  const handleTranslateH3Prompts = async (
+    shotIds?: string[],
+    force = false,
+    silent = true
+  ): Promise<Project | null> => {
+    if (!activeEpisode || translatingH3) return null;
+    const candidates = activeEpisode.shots.filter((sh) => {
+      if (shotIds && shotIds.length > 0 && !shotIds.includes(sh.id)) return false;
+      const pv =
+        sh.promptVersions.find((v) => v.version === sh.activePromptVersion) ??
+        sh.promptVersions[sh.promptVersions.length - 1];
+      if (!pv) return false;
+      if (force) return true;
+      const cached = pv.providerPromptsEn?.minimax_h3;
+      return !cached?.prompt?.trim() || cached.sourceHash !== pv.sourceHash;
+    });
+    if (candidates.length === 0) {
+      return null;
+    }
+    setTranslatingH3(true);
+    try {
+      const { model, translations } = await translateShotsToMinimaxH3En({
+        project: activeProject,
+        episode: activeEpisode,
+        shots: candidates,
+        cartridge: activeCartridge,
+        aiConfig: aiModelConfig,
+      });
+      const count = Object.keys(translations).length;
+      if (count === 0) {
+        if (!silent) showToast('未获取到有效英文编译结果，请检查模型配置后重试。');
+        return null;
+      }
+      const applyTranslations = (p: Project): Project => ({
+        ...p,
+        episodes: p.episodes.map((ep) =>
+          ep.id === activeEpisode.id
+            ? {
+                ...ep,
+                shots: ep.shots.map((sh) => {
+                  const tr = translations[sh.id];
+                  if (!tr) return sh;
+                  return {
+                    ...sh,
+                    promptVersions: sh.promptVersions.map((pv) =>
+                      pv.version === sh.activePromptVersion
+                        ? {
+                            ...pv,
+                            providerPromptsEn: {
+                              ...(pv.providerPromptsEn ?? {}),
+                              minimax_h3: tr,
+                            },
+                          }
+                        : pv
+                    ),
+                  };
+                }),
+              }
+            : ep
+        ),
+      });
+      const nextProject = applyTranslations(activeProject);
+      mutateActiveProject(applyTranslations, false);
+      if (!silent) showToast(`已通过 ${model} 将 ${count} 个镜头编译为纯英文 MiniMax H3 Prompt。`);
+      return nextProject;
+    } catch (err) {
+      if (!silent) showToast(err instanceof Error ? err.message : 'MiniMax H3 纯英文编译失败');
+      return null;
+    } finally {
+      setTranslatingH3(false);
+    }
+  };
+
+  const handleSimpleMergeFinalVideo = async (orderedNodeIds: string[], title: string) => {
+    if (!storageAdapter.isDesktop()) return;
+    setCanvasBusy(true);
+    try {
+      const st = canvasStatus?.running ? canvasStatus : await yoyoCanvasClient.ensureRunning();
+      setCanvasStatus(st);
+      const { project: updatedProj, deliverable } = await yoyoCanvasClient.mergeFinalVideo(
+        activeProject,
+        workspaceDir,
+        orderedNodeIds,
+        title
+      );
+      setProjects((prev) => prev.map((p) => (p.id === updatedProj.id ? updatedProj : p)));
+      showToast(`已合成成片：${deliverable.title}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '合成成片失败');
+    } finally {
+      setCanvasBusy(false);
+    }
+  };
+
+  const handleSimpleOneClick = async (input: SimpleOneClickInput) => {
+    setSimplePipelineBusy(true);
+    setSimplePipelineProgress('正在初始化项目与卡带…');
+    try {
+      const resolved = resolveSimpleStoryInputs(input.synopsis, input.scriptDraft);
+      let workingProj: Project;
+      let workingCartridge: SkillCartridge | null;
+
+      if (input.createNewProject) {
+        const created = handleCreateProject({
+          title: input.title,
+          englishTitle: '',
+          synopsis: resolved.synopsis,
+          cartridgeId: input.cartridgeId,
+          aspectRatio: input.aspectRatio,
+          targetDurationSec: input.targetDurationSec,
+        });
+        workingProj = {
+          ...created,
+          episodes: created.episodes.map((ep, idx) =>
+            idx === 0 ? { ...ep, inputScript: resolved.scriptDraft } : ep
+          ),
+        };
+        setProjects((prev) => prev.map((p) => (p.id === workingProj.id ? workingProj : p)));
+        workingCartridge = resolveProjectCartridge(workingProj, allPouchCartridges);
+      } else {
+        let base = {
+          ...activeProject,
+          title: input.title || activeProject.title,
+          synopsis: resolved.synopsis,
+          targetDurationSec: input.targetDurationSec,
+          aspectRatio: input.aspectRatio,
+          story: { ...activeProject.story, logline: resolved.synopsis, synopsis: resolved.synopsis },
+          episodes: activeProject.episodes.map((ep) =>
+            ep.id === (activeEpisode?.id ?? activeProject.activeEpisodeId)
+              ? { ...ep, inputScript: resolved.scriptDraft }
+              : ep
+          ),
+          updatedAt: new Date().toISOString(),
+        };
+        if (input.cartridgeId && input.cartridgeId !== base.cartridgeId) {
+          const picked =
+            publishedCartridges.find((c) => c.manifest.id === input.cartridgeId) ??
+            getCartridgeById(input.cartridgeId, userPouchCartridges);
+          if (picked) {
+            base = insertOrSwapProjectCartridge(base, picked, '极简模式一键立项选带');
+          }
+        }
+        workingProj = base;
+        workingCartridge = resolveProjectCartridge(workingProj, allPouchCartridges);
+        setProjects((prev) => prev.map((p) => (p.id === workingProj.id ? workingProj : p)));
+      }
+
+      const targetEpId = workingProj.activeEpisodeId || workingProj.episodes[0]?.id || 'EP-01';
+      const workingEp = workingProj.episodes.find((e) => e.id === targetEpId) ?? workingProj.episodes[0];
+
+      // Step A: AI Prep (extract constitution, character profiles, draft assets)
+      setSimplePipelineProgress('第 1/2 步：AI 正在解析剧情、提取角色与场景资产…');
+      const prepProposal = await requestAIPrepProposal({
+        project: workingProj,
+        cartridge: workingCartridge,
+        synopsisOverride: composePrepInput(resolved.synopsis, resolved.scriptDraft),
+        aiConfig: aiModelConfig,
+      });
+
+      const now = new Date().toISOString();
+      const addedAssets = materializeAssetsFromPrepDraft(
+        workingProj,
+        prepProposal.assetsDraft,
+        now,
+        prepProposal.characterProfiles
+      );
+
+      const mergedProfiles: CharacterProfile[] = [...workingProj.characterProfiles];
+      const existingProf = new Set(mergedProfiles.map((pr) => pr.name.trim().toLowerCase()));
+      prepProposal.characterProfiles.forEach((draft, idx) => {
+        if (existingProf.has(draft.name.trim().toLowerCase())) return;
+        existingProf.add(draft.name.trim().toLowerCase());
+        mergedProfiles.push({
+          id: `prof-${Date.now().toString(36)}-${idx}`,
+          name: draft.name,
+          roleSummary: draft.roleInStory,
+          motivationFromScript: draft.motivation,
+          visualAnchorFromScript: draft.visualAnchor,
+          sourceQuote: draft.sourceQuote,
+          ...(draft.want ? { want: draft.want } : {}),
+          ...(draft.need ? { need: draft.need } : {}),
+          ...(draft.arc ? { arc: draft.arc } : {}),
+          ...(draft.contradiction ? { contradiction: draft.contradiction } : {}),
+        });
+      });
+
+      const vcDraft = prepProposal.visualConstitutionDraft;
+      workingProj = {
+        ...workingProj,
+        visualConstitution:
+          vcDraft && !workingProj.visualConstitution.locked
+            ? {
+                ...workingProj.visualConstitution,
+                coreTheme: vcDraft.coreTheme || workingProj.visualConstitution.coreTheme,
+                toneAndPacing: vcDraft.toneAndPacing || workingProj.visualConstitution.toneAndPacing,
+                visualGrammar: vcDraft.visualGrammar || workingProj.visualConstitution.visualGrammar,
+                colorScript: vcDraft.colorScript || workingProj.visualConstitution.colorScript,
+                lightingRules: vcDraft.lightingRules || workingProj.visualConstitution.lightingRules,
+                cameraRules: vcDraft.cameraRules || workingProj.visualConstitution.cameraRules,
+                continuityRules:
+                  vcDraft.continuityRules || workingProj.visualConstitution.continuityRules,
+              }
+            : workingProj.visualConstitution,
+        characterProfiles: mergedProfiles,
+        assets: [...workingProj.assets, ...addedAssets],
+        updatedAt: now,
+      };
+      setProjects((prev) => prev.map((p) => (p.id === workingProj.id ? workingProj : p)));
+
+      // Step B: AI Scene Breakdown
+      if (workingEp) {
+        setSimplePipelineProgress('第 2/2 步：AI 正在按剧情拆解物理场次…');
+        const sceneProposal = await requestAISceneBreakdown({
+          project: workingProj,
+          episode: workingEp,
+          cartridge: workingCartridge,
+          aiConfig: aiModelConfig,
+        });
+        const builtScenes: Scene[] = sceneProposal.scenes.map((draft, idx) => ({
+          id: `SC-${String(idx + 1).padStart(2, '0')}`,
+          order: idx + 1,
+          title: draft.title,
+          locationAssetId: draft.locationAssetId,
+          intExt: draft.intExt,
+          timeOfDay: draft.timeOfDay,
+          weather: draft.weather,
+          lightingNote: draft.lightingNote,
+          dramaticGoal: draft.dramaticGoal,
+          spatialLayout: draft.spatialLayout,
+          scriptSegment: draft.scriptSegment,
+          referencedAssetIds: draft.referencedAssetIds,
+        }));
+        workingProj = {
+          ...workingProj,
+          episodes: workingProj.episodes.map((ep) =>
+            ep.id === workingEp.id
+              ? {
+                  ...ep,
+                  scenes: builtScenes,
+                  castAssetIds: Array.from(
+                    new Set([...ep.castAssetIds, ...sceneProposal.recommendedCastAssetIds])
+                  ),
+                }
+              : ep
+          ),
+          updatedAt: new Date().toISOString(),
+        };
+        workingProj.qaIssues = runGovernanceQA(workingProj, workingCartridge);
+        setProjects((prev) => prev.map((p) => (p.id === workingProj.id ? workingProj : p)));
+        showToast(
+          `已完成极简立项：提取 ${addedAssets.length} 项资产、拆出 ${builtScenes.length} 个场次。`
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '一键立项与拆场失败，请检查模型配置。');
+    } finally {
+      setSimplePipelineBusy(false);
+      setSimplePipelineProgress('');
+    }
+  };
+
+  const handleSimpleRegenerateScenes = async () => {
+    if (!activeEpisode) return;
+    setSimplePipelineBusy(true);
+    setSimplePipelineProgress('AI 正在重新拆解本集场次…');
+    try {
+      const proposal = await requestAISceneBreakdown({
+        project: activeProject,
+        episode: activeEpisode,
+        cartridge: activeCartridge,
+        aiConfig: aiModelConfig,
+      });
+      handleApplyAIScenes(activeEpisode.id, proposal, 'replace', true, true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '重新拆场失败');
+    } finally {
+      setSimplePipelineBusy(false);
+      setSimplePipelineProgress('');
+    }
+  };
+
+  const handleSimpleRunPrepAssets = async () => {
+    setSimplePipelineBusy(true);
+    setSimplePipelineProgress('AI 正在解析并补充角色与场景资产…');
+    try {
+      const proposal = await requestAIPrepProposal({
+        project: activeProject,
+        cartridge: activeCartridge,
+        synopsisOverride: composePrepInput(activeProject.synopsis, activeEpisode?.inputScript),
+        aiConfig: aiModelConfig,
+      });
+      handleApplyAIPrep(proposal, {
+        applyRouting: !activeProject.selectedToneLocked,
+        applyConstitution: !activeProject.visualConstitution.locked,
+        applyProfiles: true,
+        applyAssets: true,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '提取角色与资产失败');
+    } finally {
+      setSimplePipelineBusy(false);
+      setSimplePipelineProgress('');
+    }
+  };
+
+  const handleSimpleGenerateShots = async (regenerateAll = false) => {
+    if (!activeEpisode || activeEpisode.scenes.length === 0) {
+      showToast('请先完成第 1 步拆场，再生成分镜。');
+      return;
+    }
+    const targetScenes = (
+      regenerateAll
+        ? activeEpisode.scenes
+        : activeEpisode.scenes.filter(
+            (sc) => !activeEpisode.shots.some((sh) => sh.sceneId === sc.id)
+          )
+    ).slice(0, 12);
+
+    if (targetScenes.length === 0) {
+      showToast('当前分集全部场次均已有分镜。');
+      return;
+    }
+
+    setSimplePipelineBusy(true);
+    try {
+      const { summary } = await runEpisodeStoryboardBatch({
+        project: activeProject,
+        episodeId: activeEpisode.id,
+        cartridge: activeCartridge,
+        aiConfig: aiModelConfig,
+        targetShotCount: 4,
+        regenerateAll,
+        onProgress: (index, total, sc) => {
+          setSimplePipelineProgress(
+            `正在为第 ${index}/${total} 场「${sc.title}」生成分镜并编译 Prompt…`
+          );
+        },
+        onSceneSettled: (updated) => {
+          const withQa = {
+            ...updated,
+            qaIssues: runGovernanceQA(updated, activeCartridge),
+          };
+          setProjects((prev) => prev.map((p) => (p.id === withQa.id ? withQa : p)));
+        },
+      });
+      const totalShots = summary.succeededScenes.reduce((sum, s) => sum + s.shotCount, 0);
+      if (summary.failedScenes.length > 0) {
+        showToast(
+          `完成 ${summary.succeededScenes.length} 场（${totalShots} 镜），${summary.failedScenes.length} 场失败已保留断点，可直接续跑。`
+        );
+      } else {
+        showToast(`已生成并编译 ${totalShots} 个分镜 Prompt。`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '生成分镜失败（已完成场次已保留）');
+    } finally {
+      setSimplePipelineBusy(false);
+      setSimplePipelineProgress('');
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#F7F8FA] text-zinc-900 flex">
-      <Sidebar
-        activeView={activeView}
-        onSelectView={setActiveView}
-        activeProject={activeProject}
-        activeCartridge={activeCartridge}
-        onSwitchEpisode={(epId) => {
-          mutateActiveProject((p) => ({ ...p, activeEpisodeId: epId }));
-          setSelectedShotId('');
-        }}
-        openQACount={openQACount}
-        pendingMemoryCount={pendingMemoryCount}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-      />
+      {studioMode === 'pro' && (
+        <Sidebar
+          activeView={activeView}
+          onSelectView={setActiveView}
+          activeProject={activeProject}
+          activeCartridge={activeCartridge}
+          onSwitchEpisode={(epId) => {
+            mutateActiveProject((p) => ({ ...p, activeEpisodeId: epId }));
+            setSelectedShotId('');
+          }}
+          openQACount={openQACount}
+          pendingMemoryCount={pendingMemoryCount}
+          mobileOpen={mobileMenuOpen}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+        />
+      )}
 
       <div className="flex-1 min-w-0 flex flex-col">
         <TopBar
           activeView={activeView}
+          projects={projects}
           activeProject={activeProject}
           activeEpisode={activeEpisode}
           activeCartridge={activeCartridge}
+          studioMode={studioMode}
+          onSelectProject={(id) => {
+            setActiveProjectId(id);
+            setSelectedShotId('');
+          }}
+          onToggleStudioMode={() => {
+            setCanvasOpen(false);
+            setStudioMode((m) => {
+              const next = m === 'simple' ? 'pro' : 'simple';
+              if (next === 'simple' && activeView === 'settings') {
+                setActiveView('prep');
+              }
+              return next;
+            });
+          }}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenNewProject={() => setNewProjectOpen(true)}
           onRunQA={() => {
@@ -1662,6 +2580,54 @@ export default function App() {
           onExportFullProject={handleExportFullProject}
           onRunQuickSkill={viewExpertId ? () => handleRunExpert(viewExpertId) : undefined}
           isSkillRunning={isSkillRunning}
+          onOpenCanvas={
+            storageAdapter.isDesktop()
+              ? async () => {
+                  if (canvasOpen) {
+                    setCanvasOpen(false);
+                    if (activeProject.canvasBinding?.canvasProjectId && canvasStatus?.running) {
+                      try {
+                        await pullAndSyncCanvas(activeProject);
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    return;
+                  }
+                  setCanvasBusy(true);
+                  try {
+                    const st = canvasStatus?.running
+                      ? canvasStatus
+                      : await yoyoCanvasClient.ensureRunning();
+                    setCanvasStatus(st);
+                    if (!activeProject.canvasBinding?.canvasProjectId) {
+                      const report = await yoyoCanvasClient.syncProjectToCanvas(
+                        activeProject,
+                        workspaceDir,
+                        { cartridge: activeCartridge }
+                      );
+                      setProjects((prev) =>
+                        prev.map((p) => (p.id === report.project.id ? report.project : p))
+                      );
+                    }
+                    setCanvasOpen(true);
+                  } catch (err) {
+                    showToast(
+                      typeof err === 'string'
+                        ? err
+                        : err instanceof Error
+                          ? err.message
+                          : '无法启动 YoYo 画布'
+                    );
+                  } finally {
+                    setCanvasBusy(false);
+                  }
+                }
+              : undefined
+          }
+          canvasRunning={Boolean(canvasStatus?.running)}
+          canvasOpen={canvasOpen}
+          canvasBusy={canvasBusy}
         />
 
         {toast && (
@@ -1671,7 +2637,99 @@ export default function App() {
         )}
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
-          {activeView === 'projects' && (
+          {studioMode === 'simple' && activeView !== 'settings' && (
+            <SimpleStudioView
+              key={`${activeProject.id}-${activeEpisode?.id ?? ''}`}
+              project={activeProject}
+              episode={activeEpisode}
+              activeCartridge={activeCartridge}
+              publishedCartridges={publishedCartridges}
+              pipelineBusy={simplePipelineBusy}
+              pipelineProgress={simplePipelineProgress}
+              canvasBusy={canvasBusy}
+              generatingAssetIds={generatingAssetIds}
+              generatingShotIds={generatingShotIds}
+              canvasCandidates={canvasCandidates}
+              onAdoptAssetCandidate={(assetId, cand) => void handleAdoptAssetCandidate(assetId, cand)}
+              onSwitchEpisode={(epId) => {
+                mutateActiveProject((p) => ({ ...p, activeEpisodeId: epId }));
+                setSelectedShotId('');
+              }}
+              onInsertOrSwapCartridge={handleInsertOrSwapCartridge}
+              onRunOneClick={(input) => void handleSimpleOneClick(input)}
+              onRegenerateScenes={() => void handleSimpleRegenerateScenes()}
+              onRunPrepAssets={() => void handleSimpleRunPrepAssets()}
+              onGenerateShotsPipeline={(regen) => void handleSimpleGenerateShots(regen)}
+              onUpdateProject={(updater, runQA) => mutateActiveProject(updater, runQA)}
+              onSyncToCanvas={
+                storageAdapter.isDesktop() ? () => void handleSimpleSyncToCanvas() : undefined
+              }
+              onGenerateAssetInCanvas={
+                storageAdapter.isDesktop()
+                  ? (asset) => void handleSimpleGenerateAssetInCanvas(asset)
+                  : undefined
+              }
+              onBatchGenerateAssetsInCanvas={
+                storageAdapter.isDesktop()
+                  ? () => void handleSimpleBatchGenerateAssetsInCanvas()
+                  : undefined
+              }
+              onGenerateShotInCanvas={
+                storageAdapter.isDesktop()
+                  ? (shot, providerId) => void handleSimpleGenerateShotInCanvas(shot, providerId)
+                  : undefined
+              }
+              onBatchGenerateShotsInCanvas={
+                storageAdapter.isDesktop()
+                  ? (providerId) => void handleSimpleBatchGenerateShotsInCanvas(providerId)
+                  : undefined
+              }
+              onSelectShotTake={(shotId, nodeId) => {
+                if (!activeEpisode) return;
+                mutateActiveProject((p) => ({
+                  ...p,
+                  episodes: p.episodes.map((ep) =>
+                    ep.id === activeEpisode.id
+                      ? {
+                          ...ep,
+                          shots: ep.shots.map((sh) =>
+                            sh.id === shotId ? { ...sh, selectedTakeNodeId: nodeId } : sh
+                          ),
+                        }
+                      : ep
+                  ),
+                }));
+              }}
+              onMergeFinalVideo={
+                storageAdapter.isDesktop()
+                  ? (orderedNodeIds, title) =>
+                      void handleSimpleMergeFinalVideo(orderedNodeIds, title)
+                  : undefined
+              }
+              onOpenSettings={() => setActiveView('settings')}
+              onSwitchToPro={() => {
+                setStudioMode('pro');
+                setActiveView('prep');
+              }}
+              onExportMarkdown={handleExportMarkdown}
+              onTranslateH3Prompts={(shotIds, force) => void handleTranslateH3Prompts(shotIds, force, true)}
+              onNotify={showToast}
+            />
+          )}
+
+          {studioMode === 'simple' && activeView === 'settings' && (
+            <div className="mb-4">
+              <button
+                type="button"
+                onClick={() => setActiveView('prep')}
+                className="text-xs font-medium text-[#C2410C] hover:underline"
+              >
+                ← 返回极简创作工作台
+              </button>
+            </div>
+          )}
+
+          {studioMode === 'pro' && activeView === 'projects' && (
             <ProjectsWorkspace
               projects={projects}
               pouchCartridges={allPouchCartridges}
@@ -1690,7 +2748,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'prep' && (
+          {studioMode === 'pro' && activeView === 'prep' && (
             <PrepGateWorkspace
               project={activeProject}
               cartridge={activeCartridge}
@@ -1771,7 +2829,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'assets' && (
+          {studioMode === 'pro' && activeView === 'assets' && (
             <AssetCenter
               project={activeProject}
               onCreateAsset={(asset: Asset) =>
@@ -1792,6 +2850,14 @@ export default function App() {
               }
               onLockAsset={handleLockAsset}
               onUnfreezeAsset={handleUnfreezeItem}
+              onGenerateAssetImage={
+                storageAdapter.isDesktop()
+                  ? (asset) => void handleSimpleGenerateAssetInCanvas(asset)
+                  : undefined
+              }
+              generatingAssetIds={generatingAssetIds}
+              canvasCandidates={canvasCandidates}
+              onAdoptAssetCandidate={(assetId, cand) => void handleAdoptAssetCandidate(assetId, cand)}
               onDeleteAsset={(assetId) =>
                 mutateActiveProject(
                   (p) => ({ ...p, assets: p.assets.filter((a) => a.id !== assetId) }),
@@ -1801,7 +2867,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'memory' && (
+          {studioMode === 'pro' && activeView === 'memory' && (
             <MemoryLedgerWorkspace
               project={activeProject}
               onCommitProposal={handleCommitMemoryProposal}
@@ -1810,7 +2876,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'episodes' && activeEpisode && (
+          {studioMode === 'pro' && activeView === 'episodes' && activeEpisode && (
             <EpisodeScenesWorkspace
               project={activeProject}
               episode={activeEpisode}
@@ -1897,7 +2963,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'storyboard' && activeEpisode && (
+          {studioMode === 'pro' && activeView === 'storyboard' && activeEpisode && (
             <StoryboardShotsWorkspace
               project={activeProject}
               episode={activeEpisode}
@@ -1952,10 +3018,57 @@ export default function App() {
               isAIShotsRunning={isAIShotsRunning}
               aiShotsError={aiShotsError}
               onApplyAIShots={handleApplyAIShots}
+              onGenerateShotMedia={
+                storageAdapter.isDesktop()
+                  ? async (shot, kind) => {
+                      try {
+                        const st = canvasStatus?.running
+                          ? canvasStatus
+                          : await yoyoCanvasClient.ensureRunning();
+                        setCanvasStatus(st);
+                        const report = await yoyoCanvasClient.syncProjectToCanvas(
+                          activeProject,
+                          workspaceDir,
+                          { cartridge: activeCartridge }
+                        );
+                        setProjects((prev) =>
+                          prev.map((p) => (p.id === report.project.id ? report.project : p))
+                        );
+                        const nodeId = report.project.canvasBinding?.shotNodeMap[shot.id];
+                        const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
+                        if (!nodeId || !canvasProjectId) {
+                          throw new Error('未能定位该分镜在画布中的节点');
+                        }
+                        setCanvasGeneratingShotIds((prev) => new Set([...prev, shot.id]));
+                        const res = await yoyoCanvasClient.triggerNodeGeneration(
+                          canvasProjectId,
+                          nodeId,
+                          kind,
+                          kind === 'video' ? shot.durationSec : undefined
+                        );
+                        if (res.status === 'failed') {
+                          setCanvasGeneratingShotIds((prev) => {
+                            const next = new Set(prev);
+                            next.delete(shot.id);
+                            return next;
+                          });
+                          showToast(res.error || '画布生成启动失败');
+                        } else {
+                          showToast(
+                            `已提交 ${shot.code} ${kind === 'video' ? '视频' : '首帧'}到 YoYo 画布生成（将自动同步回主控台）`
+                          );
+                        }
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : '提交生成任务失败');
+                      }
+                    }
+                  : undefined
+              }
+              generatingShotIds={generatingShotIds}
             />
           )}
 
-          {activeView === 'prompts' && activeEpisode && (
+          {studioMode === 'pro' && activeView === 'prompts' && activeEpisode && (
             <PromptWorkspace
               project={activeProject}
               episode={activeEpisode}
@@ -2005,10 +3118,94 @@ export default function App() {
               }
               onRunMockJob={handleRunMockJob}
               onExportMarkdown={handleExportMarkdown}
+              onTranslateH3Prompts={(shotIds, force) => void handleTranslateH3Prompts(shotIds, force, true)}
+              onChangeProviderId={(nextProviderId) =>
+                mutateActiveProject((p) => ({ ...p, preferredProviderId: nextProviderId }), false)
+              }
+              onGenerateShotMedia={
+                storageAdapter.isDesktop()
+                  ? async (shot, kind, providerId) => {
+                      try {
+                        const st = canvasStatus?.running
+                          ? canvasStatus
+                          : await yoyoCanvasClient.ensureRunning();
+                        setCanvasStatus(st);
+                        const report = await yoyoCanvasClient.syncProjectToCanvas(
+                          { ...activeProject, preferredProviderId: providerId },
+                          workspaceDir,
+                          {
+                            providerId,
+                            cartridge: activeCartridge,
+                            overwriteModifiedPrompts: true,
+                          }
+                        );
+                        setProjects((prev) =>
+                          prev.map((p) => (p.id === report.project.id ? report.project : p))
+                        );
+                        const nodeId = report.project.canvasBinding?.shotNodeMap[shot.id];
+                        const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
+                        if (!nodeId || !canvasProjectId) {
+                          throw new Error('未能定位该分镜在画布中的节点');
+                        }
+                        setCanvasGeneratingShotIds((prev) => new Set([...prev, shot.id]));
+                        const res = await yoyoCanvasClient.triggerNodeGeneration(
+                          canvasProjectId,
+                          nodeId,
+                          kind,
+                          kind === 'video' ? shot.durationSec : undefined
+                        );
+                        if (res.status === 'failed') {
+                          setCanvasGeneratingShotIds((prev) => {
+                            const next = new Set(prev);
+                            next.delete(shot.id);
+                            return next;
+                          });
+                          showToast(res.error || '画布生成启动失败');
+                        } else {
+                          showToast(
+                            `已用「${providerId}」适配词提交 ${shot.code} ${kind === 'video' ? '视频' : '首帧'}生成`
+                          );
+                        }
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : '提交生成任务失败');
+                      }
+                    }
+                  : undefined
+              }
+              generatingShotIds={generatingShotIds}
+              onMergeFinalVideo={
+                storageAdapter.isDesktop()
+                  ? async (orderedNodeIds, title) => {
+                      setCanvasBusy(true);
+                      try {
+                        const st = canvasStatus?.running
+                          ? canvasStatus
+                          : await yoyoCanvasClient.ensureRunning();
+                        setCanvasStatus(st);
+                        const { project: updatedProj, deliverable } =
+                          await yoyoCanvasClient.mergeFinalVideo(
+                            activeProject,
+                            workspaceDir,
+                            orderedNodeIds,
+                            title
+                          );
+                        setProjects((prev) =>
+                          prev.map((p) => (p.id === updatedProj.id ? updatedProj : p))
+                        );
+                        showToast(`已合成粗剪成片：${deliverable.title}`);
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : '合成全片失败');
+                      } finally {
+                        setCanvasBusy(false);
+                      }
+                    }
+                  : undefined
+              }
+              isMergingVideo={canvasBusy}
             />
           )}
 
-          {activeView === 'qa' && (
+          {studioMode === 'pro' && activeView === 'qa' && (
             <QACenter
               project={activeProject}
               episode={activeEpisode}
@@ -2036,7 +3233,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'workshop' && (
+          {studioMode === 'pro' && activeView === 'workshop' && (
             <CartridgeWorkshopWorkspace
               officialCartridges={OFFICIAL_CARTRIDGES}
               userCartridges={userPouchCartridges}
@@ -2050,7 +3247,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'guide' && (
+          {studioMode === 'pro' && activeView === 'guide' && (
             <UserGuideWorkspace
               onNavigate={setActiveView}
               onOpenNewProject={() => setNewProjectOpen(true)}
@@ -2066,6 +3263,22 @@ export default function App() {
               redlineTamperNotices={redlineTamperDetected}
               aiModelConfig={aiModelConfig}
               onChangeAIModelConfig={setAiModelConfig}
+              workspaceDir={workspaceDir}
+              llmStore={llmStore}
+              agyStatus={agyStatus}
+              onChangeWorkspaceDir={async (dir, migrate) => {
+                const nextDir = await storageAdapter.setWorkspaceDir(dir, migrate);
+                setWorkspaceDir(nextDir);
+                showToast(`本地工作区已切换至：${nextDir}`);
+              }}
+              onSaveLlmStore={async (nextStore) => {
+                const saved = await saveLlmStore(nextStore);
+                setLlmStore(saved);
+              }}
+              onRefreshAgyStatus={async () => {
+                const st = await probeAgyStatus();
+                setAgyStatus(st);
+              }}
               onNavigate={setActiveView}
               onUpdateExpertMethod={(expertId, method, enabled) => {
                 if (!activeCartridge) return;
@@ -2121,6 +3334,31 @@ export default function App() {
           onApply={handleApplyProposal}
         />
       )}
+
+      {/* Top-down pull-down Infinite Canvas Drawer */}
+      <AnimatePresence>
+        {canvasOpen && canvasStatus?.url && (
+          <motion.div
+            key="yoyo-canvas-drawer"
+            initial={{ y: '-100%', opacity: 0.96 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: '-100%', opacity: 0.96 }}
+            transition={{ type: 'spring', stiffness: 320, damping: 32 }}
+            className="fixed top-14 inset-x-0 bottom-0 z-20 bg-white border-t border-[#E2E8F0] shadow-2xl"
+          >
+            <iframe
+              ref={canvasIframeRef}
+              title="YoYo无限画布"
+              src={`${canvasStatus.url}/?embed=1${
+                activeProject.canvasBinding?.canvasProjectId
+                  ? `&project=${encodeURIComponent(activeProject.canvasBinding.canvasProjectId)}`
+                  : ''
+              }`}
+              className="w-full h-full border-0"
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

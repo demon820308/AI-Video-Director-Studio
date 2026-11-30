@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { CheckCircle2, Copy, Plus, RefreshCw, Trash2, Upload, AlertTriangle, Layers, Play } from 'lucide-react';
 import type {
   BridgeStatus,
+  ComfyStatus,
+  ComfyWorkflowProfile,
   GeminiWebStatus,
   MediaConfig,
   MediaEngineId,
@@ -10,6 +12,7 @@ import type { AgyStatus } from '../lib/llmClient';
 import { DEFAULT_MEDIA_CONFIG, mediaClient } from '../lib/mediaClient';
 import { storageAdapter } from '../lib/storageAdapter';
 import { yoyoCanvasClient, type CanvasConfig, type CanvasStatus } from '../lib/yoyoCanvasClient';
+import { ComfyWorkflowSection } from './ComfyWorkflowSection';
 
 interface MediaSettingsPanelProps {
   agyStatus?: AgyStatus | null;
@@ -33,21 +36,27 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
   });
   const [canvasStatus, setCanvasStatus] = useState<CanvasStatus | null>(null);
   const [canvasBusy, setCanvasBusy] = useState(false);
+  const [comfyStatus, setComfyStatus] = useState<ComfyStatus | null>(null);
+  const [comfyWorkflows, setComfyWorkflows] = useState<ComfyWorkflowProfile[]>([]);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const loadAll = async (refreshGemini = false) => {
     if (!isDesktop) return;
     try {
-      const [cfg, br, cCfg, cSt] = await Promise.all([
+      const [cfg, br, cCfg, cSt, cmfSt, cmfWfs] = await Promise.all([
         mediaClient.getConfig(),
         mediaClient.getBridgeStatus(),
         yoyoCanvasClient.getConfig(),
         yoyoCanvasClient.getStatus(),
+        mediaClient.getComfyuiStatus().catch(() => null),
+        mediaClient.listComfyuiWorkflows().catch(() => []),
       ]);
       setConfig(cfg);
       setBridge(br);
       setCanvasConfig(cCfg);
       setCanvasStatus(cSt);
+      setComfyStatus(cmfSt);
+      setComfyWorkflows(cmfWfs);
       onConfigChanged?.(cfg);
       mediaClient
         .getGeminiWebStatus(refreshGemini)
@@ -257,6 +266,66 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
           </button>
         </div>
 
+        {/* Quick Cloud vs Local Switch */}
+        <div className="flex flex-wrap items-center gap-3 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] px-3 py-2 text-xs">
+          <span className="font-medium text-[#334155]">一键切换生成模式：</span>
+          <div className="inline-flex rounded-md border border-[#DCE1E8] bg-white p-0.5">
+            <button
+              type="button"
+              onClick={() =>
+                void handleSaveConfig({
+                  ...config,
+                  defaultImageEngine: config.defaultImageEngine === 'comfyui' ? 'muse' : config.defaultImageEngine,
+                })
+              }
+              className={`px-2.5 py-1 rounded ${
+                config.defaultImageEngine !== 'comfyui'
+                  ? 'bg-[#18181B] text-white'
+                  : 'text-[#475569] hover:bg-slate-100'
+              }`}
+            >
+              生图：云端 ({config.defaultImageEngine === 'comfyui' ? 'muse' : config.defaultImageEngine})
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void handleSaveConfig({ ...config, defaultImageEngine: 'comfyui' })
+              }
+              className={`px-2.5 py-1 rounded ${
+                config.defaultImageEngine === 'comfyui'
+                  ? 'bg-[#18181B] text-white'
+                  : 'text-[#475569] hover:bg-slate-100'
+              }`}
+            >
+              生图：本地 ComfyUI
+            </button>
+          </div>
+          <div className="inline-flex rounded-md border border-[#DCE1E8] bg-white p-0.5">
+            <button
+              type="button"
+              onClick={() => void handleSaveConfig({ ...config, defaultVideoEngine: 'muse' })}
+              className={`px-2.5 py-1 rounded ${
+                config.defaultVideoEngine !== 'comfyui'
+                  ? 'bg-[#18181B] text-white'
+                  : 'text-[#475569] hover:bg-slate-100'
+              }`}
+            >
+              视频：云端 (muse)
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSaveConfig({ ...config, defaultVideoEngine: 'comfyui' })}
+              className={`px-2.5 py-1 rounded ${
+                config.defaultVideoEngine === 'comfyui'
+                  ? 'bg-[#18181B] text-white'
+                  : 'text-[#475569] hover:bg-slate-100'
+              }`}
+            >
+              视频：本地 ComfyUI
+            </button>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div>
             <label className="block text-xs font-medium text-[#475569] mb-1">默认生图引擎</label>
@@ -273,6 +342,7 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
               <option value="muse">Muse 云端桥（支持文生图 / 参考图）</option>
               <option value="gemini-web">Gemini 网页无头版（Chrome / Edge）</option>
               <option value="agy">Antigravity CLI（Nano Banana）</option>
+              <option value="comfyui">本地 ComfyUI（自定义工作流）</option>
             </select>
           </div>
 
@@ -280,12 +350,16 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
             <label className="block text-xs font-medium text-[#475569] mb-1">默认生视频引擎</label>
             <select
               value={config.defaultVideoEngine}
-              onChange={() =>
-                void handleSaveConfig({ ...config, defaultVideoEngine: 'muse' })
+              onChange={(e) =>
+                void handleSaveConfig({
+                  ...config,
+                  defaultVideoEngine: e.target.value as 'muse' | 'comfyui',
+                })
               }
               className="w-full px-3 py-2 text-xs rounded-md border border-[#DCE1E8] bg-white"
             >
               <option value="muse">Muse 云端桥（支持参考图 / 首帧生视频）</option>
+              <option value="comfyui">本地 ComfyUI（自定义视频工作流）</option>
             </select>
           </div>
 
@@ -302,6 +376,15 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
           </div>
         </div>
       </div>
+
+      <ComfyWorkflowSection
+        config={config}
+        comfyStatus={comfyStatus}
+        workflows={comfyWorkflows}
+        onSaveConfig={handleSaveConfig}
+        onRefresh={() => loadAll(false)}
+        onFeedback={setFeedback}
+      />
 
       {/* Muse Cloud Bridge */}
       <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-4">

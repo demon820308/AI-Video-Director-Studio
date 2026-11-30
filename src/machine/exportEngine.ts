@@ -141,7 +141,9 @@ export function exportProductionPackageMarkdown(
         : `待审片（Take #${latestTake.takeNumber}）`;
 
       lines.push(`#### ${shot.code} · ${shot.title}（${shot.shotScale} · ${shot.durationSec}s · ${shot.cameraMovement}）`);
-      lines.push(`- **所属场景 / 叙事组**：${shot.sceneId} / ${shot.narrativeGroupId}`);
+      lines.push(
+        `- **所属场景 / 叙事组**：${shot.sceneId} / ${shot.narrativeGroupId}${shot.narrativeGroupType ? `（${shot.narrativeGroupType}）` : ''}`
+      );
       lines.push(`- **轴线与视线**：${shot.axisSide} · ${shot.eyelineDirection}`);
       lines.push(`- **出入点与剪辑衔接**：入点「${shot.inPoint}」 → 出点「${shot.outPoint}」 · ${shot.editTransition}`);
       lines.push(`- **毛片审片状态**：${dailiesLabel}`);

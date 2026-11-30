@@ -171,8 +171,73 @@ async function dispatchLocalImageGeneration(
   node: NodeRow,
   prompt: string,
   refs: GenResource[],
-  provider: "agy" | "gemini-web",
+  provider: "agy" | "gemini-web" | "comfyui",
 ): Promise<GenDispatch> {
+  if (provider === "comfyui") {
+    const comfy = ctx.localComfyui;
+    if (!comfy || !(await comfy.isReady())) {
+      const message = "ComfyUI 未运行或未配置工作流，请先在顶部「ComfyUI」完成配置";
+      await markFailed(db, node.id, message);
+      return { status: "failed", error: message };
+    }
+    const missing = refs.filter((r) => !r.filePath);
+    if (missing.length > 0) {
+      const message = `有 ${missing.length} 张参考图还没同步进项目目录，暂时无法带参考生成`;
+      await markFailed(db, node.id, message);
+      return { status: "failed", error: message };
+    }
+    const project = await getProjectRow(db, node.projectId);
+    const outputDir = project
+      ? expandHome(project.workspaceDir)
+      : expandHome("~/workspace/yoyo-canvas-projects");
+    const ratio = normalizeImageRatio(node.genRatio);
+    const refFilePaths = refs.map((r) => expandHome(r.filePath!));
+    const capability = refFilePaths.length > 0 ? "i2i" : "t2i";
+    const title = node.title ? `${node.title} · ComfyUI` : "ComfyUI 生图";
+    let taskId = "";
+    taskId = comfy.startTask(async ({ signal, taskId: assignedTaskId }) => {
+      try {
+        const produced = await comfy.generate({
+          capability,
+          taskId: assignedTaskId,
+          prompt,
+          ratio,
+          refFilePaths,
+          outputDir,
+          fileNameBase: `cf-${node.id.slice(0, 8)}`,
+          signal,
+        });
+        if (signal.aborted) return;
+        const current = await getNodeRow(db, node.id);
+        if (!current || (current.genStatus !== "working" && current.genStatus !== "queued") || current.genTaskId !== taskId) {
+          return;
+        }
+        const { deliverGeneratedFile } = await import("./generation");
+        await deliverGeneratedFile(ctx, db, { nodeId: node.id, filePath: produced.filePath, title, prompt }, "image");
+      } catch (err) {
+        if (signal.aborted) return;
+        const current = await getNodeRow(db, node.id);
+        if (!current || (current.genStatus !== "working" && current.genStatus !== "queued") || current.genTaskId !== taskId) {
+          return;
+        }
+        await markFailed(db, node.id, err instanceof Error ? err.message : String(err));
+      }
+    });
+    await db
+      .update(schema.canvasNodes)
+      .set({
+        genStatus: "working",
+        genKind: "image",
+        genError: null,
+        genRatio: ratio,
+        genTaskId: taskId,
+        genStartedAt: new Date(),
+        status: "loading",
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.canvasNodes.id, node.id));
+    return { status: "working", error: null };
+  }
   const client = provider === "agy" ? ctx.localAgy : ctx.localGeminiWeb;
   if (!client || !(await client.isReady())) {
     const message =
@@ -258,7 +323,7 @@ export async function dispatchImageGeneration(
   ctx: Ctx,
   db: Db,
   node: NodeRow,
-  engineOverride?: "muse" | "agy" | "gemini-web",
+  engineOverride?: "muse" | "agy" | "gemini-web" | "comfyui",
   maskMode?: MaskEditMode,
 ): Promise<GenDispatch> {
   const rawPrompt = nodeOwnPrompt(node);
@@ -278,20 +343,23 @@ export async function dispatchImageGeneration(
     return { status: "failed", error: EMPTY_PROMPT_MESSAGE };
   }
   await ensureRefFilesSynced(ctx, db, node.projectId, context.imageRefs);
+  const comfyDefaults = ctx.localComfyui?.getDefaultEngines?.();
   const agyReady = Boolean(ctx.localAgy && (await ctx.localAgy.isReady()));
   const gwebReady = Boolean(
     ctx.localGeminiWeb && (await ctx.localGeminiWeb.isReady()),
   );
-  const defaultEngine = gwebReady
+  const fallbackEngine = gwebReady
     ? "gemini-web"
     : agyReady
       ? "agy"
       : "muse";
+  const defaultEngine =
+    comfyDefaults?.image === "comfyui" ? "comfyui" : fallbackEngine;
   const engine =
     engineOverride ??
     ctx.localAgy?.getNodeEngine(node.id, defaultEngine) ??
     defaultEngine;
-  if (engine === "agy" || engine === "gemini-web") {
+  if (engine === "agy" || engine === "gemini-web" || engine === "comfyui") {
     return dispatchLocalImageGeneration(
       ctx,
       db,
@@ -413,6 +481,7 @@ export type VideoDispatchOverride = {
   prompt?: string;
   extraImageRefs?: GenResource[];
   genRatio?: string | null;
+  engineOverride?: "muse" | "agy" | "gemini-web" | "comfyui";
 };
 
 /** The single video-generation path: always a background task;
@@ -435,15 +504,82 @@ export async function dispatchVideoGeneration(
   const allImageRefs = [...(override?.extraImageRefs ?? []), ...context.imageRefs];
   await ensureRefFilesSynced(ctx, db, node.projectId, allImageRefs);
   const usableRefs = allImageRefs.filter((r) => r.filePath);
-  const missingCount = allImageRefs.length - usableRefs.length;
-  const refLines = usableRefs
-    .map((r, i) => `参考图 ${i + 1}（${r.title || "未命名"}）：${r.filePath}`)
-    .join("\n");
   const duration = clampVideoSeconds(node.genDuration);
   const ratioNode =
     override?.genRatio && (!node.genRatio || node.genRatio === "auto")
       ? { ...node, genRatio: override.genRatio }
       : node;
+
+  const comfyDefaults = ctx.localComfyui?.getDefaultEngines?.();
+  const videoDefault = comfyDefaults?.video === "comfyui" ? "comfyui" : "muse";
+  const pickedEngine =
+    override?.engineOverride ??
+    ctx.localAgy?.getNodeEngine(node.id, videoDefault) ??
+    videoDefault;
+  if (pickedEngine === "comfyui") {
+    const comfy = ctx.localComfyui;
+    if (!comfy || !(await comfy.isReady())) {
+      const message = "ComfyUI 未运行或未配置视频工作流，请先在顶部「ComfyUI」完成配置";
+      await markFailed(db, node.id, message);
+      return { status: "failed", error: message };
+    }
+    const outputDir = project
+      ? expandHome(project.workspaceDir)
+      : expandHome("~/workspace/yoyo-canvas-projects");
+    const ratio = ratioNode.genRatio && ratioNode.genRatio !== "auto" ? ratioNode.genRatio : "16:9";
+    const refFilePaths = usableRefs.map((r) => expandHome(r.filePath!));
+    const capability = refFilePaths.length >= 2 ? "fl2v" : "i2v";
+    const title = node.title ? `${node.title} · ComfyUI` : "ComfyUI 生视频";
+    let taskId = "";
+    taskId = comfy.startTask(async ({ signal, taskId: assignedTaskId }) => {
+      try {
+        const produced = await comfy.generate({
+          capability,
+          taskId: assignedTaskId,
+          prompt: promptText,
+          ratio,
+          durationSec: duration,
+          refFilePaths,
+          outputDir,
+          fileNameBase: `cfv-${node.id.slice(0, 8)}`,
+          signal,
+        });
+        if (signal.aborted) return;
+        const current = await getNodeRow(db, node.id);
+        if (!current || (current.genStatus !== "working" && current.genStatus !== "queued") || current.genTaskId !== taskId) {
+          return;
+        }
+        const { deliverGeneratedFile } = await import("./generation");
+        await deliverGeneratedFile(ctx, db, { nodeId: node.id, filePath: produced.filePath, title, prompt: promptText }, "video");
+      } catch (err) {
+        if (signal.aborted) return;
+        const current = await getNodeRow(db, node.id);
+        if (!current || (current.genStatus !== "working" && current.genStatus !== "queued") || current.genTaskId !== taskId) {
+          return;
+        }
+        await markFailed(db, node.id, err instanceof Error ? err.message : String(err));
+      }
+    });
+    await db
+      .update(schema.canvasNodes)
+      .set({
+        genStatus: "working",
+        genKind: "video",
+        genError: null,
+        genRatio: ratio,
+        genDuration: duration,
+        genTaskId: taskId,
+        genStartedAt: new Date(),
+        status: "loading",
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.canvasNodes.id, node.id));
+    return { status: "working", error: null };
+  }
+  const missingCount = allImageRefs.length - usableRefs.length;
+  const refLines = usableRefs
+    .map((r, i) => `参考图 ${i + 1}（${r.title || "未命名"}）：${r.filePath}`)
+    .join("\n");
   const message = [
     `任务：为YoYo画布的一个节点生成一段视频，并把成片文件路径通过 completeVideoGeneration 动作回传（runtime 会注入调用该动作的说明）。`,
     `nodeId（原样回传，不要改动）：${node.id}`,
@@ -681,13 +817,13 @@ export async function dispatchConfigGeneration(
   ctx: Ctx,
   db: Db,
   node: NodeRow,
-  engineOverride?: "muse" | "agy" | "gemini-web",
+  engineOverride?: "muse" | "agy" | "gemini-web" | "comfyui",
   maskMode?: MaskEditMode,
 ): Promise<GenDispatch> {
   const mode = node.genMode ?? "image";
-  if (mode === "text") return dispatchConfigText(ctx, db, node, engineOverride);
+  if (mode === "text") return dispatchConfigText(ctx, db, node, engineOverride as any);
   if (mode === "audio") return dispatchAudioGeneration(ctx, db, node);
-  if (mode === "video") return dispatchVideoGeneration(ctx, db, node);
+  if (mode === "video") return dispatchVideoGeneration(ctx, db, node, { engineOverride });
   return dispatchImageGeneration(ctx, db, node, engineOverride, maskMode);
 }
 
@@ -696,11 +832,11 @@ export async function dispatchGeneration(
   db: Db,
   node: NodeRow,
   kind: "image" | "video" | "audio" | "text",
-  engineOverride?: "muse" | "agy" | "gemini-web",
+  engineOverride?: "muse" | "agy" | "gemini-web" | "comfyui",
 ): Promise<GenDispatch> {
-  if (kind === "video") return dispatchVideoGeneration(ctx, db, node);
+  if (kind === "video") return dispatchVideoGeneration(ctx, db, node, { engineOverride });
   if (kind === "audio") return dispatchAudioGeneration(ctx, db, node);
-  if (kind === "text") return dispatchConfigText(ctx, db, node, engineOverride);
+  if (kind === "text") return dispatchConfigText(ctx, db, node, engineOverride as any);
   return dispatchImageGeneration(ctx, db, node, engineOverride);
 }
 

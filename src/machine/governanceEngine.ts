@@ -1,30 +1,65 @@
 import type {
+  AssetType,
+  AxisSide,
+  CameraMovement,
   CheckpointRecord,
   Episode,
+  EyelineDirection,
   PipelineStageId,
   Project,
   QAIssue,
   Shot,
+  ShotScale,
   ShotTake,
   SkillCartridge,
 } from '../types/studio';
 import { getStageDefinition } from './pipelineManifest';
 import {
+  AGE_RISK_REGEX,
+  DEFENSIVE_BODY_REGEX,
+  HOMOGRAPH_RISK_REGEX,
+  LIP_PRESS_REGEX,
+  NON_DIALOGUE_QUOTE_REGEX,
   compileShotPrompt,
   computeDeterministicHash,
   deriveNegativeConstraints,
   getActivePromptVersion,
+  isCharacterTurnaroundAssetType,
   isPromptStale,
 } from './compileEngine';
+import { detectStylePlaybookColorConflict } from './stylePlaybooks';
 
 export interface ArtifactValidationError {
   fieldPath: string;
   message: string;
 }
 
+const VALID_ASSET_TYPES = new Set<AssetType>(['character', 'location', 'prop', 'wardrobe', 'visual_ref']);
+const VALID_SCALES = new Set<ShotScale>(['EWS', 'WS', 'MS', 'MCU', 'CU', 'ECU']);
+const VALID_MOVEMENTS = new Set<CameraMovement>([
+  '固定机位',
+  '缓慢推轨',
+  '缓慢拉轨',
+  '横摇',
+  '纵摇',
+  '手持跟拍',
+  '侧移跟拍',
+  '升降俯拍',
+]);
+const VALID_AXIS = new Set<AxisSide>(['A侧（标准轴线内）', 'B侧（跨轴反转）', '中性轴线']);
+const VALID_EYELINE = new Set<EyelineDirection>([
+  '向画面右侧',
+  '向画面左侧',
+  '直视镜头',
+  '向下凝视',
+  '向上仰望',
+]);
+const VALID_INT_EXT = new Set(['内景', '外景', '内外景']);
+
 /**
  * Defense Line 1: Stage Artifact Validation (PRD 3.6).
- * Reports exact field-path errors; never uses silent fallback normalization to pass broken data.
+ * Reports exact field-path errors (schema, enum domains, and cross-entity references);
+ * never uses silent fallback normalization to pass broken data.
  */
 export function validateStageArtifact(
   project: Project,
@@ -51,6 +86,22 @@ export function validateStageArtifact(
       });
     }
   } else if (stageId === 'visual_constitution') {
+    const vc = project.visualConstitution as unknown as Record<string, unknown>;
+    const requiredVcStrings = [
+      'coreTheme',
+      'toneAndPacing',
+      'visualGrammar',
+      'colorScript',
+      'lightingRatio',
+      'lightingRules',
+      'cameraRules',
+      'continuityRules',
+    ] as const;
+    for (const key of requiredVcStrings) {
+      if (typeof vc[key] !== 'string') {
+        errors.push({ fieldPath: `visualConstitution.${key}`, message: `visualConstitution.${key} 必须为字符串` });
+      }
+    }
     if (!project.visualConstitution.colorScript.trim()) {
       errors.push({ fieldPath: 'visualConstitution.colorScript', message: '色彩脚本不能为空' });
     }
@@ -60,8 +111,19 @@ export function validateStageArtifact(
     if (!project.visualConstitution.locked) {
       errors.push({ fieldPath: 'visualConstitution.locked', message: '视觉宪法尚未人工定稿锁定' });
     }
+  } else if (stageId === 'asset_production') {
+    if (project.assets.length === 0) {
+      errors.push({ fieldPath: 'project.assets', message: '至少需要 1 项已建档资产' });
+    }
+    project.assets.forEach((a, idx) => {
+      if (!a.id.trim()) errors.push({ fieldPath: `assets[${idx}].id`, message: '资产 id 不能为空' });
+      if (!a.name.trim()) errors.push({ fieldPath: `assets[${idx}].name`, message: '资产名称不能为空' });
+      if (!VALID_ASSET_TYPES.has(a.type)) {
+        errors.push({ fieldPath: `assets[${idx}].type`, message: `资产类型非法「${String(a.type)}」` });
+      }
+    });
   } else if (stageId === 'episode_intake_breakdown' && episode) {
-    if (!episode.inputScript.trim()) {
+    if (!episode.inputScript.trim() && !project.synopsis.trim()) {
       errors.push({ fieldPath: `${episode.id}.inputScript`, message: '本集输入剧情不能为空' });
     }
     if (!episode.castConfirmed) {
@@ -70,20 +132,93 @@ export function validateStageArtifact(
     if (episode.scenes.length === 0) {
       errors.push({ fieldPath: `${episode.id}.scenes`, message: '本集至少需要拆出 1 个物理场次' });
     }
+    episode.scenes.forEach((sc, idx) => {
+      if (!sc.id.trim()) errors.push({ fieldPath: `${episode.id}.scenes[${idx}].id`, message: '场次 id 不能为空' });
+      if (!sc.title.trim()) errors.push({ fieldPath: `${episode.id}.scenes[${idx}].title`, message: '场次标题不能为空' });
+      if (!VALID_INT_EXT.has(sc.intExt)) {
+        errors.push({ fieldPath: `${episode.id}.scenes[${idx}].intExt`, message: `内外景取值非法「${String(sc.intExt)}」` });
+      }
+    });
   } else if (stageId === 'director_storyboard' && episode) {
+    const sceneIds = new Set(episode.scenes.map((s) => s.id));
+    const assetIds = new Set(project.assets.map((a) => a.id));
+    const assetNames = new Set(project.assets.map((a) => a.name));
     for (const shot of episode.shots) {
+      if (!shot.code.trim()) {
+        errors.push({ fieldPath: `${episode.id}.shots.${shot.id}.code`, message: '镜头编号 code 不能为空' });
+      }
+      if (!shot.sceneId.trim() || !sceneIds.has(shot.sceneId)) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.sceneId`,
+          message: `镜头 ${shot.code} 引用的场次「${shot.sceneId}」不存在`,
+        });
+      }
       if (!shot.action.trim()) {
         errors.push({
           fieldPath: `${episode.id}.shots.${shot.code}.action`,
           message: `镜头 ${shot.code} 缺少动作与表演描述`,
         });
       }
-      if (shot.durationSec <= 0) {
+      if (typeof shot.durationSec !== 'number' || !Number.isFinite(shot.durationSec) || shot.durationSec <= 0) {
         errors.push({
           fieldPath: `${episode.id}.shots.${shot.code}.durationSec`,
           message: `镜头 ${shot.code} 时长必须大于 0`,
         });
       }
+      if (!VALID_SCALES.has(shot.shotScale)) {
+        errors.push({ fieldPath: `${episode.id}.shots.${shot.code}.shotScale`, message: `景别取值非法「${String(shot.shotScale)}」` });
+      }
+      if (!VALID_MOVEMENTS.has(shot.cameraMovement)) {
+        errors.push({ fieldPath: `${episode.id}.shots.${shot.code}.cameraMovement`, message: `运镜取值非法「${String(shot.cameraMovement)}」` });
+      }
+      if (!VALID_AXIS.has(shot.axisSide)) {
+        errors.push({ fieldPath: `${episode.id}.shots.${shot.code}.axisSide`, message: `轴线取值非法「${String(shot.axisSide)}」` });
+      }
+      if (!VALID_EYELINE.has(shot.eyelineDirection)) {
+        errors.push({ fieldPath: `${episode.id}.shots.${shot.code}.eyelineDirection`, message: `视线取值非法「${String(shot.eyelineDirection)}」` });
+      }
+      for (const linkedId of shot.linkedAssetIds) {
+        if (!assetIds.has(linkedId)) {
+          errors.push({
+            fieldPath: `${episode.id}.shots.${shot.code}.linkedAssetIds`,
+            message: `引用了不存在的资产 ID「${linkedId}」`,
+          });
+        }
+      }
+      if (shot.assetStates) {
+        for (const stateKey of Object.keys(shot.assetStates)) {
+          if (!assetIds.has(stateKey) && !assetNames.has(stateKey)) {
+            errors.push({
+              fieldPath: `${episode.id}.shots.${shot.code}.assetStates.${stateKey}`,
+              message: `assetStates 引用了不存在的资产「${stateKey}」`,
+            });
+          }
+        }
+      }
+    }
+  } else if (stageId === 'prompt_compile_adapt' && episode) {
+    for (const shot of episode.shots) {
+      if (!Array.isArray(shot.promptVersions) || shot.promptVersions.length === 0) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.promptVersions`,
+          message: `镜头 ${shot.code} 缺少 Prompt 版本`,
+        });
+        continue;
+      }
+      shot.promptVersions.forEach((pv, j) => {
+        if (!pv.masterPrompt.trim()) {
+          errors.push({
+            fieldPath: `${episode.id}.shots.${shot.code}.promptVersions[${j}].masterPrompt`,
+            message: 'masterPrompt 不能为空',
+          });
+        }
+        if (typeof pv.version !== 'number' || !Number.isFinite(pv.version) || pv.version <= 0) {
+          errors.push({
+            fieldPath: `${episode.id}.shots.${shot.code}.promptVersions[${j}].version`,
+            message: 'Prompt version 必须为正整数',
+          });
+        }
+      });
     }
   }
 
@@ -567,6 +702,188 @@ export function runGovernanceQA(
           }
         }
       }
+
+      if (rule.checkType === 'adjacent_scale_repeat') {
+        const byScene = new Map<string, Shot[]>();
+        for (const sh of ep.shots) {
+          const list = byScene.get(sh.sceneId) ?? [];
+          list.push(sh);
+          byScene.set(sh.sceneId, list);
+        }
+        for (const [, sceneShots] of byScene.entries()) {
+          const sorted = [...sceneShots].sort((a, b) => a.order - b.order);
+          for (let i = 1; i < sorted.length; i += 1) {
+            const prev = sorted[i - 1];
+            const curr = sorted[i];
+            const msToSimilar = prev.shotScale === 'MS' && (curr.shotScale === 'MS' || curr.shotScale === 'MCU');
+            const sameScaleAndMove =
+              prev.shotScale === curr.shotScale && prev.cameraMovement === curr.cameraMovement;
+            if (msToSimilar || sameScaleAndMove) {
+              pushIssue({
+                id: `qa-scale-repeat-${ep.id}-${curr.id}`,
+                ruleId: rule.id,
+                source: 'cartridge_rule',
+                category: rule.category,
+                severity: rule.severity,
+                title: `${ep.id} ${curr.code} 与前镜 ${prev.code} 存在相似景别生硬切换（${prev.shotScale} → ${curr.shotScale}）`,
+                fieldPath: `${ep.id}.shots.${curr.code}.shotScale`,
+                targetType: 'shot',
+                targetId: curr.id,
+                episodeId: ep.id,
+                targetLabel: `${ep.id} / ${curr.code}`,
+                evidence: `前镜 ${prev.code}（${prev.shotScale}·${prev.cameraMovement}）与本镜 ${curr.code}（${curr.shotScale}·${curr.cameraMovement}）缺少跨档视觉语言区分。`,
+                suggestedFix: `将 ${curr.code} 景别跨档拉开（如改用 CU/WS）或调整运镜与机位角度，保证相邻镜至少变化 2 项语言维度。`,
+              });
+            }
+          }
+        }
+      }
+
+      if (rule.checkType === 'prompt_hygiene_risk') {
+        for (const shot of ep.shots) {
+          const bodyText = `${shot.action} ${shot.performance} ${shot.visualStyle} ${shot.lighting}`;
+          const hits: string[] = [];
+          const defMatch = bodyText.match(DEFENSIVE_BODY_REGEX);
+          if (defMatch) hits.push(`防御否定词「${defMatch[0]}」`);
+          const ageMatch = bodyText.match(AGE_RISK_REGEX);
+          if (ageMatch) hits.push(`年龄风控词「${ageMatch[0]}」`);
+          const lipMatch = `${shot.action} ${shot.performance}`.match(LIP_PRESS_REGEX);
+          if (lipMatch) hits.push(`唇挤压词「${lipMatch[0]}」`);
+          const quoteMatch = `${shot.action} ${shot.performance}`.match(NON_DIALOGUE_QUOTE_REGEX);
+          if (quoteMatch) hits.push(`非台词引号「${quoteMatch[0]}」`);
+          const homoMatch = `${shot.action} ${shot.performance} ${shot.visualStyle}`.match(HOMOGRAPH_RISK_REGEX);
+          if (homoMatch) hits.push(`英文同形歧义词「${homoMatch[0]}」`);
+          if (hits.length > 0) {
+            pushIssue({
+              id: `qa-hygiene-${ep.id}-${shot.id}`,
+              ruleId: rule.id,
+              source: 'cartridge_rule',
+              category: rule.category,
+              severity: rule.severity,
+              title: `${ep.id} ${shot.code} 存在 SD2.5 字面执行风险词（${hits.length} 项）`,
+              fieldPath: `${ep.id}.shots.${shot.code}.action`,
+              targetType: 'shot',
+              targetId: shot.id,
+              episodeId: ep.id,
+              targetLabel: `${ep.id} / ${shot.code}`,
+              evidence: `命中：${hits.join('、')}。视频模型字面执行正文，易引发反向召唤、风控拦截或误配台词。`,
+              suggestedFix: '全部改写为纯正向可见物理动作，年龄词改用体型与服装特征，潜台词引号转为行为描写。',
+            });
+          }
+        }
+      }
+
+      if (rule.checkType === 'physics_density_overload') {
+        for (const shot of ep.shots) {
+          const text = `${shot.cameraPosition} ${shot.composition} ${shot.action}`;
+          const ecuWideConflict =
+            shot.shotScale === 'ECU' && /(奔跑|追逐|全景|大场面|穿梭街道|冲下)/.test(text);
+          const staticMoveConflict =
+            shot.cameraMovement === '固定机位' && /(缓慢推轨|缓慢拉轨|侧移跟拍|环绕运镜)/.test(text);
+          const derivedNeg = deriveNegativeConstraints(project, shot, cartridge);
+          const negOverload = derivedNeg.items.length >= 8;
+          if (ecuWideConflict || staticMoveConflict || negOverload) {
+            const reasons = [
+              ecuWideConflict ? 'ECU 极特写与大范围奔跑/全景动作冲突' : '',
+              staticMoveConflict ? '固定机位与文本中的推轨/跟拍运镜描述冲突' : '',
+              negOverload ? `派生+手动负面约束已达 ${derivedNeg.items.length} 条（≥8 条表示正文密度过载）` : '',
+            ].filter(Boolean);
+            pushIssue({
+              id: `qa-physics-${ep.id}-${shot.id}`,
+              ruleId: rule.id,
+              source: 'cartridge_rule',
+              category: rule.category,
+              severity: rule.severity,
+              title: `${ep.id} ${shot.code} 物理景别矛盾或并发约束密度过载`,
+              fieldPath: `${ep.id}.shots.${shot.code}.shotScale`,
+              targetType: 'shot',
+              targetId: shot.id,
+              episodeId: ep.id,
+              targetLabel: `${ep.id} / ${shot.code}`,
+              evidence: reasons.join('；'),
+              suggestedFix: '统一景别与动作尺度、保证每镜单一核心运镜，或按文戏≤3/打斗≤5 并发事件拆镜减负。',
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // Turnaround reference sheet hygiene checks (always active across cartridges)
+  for (const ep of project.episodes) {
+    for (const shot of ep.shots) {
+      const linkedAssets = shot.linkedAssetIds
+        .map((id) => project.assets.find((a) => a.id === id))
+        .filter((a): a is NonNullable<typeof a> => Boolean(a));
+      const linkedChars = linkedAssets.filter((a) => a.type === 'character');
+      const linkedWardrobes = linkedAssets.filter((a) => a.type === 'wardrobe');
+
+      for (const ch of linkedChars) {
+        const dupWardrobe = linkedWardrobes.find((w) => w.name.includes(ch.name));
+        if (dupWardrobe) {
+          pushIssue({
+            id: `qa-dup-turnaround-${ep.id}-${shot.id}-${ch.id}`,
+            ruleId: 'machine-dup-turnaround',
+            source: 'rule_engine',
+            category: '参考图密度与冲突',
+            severity: 'warning',
+            title: `${ep.id} ${shot.code} 同时挂载了「${ch.name}」的常服与换装两套三视图`,
+            fieldPath: `${ep.id}.shots.${shot.code}.linkedAssetIds`,
+            targetType: 'shot',
+            targetId: shot.id,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${shot.code}`,
+            evidence: `同时挂入 ${ch.code} 与 ${dupWardrobe.code} 会让视频模型重复接收同一人物两张灰底三视图，易造成服装穿帮或权重稀释。`,
+            suggestedFix: `按本镜实际穿着二选一：仅保留 ${ch.code} 或 ${dupWardrobe.code}。`,
+          });
+        }
+      }
+
+      const isNoCharCloseup =
+        (shot.shotScale === 'CU' || shot.shotScale === 'ECU') &&
+        ((shot.eyelineDirection as string) === '无人物' ||
+          /(无人物|纯物象|纯道具特写)/.test(
+            `${shot.subjectPlacement} ${shot.composition} ${shot.performance}`
+          ));
+      if (isNoCharCloseup && (linkedChars.length > 0 || linkedWardrobes.length > 0)) {
+        pushIssue({
+          id: `qa-nochar-turnaround-${ep.id}-${shot.id}`,
+          ruleId: 'machine-nochar-turnaround',
+          source: 'rule_engine',
+          category: '参考图密度与冲突',
+          severity: 'warning',
+          title: `无人物特写 ${ep.id} ${shot.code} 误挂了人物三视图参考`,
+          fieldPath: `${ep.id}.shots.${shot.code}.linkedAssetIds`,
+          targetType: 'shot',
+          targetId: shot.id,
+          episodeId: ep.id,
+          targetLabel: `${ep.id} / ${shot.code}`,
+          evidence: '本镜为无人物/纯道具特写，挂载人物三视图会与禁人脸约束冲突并干扰特写构图。',
+          suggestedFix: '取消关联该镜头的 character/wardrobe 三视图，仅保留场景或道具资产。',
+        });
+      }
+    }
+  }
+
+  // Flag assets whose summary and attributes are both empty so they don't produce blank/hallucinated sheets
+  for (const asset of project.assets) {
+    const hasSummary = Boolean(asset.summary?.trim());
+    const hasAttrs = Object.values(asset.attributes ?? {}).some((v) => Boolean(v?.trim()));
+    if (!hasSummary && !hasAttrs) {
+      pushIssue({
+        id: `qa-empty-asset-anchor-${asset.id}`,
+        ruleId: 'machine-empty-asset-anchor',
+        source: 'rule_engine',
+        category: '资产视觉锚点缺失',
+        severity: 'warning',
+        title: `资产 ${asset.code}「${asset.name}」缺少视觉摘要与穿搭/材质属性`,
+        fieldPath: `assets.${asset.code}.attributes`,
+        targetType: 'asset',
+        targetId: asset.id,
+        targetLabel: `${asset.code} · ${asset.name}`,
+        evidence: 'summary 与 attributes 均为空，直接生图会导致模型仅按灰底模板自由发挥，易出现千人一面或跑偏服装。',
+        suggestedFix: '补全该资产的视觉摘要及具体穿搭/材质属性后，点击「重合成」再生成参考图。',
+      });
     }
   }
 
@@ -591,6 +908,177 @@ export function runGovernanceQA(
           targetId: dec.id,
           patchSummary: `锁定决策「${dec.topic}」`,
         },
+      });
+    }
+  }
+
+  // Cross-cartridge narrative craft, prop-state, playbook & bare-machine duration checks
+  for (const ep of project.episodes) {
+    // 1. Consecutive dialogue shots monotony (>=4 consecutive dialogue shots with identical shotScale & cameraAngle)
+    const byScene = new Map<string, Shot[]>();
+    for (const sh of ep.shots) {
+      const arr = byScene.get(sh.sceneId) ?? [];
+      arr.push(sh);
+      byScene.set(sh.sceneId, arr);
+    }
+    for (const [sceneId, sceneShots] of byScene.entries()) {
+      const ordered = [...sceneShots].sort((a, b) => a.order - b.order);
+      let run: Shot[] = [];
+      const flushRun = () => {
+        if (run.length >= 4) {
+          const first = run[0];
+          pushIssue({
+            id: `qa-dialogue-monotony-${ep.id}-${sceneId}-${first.order}`,
+            ruleId: 'machine-dialogue-monotony',
+            source: 'rule_engine',
+            category: '镜头语言单调风险',
+            severity: 'suggestion',
+            title: `${ep.id} 场次 ${sceneId} 连续 ${run.length} 个对白镜头景别与机位完全相同（${first.shotScale} / ${first.cameraAngle}）`,
+            fieldPath: `${ep.id}.shots.${first.code}.shotScale`,
+            targetType: 'scene',
+            targetId: sceneId,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${sceneId} · ${run.map((s) => s.code).join('、')}`,
+            evidence: `镜头 ${run.map((s) => s.code).join('、')} 均含台词且连续使用相同景别（${first.shotScale}）与机位角度（${first.cameraAngle}）。`,
+            suggestedFix: '建议穿插过肩镜头、反应镜特写或调整机位角度与景别层次。',
+          });
+        }
+        run = [];
+      };
+      for (const s of ordered) {
+        if (!s.dialogue?.trim()) {
+          flushRun();
+          continue;
+        }
+        if (
+          run.length === 0 ||
+          (run[0].shotScale === s.shotScale && run[0].cameraAngle.trim() === s.cameraAngle.trim())
+        ) {
+          run.push(s);
+        } else {
+          flushRun();
+          run = [s];
+        }
+      }
+      flushRun();
+    }
+
+    // 2. Prop state contradiction & StylePlaybook color conflict
+    for (const shot of ep.shots) {
+      const activePv = getActivePromptVersion(shot);
+      const bodyText = activePv?.masterPrompt ?? '';
+      const assetSection = bodyText.match(/【锁定视觉资产】[^\n]*/g)?.join(' ') ?? '';
+      const shotStateText = `${shot.action} ${shot.composition} ${shot.continuityNotes}`;
+      if (
+        /(空杯|空置|尚未上桌|未上桌|未冲泡)/.test(shotStateText) &&
+        /(咖啡液体|奶泡|热气|水汽|拿铁)/.test(assetSection)
+      ) {
+        pushIssue({
+          id: `qa-prop-state-conflict-${ep.id}-${shot.id}`,
+          ruleId: 'machine-prop-state-conflict',
+          source: 'rule_engine',
+          category: '道具状态连续性冲突',
+          severity: 'warning',
+          title: `${ep.id} ${shot.code} 道具状态与 Prompt 锁定资产描写冲突`,
+          fieldPath: `${ep.id}.shots.${shot.code}.assetStates`,
+          targetType: 'prompt',
+          targetId: shot.id,
+          episodeId: ep.id,
+          targetLabel: `${ep.id} / ${shot.code}`,
+          evidence: '镜头正文明确为“空杯/尚未上桌/未冲泡”，但 Prompt 资产段仍注入了“咖啡液体/奶泡/热气”。',
+          suggestedFix: '为该镜头设置 assetStates 状态覆写（或移除未出场道具引用），然后重编译 Prompt。',
+          fixPayload: {
+            type: 'recompile_prompt',
+            targetId: shot.id,
+            episodeId: ep.id,
+            patchSummary: `重编译 ${shot.code} Prompt 同步道具状态`,
+          },
+        });
+      }
+
+      if (project.stylePlaybook) {
+        const conflict = detectStylePlaybookColorConflict(shot.colorPalette, project.stylePlaybook);
+        if (conflict.conflicted) {
+          pushIssue({
+            id: `qa-playbook-color-${ep.id}-${shot.id}`,
+            ruleId: 'machine-playbook-color-conflict',
+            source: 'rule_engine',
+            category: '风格 Playbook 色彩一致性',
+            severity: 'suggestion',
+            title: `${ep.id} ${shot.code} 色彩脚本与风格 Playbook「${project.stylePlaybook.name}」存在冲突`,
+            fieldPath: `${ep.id}.shots.${shot.code}.colorPalette`,
+            targetType: 'shot',
+            targetId: shot.id,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${shot.code}`,
+            evidence: conflict.reason ?? '镜头色彩描写未命中 Playbook 一致性锚点且存在色系冲突。',
+            suggestedFix: `调整 ${shot.code} 的 colorPalette，使其呼应 Playbook 锚点（${project.stylePlaybook.consistencyAnchors.join('、')}）。`,
+          });
+        }
+      }
+    }
+
+    // 3. Bare-machine duration budget guard (> 125% of targetDurationSec when no cartridge duration rule covers it)
+    const hasCartridgeDurationRule = Boolean(
+      cartridge?.qaRules.some((r) => r.checkType === 'duration_budget_deviation')
+    );
+    if (!hasCartridgeDurationRule && ep.shots.length > 0 && project.targetDurationSec > 0) {
+      const totalEpSec = ep.shots.reduce((sum, s) => sum + (s.durationSec || 0), 0);
+      if (totalEpSec > Math.round(project.targetDurationSec * 1.25)) {
+        pushIssue({
+          id: `qa-total-duration-${ep.id}`,
+          ruleId: 'machine-total-duration-budget',
+          source: 'rule_engine',
+          category: '时长与体量预算',
+          severity: 'warning',
+          title: `${ep.id} 镜头累计时长（${totalEpSec}s）超出目标时长（${project.targetDurationSec}s）`,
+          fieldPath: `${ep.id}.shots`,
+          targetType: 'episode',
+          targetId: ep.id,
+          episodeId: ep.id,
+          targetLabel: `${ep.id} · 共 ${ep.shots.length} 镜`,
+          evidence: `当前 ${ep.shots.length} 个镜头总计 ${totalEpSec} 秒，超过目标 ${project.targetDurationSec} 秒的 125% 上限。`,
+          suggestedFix: '精简合并冗余镜头或缩短单镜时长，使成片总时长贴近目标时长。',
+        });
+      }
+    }
+  }
+
+  // 4. Motif system echo check across all shots
+  const selectedTone = project.toneOptions.find((t) => t.id === project.selectedToneId);
+  const motifSystem = project.visualConstitution.motifSystem ?? selectedTone?.motifSystem;
+  const motifWords = (motifSystem?.motifs ?? []).map((m) => m.trim()).filter(Boolean);
+  const allShots = project.episodes.flatMap((ep) => ep.shots);
+  if (motifWords.length > 0 && allShots.length > 0) {
+    const allShotText = allShots
+      .map((s) => {
+        const pv = getActivePromptVersion(s);
+        return [
+          s.title,
+          s.narrativePurpose,
+          s.action,
+          s.composition,
+          s.lighting,
+          s.continuityNotes,
+          pv?.masterPrompt ?? '',
+        ].join(' ');
+      })
+      .join(' ');
+    const anyHit = motifWords.some((m) => allShotText.includes(m));
+    if (!anyHit) {
+      pushIssue({
+        id: 'qa-motif-ungrounded',
+        source: 'rule_engine',
+        ruleId: 'machine-motif-ungrounded',
+        category: '导演意象体系落地',
+        severity: 'suggestion',
+        title: '意象体系未落地（全片分镜未见视觉母题呼应）',
+        fieldPath: 'visualConstitution.motifSystem',
+        targetType: 'project',
+        targetId: project.id,
+        targetLabel: project.title,
+        evidence: `意象体系已设定视觉母题「${motifWords.join('、')}」，但当前 ${allShots.length} 个分镜中未检出任何母题词呼应。`,
+        suggestedFix: '在关键开场、转折或收尾镜头中植入对应视觉母题或意象元素。',
       });
     }
   }

@@ -308,7 +308,7 @@ export type SpaceQueryInvalidationInput =
   | SpaceQueryInvalidation
   | SpaceQueryInvalidationBatch;
 
-export type LocalNodeEngine = "muse" | "agy" | "gemini-web";
+export type LocalNodeEngine = "muse" | "agy" | "gemini-web" | "comfyui";
 
 export interface LocalAgyClient {
   isReady(): Promise<boolean>;
@@ -348,12 +348,36 @@ export interface LocalGeminiWebClient {
   }): Promise<{ filePath: string }>;
 }
 
+export interface LocalComfyClient {
+  isReady(): Promise<boolean>;
+  getDefaultEngines?: () => {
+    image: "muse" | "gemini-web" | "agy" | "comfyui";
+    video: "muse" | "comfyui";
+  };
+  startTask(runner: (opts: { signal: AbortSignal; taskId: string }) => Promise<void>): string;
+  cancelTask(taskId: string): void;
+  generate(opts: {
+    capability: "t2i" | "i2i" | "i2v" | "fl2v";
+    workflowId?: string;
+    taskId?: string;
+    prompt: string;
+    negative?: string;
+    ratio: string;
+    durationSec?: number;
+    refFilePaths?: string[];
+    outputDir: string;
+    fileNameBase: string;
+    signal?: AbortSignal;
+  }): Promise<{ filePath: string }>;
+}
+
 export interface Ctx extends PortableCtx {
   readonly agent: AgentClient;
   readonly inference: InferenceClient;
   readonly tool: SpaceToolClient;
   readonly localAgy?: LocalAgyClient;
   readonly localGeminiWeb?: LocalGeminiWebClient;
+  readonly localComfyui?: LocalComfyClient;
   emit(data: JsonValue): void;
   invalidateQueries(invalidation?: SpaceQueryInvalidationInput): void;
 }

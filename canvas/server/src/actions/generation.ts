@@ -85,7 +85,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "agy", "gemini-web"]).optional(),
+      engine: z.enum(["muse", "agy", "gemini-web", "comfyui"]).optional(),
       maskMode: z.enum(["remove", "outfit", "face", "custom"]).optional(),
     }),
     response: genResult,
@@ -123,6 +123,7 @@ export const GenerationActions = {
       projectId: z.string(),
       nodeId: z.string(),
       duration: z.number().int().min(1).max(30).optional(),
+      engine: z.enum(["muse", "agy", "gemini-web", "comfyui"]).optional(),
     }),
     response: genResult,
     async handler(ctx, args) {
@@ -132,12 +133,17 @@ export const GenerationActions = {
         return { status: "failed" as const, error: "节点不存" };
       }
       const target = await forkSiblingForRegen(db, node);
+      if (args.engine) {
+        ctx.localAgy?.setNodeEngine(target.id, args.engine);
+      }
       await markWorking(db, target.id, {
         genKind: "video",
         genDuration: clampVideoSeconds(args.duration ?? node.genDuration),
       });
       const fresh = (await getNodeRow(db, target.id)) ?? target;
-      const result = await dispatchVideoGeneration(ctx, db, fresh);
+      const result = await dispatchVideoGeneration(ctx, db, fresh, {
+        engineOverride: args.engine,
+      });
       ctx.invalidateQueries();
       return {
         status: result.status === "working" ? ("working" as const) : ("failed" as const),
@@ -175,7 +181,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "agy", "gemini-web"]).optional(),
+      engine: z.enum(["muse", "agy", "gemini-web", "comfyui"]).optional(),
       maskMode: z.enum(["remove", "outfit", "face", "custom"]).optional(),
     }),
     response: genResult,
@@ -270,7 +276,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "agy", "gemini-web"]).optional(),
+      engine: z.enum(["muse", "agy", "gemini-web", "comfyui"]).optional(),
     }),
     response: okResponse,
     handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
@@ -594,6 +600,8 @@ export const GenerationActions = {
           ctx.localAgy?.cancelTask(node.genTaskId);
         } else if (node.genTaskId?.startsWith("gweb-")) {
           ctx.localGeminiWeb?.cancelTask(node.genTaskId);
+        } else if (node.genTaskId?.startsWith("cf-")) {
+          ctx.localComfyui?.cancelTask(node.genTaskId);
         }
         await cancelNodeBridgeJobs(db, node.id);
         ctx.invalidateQueries();
@@ -670,7 +678,7 @@ export async function deliverGeneratedFile(
       path: args.filePath,
     });
     if (!file.contentType.startsWith(`${kind}/`)) {
-      throw new Error(`交付的文件不：${kind === "image" ? "图片" : kind === "video" ? "视频" : "音频"}文件：${file.contentType}）`);
+      throw new Error(`交付的文件不是${kind === "image" ? "图片" : kind === "video" ? "视频" : "音频"}文件（${file.contentType}）`);
     }
     // Measure the delivered file: genSize records the real pixels.
     let genSize: string | null = null;

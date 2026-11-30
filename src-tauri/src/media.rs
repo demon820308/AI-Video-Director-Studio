@@ -25,7 +25,7 @@ const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -33,6 +33,10 @@ fn now_ms() -> u64 {
 }
 
 fn generate_hex_token(byte_len: usize) -> String {
+    let mut buf = vec![0u8; byte_len];
+    if getrandom::getrandom(&mut buf).is_ok() {
+        return hex::encode(buf);
+    }
     let mut seed = Vec::with_capacity(64);
     seed.extend_from_slice(&now_ms().to_le_bytes());
     seed.extend_from_slice(&std::process::id().to_le_bytes());
@@ -59,10 +63,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaConfig {
-    pub default_image_engine: String, // "muse" | "gemini-web" | "agy"
-    pub default_video_engine: String, // "muse"
+    pub default_image_engine: String, // "muse" | "gemini-web" | "agy" | "comfyui"
+    pub default_video_engine: String, // "muse" | "comfyui"
     pub agy_image_model: String,
     pub gemini_web_enabled: bool,
+    #[serde(default = "default_comfyui_url")]
+    pub comfyui_url: String,
+    #[serde(default)]
+    pub comfyui_dir: String,
+    #[serde(default = "default_true")]
+    pub comfyui_auto_launch: bool,
+    #[serde(default)]
+    pub comfyui_active_workflows: HashMap<String, String>,
+}
+
+fn default_comfyui_url() -> String {
+    "http://127.0.0.1:8188".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for MediaConfig {
@@ -72,6 +92,10 @@ impl Default for MediaConfig {
             default_video_engine: "muse".to_string(),
             agy_image_model: String::new(),
             gemini_web_enabled: true,
+            comfyui_url: default_comfyui_url(),
+            comfyui_dir: String::new(),
+            comfyui_auto_launch: true,
+            comfyui_active_workflows: HashMap::new(),
         }
     }
 }
@@ -160,6 +184,8 @@ pub struct MediaJob {
     pub output_storage_key: Option<String>,
     pub output_file_name: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub progress: Option<Value>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -179,15 +205,15 @@ pub struct MediaGenSubmitRequest {
     pub ref_titles: Option<Vec<String>>,
 }
 
-struct MediaInner {
+pub(crate) struct MediaInner {
     config_path: PathBuf,
     bridge_path: PathBuf,
     app_data_dir: PathBuf,
     workspace_dir: PathBuf,
-    config: MediaConfig,
+    pub(crate) config: MediaConfig,
     bridge_store: BridgeProfilesStore,
     last_seen_by_profile: HashMap<String, u64>,
-    jobs: Vec<MediaJob>,
+    pub(crate) jobs: Vec<MediaJob>,
     bridge_listening: bool,
     bridge_listen_error: Option<String>,
 }
@@ -195,7 +221,7 @@ struct MediaInner {
 #[derive(Clone)]
 pub struct MediaState {
     app: Option<AppHandle>,
-    inner: Arc<Mutex<MediaInner>>,
+    pub(crate) inner: Arc<Mutex<MediaInner>>,
 }
 
 impl MediaState {
@@ -1047,19 +1073,29 @@ async fn run_gemini_worker(
 
 #[tauri::command]
 pub fn get_media_config(state: State<'_, MediaState>) -> Result<MediaConfig, String> {
-    let g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
+    let mut g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
+    if let Ok(raw) = fs::read_to_string(&g.config_path) {
+        if let Ok(disk_cfg) = serde_json::from_str::<MediaConfig>(&raw) {
+            g.config = disk_cfg;
+        }
+    }
     Ok(g.config.clone())
 }
 
 #[tauri::command]
-pub fn save_media_config(
+pub async fn save_media_config(
     state: State<'_, MediaState>,
+    canvas_state: State<'_, crate::canvas::CanvasState>,
     config: MediaConfig,
 ) -> Result<MediaConfig, String> {
-    let mut g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
-    let bytes = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
-    atomic_write_bytes(&g.config_path, &bytes)?;
-    g.config = config.clone();
+    let val = serde_json::to_value(&config).map_err(|e| e.to_string())?;
+    {
+        let mut g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
+        let bytes = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
+        atomic_write_bytes(&g.config_path, &bytes)?;
+        g.config = config.clone();
+    }
+    crate::comfy_proxy::sync_config_to_sidecar(&canvas_state, val).await;
     Ok(config)
 }
 
@@ -1242,6 +1278,7 @@ pub async fn start_gemini_web_login(
 pub async fn submit_media_generation(
     ws_state: State<'_, WorkspaceState>,
     media_state: State<'_, MediaState>,
+    canvas_state: State<'_, crate::canvas::CanvasState>,
     req: MediaGenSubmitRequest,
 ) -> Result<MediaJob, String> {
     validate_safe_id(&req.project_id, "projectId")?;
@@ -1252,8 +1289,8 @@ pub async fn submit_media_generation(
     if req.kind != "image" && req.kind != "video" {
         return Err(format!("不支持的生成类型: {}", req.kind));
     }
-    if req.kind == "video" && req.engine != "muse" {
-        return Err("目前仅 Muse 云端桥支持视频生成".to_string());
+    if req.kind == "video" && req.engine != "muse" && req.engine != "comfyui" {
+        return Err("目前仅 Muse 云端桥与本地 ComfyUI 支持视频生成".to_string());
     }
 
     let ws_dir = ws_state.current_dir()?;
@@ -1306,17 +1343,22 @@ pub async fn submit_media_generation(
         output_storage_key: None,
         output_file_name: None,
         error: None,
+        progress: None,
         created_at: ts,
         updated_at: ts,
     };
 
-    let (app_data_dir, agy_model) = {
+    let (app_data_dir, agy_model, media_cfg) = {
         let mut g = media_state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
         if req.engine == "muse" && g.bridge_store.profiles.is_empty() {
             return Err("尚未配置 Muse 云端桥账号，请先在设置中新建或导入 bridge.json".to_string());
         }
         g.jobs.insert(0, job.clone());
-        (g.app_data_dir.clone(), g.config.agy_image_model.clone())
+        (
+            g.app_data_dir.clone(),
+            g.config.agy_image_model.clone(),
+            g.config.clone(),
+        )
     };
     let app = media_state.app.clone();
 
@@ -1398,6 +1440,58 @@ pub async fn submit_media_generation(
                         Err(err) => {
                             j.status = "failed".to_string();
                             j.error = Some(err);
+                        }
+                    }
+                }
+            }
+        });
+    } else if req.engine == "comfyui" {
+        let st = media_state.inner.clone();
+        let canvas = canvas_state.inner().clone();
+        let app_dir = app_data_dir.clone();
+        let ws = ws_dir.clone();
+        let pid = req.project_id.clone();
+        let jid = job_id.clone();
+        let dur = req.duration_sec;
+        let cap = match (req.kind.as_str(), ref_paths.len()) {
+            ("image", 0) => "t2i",
+            ("image", _) => "i2i",
+            ("video", 0..=1) => "i2v",
+            _ => "fl2v",
+        }
+        .to_string();
+        let wf_id = media_cfg.comfyui_active_workflows.get(&cap).cloned();
+        tauri::async_runtime::spawn(async move {
+            let res = crate::comfy_proxy::run_comfyui_job(
+                &canvas,
+                &st,
+                &app_dir,
+                &ws,
+                &pid,
+                &jid,
+                &cap,
+                wf_id.as_deref(),
+                &prompt,
+                &ratio,
+                dur,
+                &ref_paths,
+            )
+            .await;
+            if let Ok(mut g) = st.lock() {
+                if let Some(j) = g.jobs.iter_mut().find(|x| x.job_id == jid) {
+                    j.updated_at = now_ms();
+                    j.progress = None;
+                    match res {
+                        Ok(imp) => {
+                            j.status = "succeeded".to_string();
+                            j.output_storage_key = Some(imp.storage_key);
+                            j.output_file_name = Some(imp.file_name);
+                        }
+                        Err(err) => {
+                            if j.status != "cancelled" {
+                                j.status = "failed".to_string();
+                                j.error = Some(err);
+                            }
                         }
                     }
                 }
@@ -1501,17 +1595,31 @@ pub fn list_media_jobs(
 }
 
 #[tauri::command]
-pub fn cancel_media_job(state: State<'_, MediaState>, job_id: String) -> Result<bool, String> {
-    let mut g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
-    if let Some(j) = g.jobs.iter_mut().find(|x| x.job_id == job_id) {
-        if j.status == "queued" || j.status == "claimed" || j.status == "running" {
-            j.status = "cancelled".to_string();
-            j.error = Some("用户已取消".to_string());
-            j.updated_at = now_ms();
-            return Ok(true);
+pub fn cancel_media_job(
+    state: State<'_, MediaState>,
+    canvas_state: State<'_, crate::canvas::CanvasState>,
+    job_id: String,
+) -> Result<bool, String> {
+    let (cancelled, is_comfy) = {
+        let mut g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
+        if let Some(j) = g.jobs.iter_mut().find(|x| x.job_id == job_id) {
+            if j.status == "queued" || j.status == "claimed" || j.status == "running" {
+                j.status = "cancelled".to_string();
+                j.error = Some("用户已取消".to_string());
+                j.progress = None;
+                j.updated_at = now_ms();
+                (true, j.engine == "comfyui")
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
         }
+    };
+    if cancelled && is_comfy {
+        crate::comfy_proxy::cancel_comfy_job_sync(&canvas_state, &job_id);
     }
-    Ok(false)
+    Ok(cancelled)
 }
 
 #[cfg(test)]
@@ -1559,6 +1667,7 @@ mod tests {
             output_storage_key: None,
             output_file_name: None,
             error: None,
+            progress: None,
             created_at: 1,
             updated_at: 1,
         };

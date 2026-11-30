@@ -34,6 +34,14 @@ import {
   fetchProviderModelList,
   testAIModelConnection,
 } from '../machine/aiGeneratorClient';
+import { storageAdapter } from '../lib/storageAdapter';
+import {
+  DEFAULT_LLM_STORE,
+  type AgyStatus,
+  type LlmConfigStore,
+} from '../lib/llmClient';
+import { DesktopLlmSettingsPanel } from './DesktopLlmSettingsPanel';
+import { resolveCartridgeSoul } from '../packages/baseSouls';
 
 interface SettingsExtensionsProps {
   project: Project;
@@ -51,6 +59,12 @@ interface SettingsExtensionsProps {
   onExportJSON: () => void;
   onImportJSON: (rawText: string) => { ok: boolean; message: string };
   onResetWorkspace: () => void;
+  workspaceDir?: string | null;
+  llmStore?: LlmConfigStore;
+  agyStatus?: AgyStatus | null;
+  onChangeWorkspaceDir?: (dir: string, migrate?: boolean) => Promise<void>;
+  onSaveLlmStore?: (store: LlmConfigStore) => Promise<void>;
+  onRefreshAgyStatus?: () => Promise<void>;
 }
 
 interface ProviderDraft {
@@ -133,7 +147,17 @@ export function SettingsExtensions({
   onExportJSON,
   onImportJSON,
   onResetWorkspace,
+  workspaceDir = null,
+  llmStore = DEFAULT_LLM_STORE,
+  agyStatus = null,
+  onChangeWorkspaceDir,
+  onSaveLlmStore,
+  onRefreshAgyStatus,
 }: SettingsExtensionsProps) {
+  const isDesktop = storageAdapter.isDesktop();
+  const [workspaceInput, setWorkspaceInput] = useState(workspaceDir ?? '');
+  const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [migrateWorkspace, setMigrateWorkspace] = useState(true);
   const [selectedExpertId, setSelectedExpertId] = useState<string>(
     hydratedExperts[0]?.id ?? ''
   );
@@ -452,7 +476,83 @@ export function SettingsExtensions({
         </div>
       )}
 
-      {/* 0. Third-Party & Built-in AI Model Engine Selection (OpenAI / Anthropic / Gemini) */}
+      {/* 0. Desktop Multi-Profile + AGY LLM & Media/ComfyUI/Canvas Settings, or Web BYOK */}
+      {isDesktop ? (
+        <div className="space-y-6">
+          <section className="space-y-3">
+            <h2 className="text-[14px] font-semibold text-zinc-900 flex items-center gap-2">
+              <SlidersHorizontal className="w-4 h-4 text-[#C2410C]" />
+              桌面端多模型与 Antigravity CLI (agy) 推理引擎
+            </h2>
+            <DesktopLlmSettingsPanel
+              llmStore={llmStore}
+              agyStatus={agyStatus}
+              onSaveLlmStore={onSaveLlmStore}
+              onRefreshAgyStatus={onRefreshAgyStatus}
+            />
+          </section>
+
+          <section className="bg-white border border-zinc-200 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-[13px] font-semibold text-zinc-900">
+                图片 / 视频生成与 ComfyUI 设置已统一至 YoYo 画布端
+              </h3>
+              <p className="text-[12px] text-zinc-500 mt-0.5">
+                云生成（Muse）与本地生成（ComfyUI / AGY / Gemini Web）切换、ComfyUI 工作流导入与生图/生视频均在画布顶部「ComfyUI / 生成设置」中配置；画布 Agent 与当前桌面端 LLM 共用同一份配置。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('storyboard')}
+              className="h-8 px-3 rounded-md bg-zinc-900 text-white text-[12px] font-medium hover:bg-zinc-800 shrink-0"
+            >
+              前往分镜与画布
+            </button>
+          </section>
+
+          {onChangeWorkspaceDir && (
+            <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-3">
+              <h3 className="text-[13px] font-semibold text-zinc-900">本地项目工作区目录</h3>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!workspaceInput.trim()) return;
+                  setWorkspaceBusy(true);
+                  try {
+                    await onChangeWorkspaceDir(workspaceInput.trim(), migrateWorkspace);
+                  } finally {
+                    setWorkspaceBusy(false);
+                  }
+                }}
+                className="flex flex-col sm:flex-row gap-2"
+              >
+                <input
+                  type="text"
+                  value={workspaceInput}
+                  onChange={(e) => setWorkspaceInput(e.target.value)}
+                  placeholder="例如 G:\YoYo-Studio-Workspace"
+                  className="flex-1 h-8 px-3 text-[12px] font-mono border border-zinc-300 rounded-md focus:outline-none focus:border-zinc-900"
+                />
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600 px-2">
+                  <input
+                    type="checkbox"
+                    checked={migrateWorkspace}
+                    onChange={(e) => setMigrateWorkspace(e.target.checked)}
+                  />
+                  迁移已有项目文件
+                </label>
+                <button
+                  type="submit"
+                  disabled={workspaceBusy || !workspaceInput.trim()}
+                  className="h-8 px-3 rounded-md bg-zinc-900 text-white text-[12px] font-medium hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  {workspaceBusy ? '应用中...' : '应用目录'}
+                </button>
+              </form>
+            </section>
+          )}
+        </div>
+      ) : (
       <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
@@ -756,6 +856,7 @@ export function SettingsExtensions({
           </div>
         )}
       </section>
+      )}
 
       {/* 1. Pinned Cartridge Version Status (No Casual Swap — Formal Protocol Only per PRD 5.1 & 5.7) */}
       <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
@@ -810,6 +911,43 @@ export function SettingsExtensions({
               <span>专家组：{activeCartridge.experts.length} 名</span>
               <span>校准时长上限：{activeCartridge.budget.calibratedMaxDurationSec}s</span>
             </div>
+            {(() => {
+              const soul = resolveCartridgeSoul(activeCartridge);
+              const baseNames = activeCartridge.soul?.extendsSoulIds?.length
+                ? activeCartridge.soul.extendsSoulIds.join(' + ')
+                : 'physical_cinema (默认回落)';
+              return (
+                <div className="mt-2 pt-2.5 border-t border-zinc-200/80 space-y-1.5 text-[11px] text-zinc-700">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-zinc-900">
+                      当前卡带灵魂（共魂底座：{baseNames}）
+                    </span>
+                    <span className="font-mono text-zinc-500">
+                      默认出片通道：{soul.promptRecipe.defaultProviderId}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <span className="px-2 py-0.5 rounded bg-white border border-zinc-200">
+                      开机门：{soul.workflowModules.enablePrepGate ? '强校验' : '轻量直拍'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white border border-zinc-200">
+                      场记单：{soul.workflowModules.enableMemoryLedger ? '开启' : '自动隐藏'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white border border-zinc-200">
+                      多集模式：{soul.workflowModules.enableMultiEpisode ? '开启' : '单集'}
+                    </span>
+                  </div>
+                  <div>
+                    <strong className="text-zinc-900">美学基因：</strong>
+                    {soul.aestheticDna.mediumStyle}
+                  </div>
+                  <div>
+                    <strong className="text-zinc-900">声音规范：</strong>
+                    {soul.aestheticDna.defaultAudioRule}
+                  </div>
+                </div>
+              );
+            })()}
             {hasNewerPouchVersion && latestInPouch && (
               <div className="mt-2 bg-amber-50 border border-amber-200 rounded p-2.5 text-[11px] text-amber-900">
                 收纳包中已发布新版本 <strong>v{latestInPouch.manifest.version}</strong>。为保障在产项目一致性，当前项目仍锁定在{' '}

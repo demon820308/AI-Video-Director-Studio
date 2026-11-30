@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildJsonFormatDirective,
   DEFAULT_LLM_STORE,
   isLlmConfigured,
   normalizeLlmStore,
@@ -59,4 +60,27 @@ test('normalizeLlmStore migrates legacy single config and preserves multi-profil
 
   assert.equal(isLlmConfigured(DEFAULT_LLM_STORE, null, false), false);
   assert.equal(isLlmConfigured(DEFAULT_LLM_STORE, null, true), true);
+});
+
+test('buildJsonFormatDirective renders nested array item keys for desktop schemas', () => {
+  const directive = buildJsonFormatDirective({
+    type: 'object',
+    properties: {
+      summary: { type: 'string' },
+      scenes: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            dramaticGoal: { type: 'string' },
+            scriptSegment: { type: 'string' },
+          },
+        },
+      },
+    },
+  });
+  assert.ok(directive.includes('"title": "<string>"'));
+  assert.ok(directive.includes('"dramaticGoal": "<string>"'));
+  assert.ok(directive.includes('"scriptSegment": "<string>"'));
 });

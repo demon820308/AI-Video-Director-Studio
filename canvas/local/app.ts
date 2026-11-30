@@ -15,7 +15,8 @@ import { ensureBridgeJobsTable } from "../server/src/actions/bridge-jobs";
 import type { Db } from "../server/src/actions/contracts";
 import { readBlobBytes } from "./blobs";
 import { handleAgent } from "./agent";
-import { handleAgy } from "./agy";
+import { handleAgy, warmAgyDaemon } from "./agy";
+import { handleComfyui, shutdownComfyui } from "./comfyui";
 import { handleBridge } from "./bridge";
 import { handleBridgeAdmin } from "./bridge-admin";
 import { handleGeminiWeb } from "./gemini-web";
@@ -27,6 +28,7 @@ import { tunnelWizard } from "./tunnel";
 const { db } = openDb();
 await ensureBridgeJobsTable(db as unknown as Db);
 const ctx: Ctx = createCtx(db);
+warmAgyDaemon();
 
 const actionByName = Actions as unknown as Record<
   string,
@@ -134,6 +136,10 @@ const server = Bun.serve({
     if (url.pathname.startsWith("/gemini-web/")) {
       return handleGeminiWeb(req, url);
     }
+    if (url.pathname.startsWith("/comfyui/")) {
+      const res = await handleComfyui(req, url);
+      if (res) return res;
+    }
     if (
       url.pathname === "/bridge-admin" ||
       url.pathname.startsWith("/bridge-admin/")
@@ -168,6 +174,12 @@ console.log(`YoYo画布本地版已启动：http://${HOST}:${server.port}`);
 console.log(`数据目录：${process.env.YOYO_LOCAL_ROOT}`);
 
 process.on("exit", () => tunnelWizard.stopRun());
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    tunnelWizard.stopRun();
+    void shutdownComfyui().finally(() => process.exit(0));
+  });
+}
 void tunnelWizard
   .ensureRunning()
   .then((msg) => {

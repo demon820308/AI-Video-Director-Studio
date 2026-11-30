@@ -1,5 +1,4 @@
-import { useRef, useState } from 'react';
-import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Sparkles,
   Copy,
@@ -9,66 +8,83 @@ import {
   SlidersHorizontal,
   Film,
   FileText,
-  Trash2,
   Image as ImageIcon,
   Plus,
   Layers,
-  ExternalLink,
   Clapperboard,
   Zap,
-  CheckCircle2,
   Loader2,
-  Lock,
   RefreshCw,
+  Disc3,
 } from 'lucide-react';
-import type { Asset, AssetType, Project } from '../types/studio';
-import type { CanvasCandidate } from '../lib/yoyoCanvasClient';
-import { getActivePromptVersion, synthesizeAssetImagePrompt } from '../engine/promptEngine';
-import { readUploadedScriptFile, summarizeScriptSynopsis } from '../engine/studioGeneration';
+import type {
+  Asset,
+  AssetType,
+  Episode,
+  Project,
+  Shot,
+  SkillCartridge,
+} from '../types/studio';
 import {
   VIDEO_PROVIDER_ADAPTERS,
+  getActivePromptVersion,
   getProviderAdapter,
-  loadPreferredProviderId,
-  savePreferredProviderId,
-} from '../providers/providerRegistry';
+  hasUntranslatedH3Chinese,
+  synthesizeAssetImagePrompt,
+} from '../machine/compileEngine';
 import { storageAdapter } from '../lib/storageAdapter';
+import {
+  areAllAssetsGenerated,
+  getActiveShotVideoTake,
+  getShotVideoTakes,
+  isEpisodeStoryboardComplete,
+  readUploadedScriptFile,
+  summarizeScriptSynopsis,
+} from '../lib/simpleModeHelpers';
 import { ResilientImage } from './ResilientImage';
+import { CanvasCandidateStrip } from './CanvasCandidateStrip';
+import type { CanvasCandidate } from '../lib/yoyoCanvasClient';
+
+export interface SimpleOneClickInput {
+  title: string;
+  synopsis: string;
+  scriptDraft?: string;
+  cartridgeId: string | null;
+  targetDurationSec: number;
+  aspectRatio: Project['aspectRatio'];
+  createNewProject: boolean;
+}
 
 interface SimpleStudioViewProps {
   project: Project;
-  aiConfigured: boolean;
+  episode: Episode | undefined;
+  activeCartridge: SkillCartridge | null;
+  publishedCartridges: SkillCartridge[];
   pipelineBusy: boolean;
   pipelineProgress: string;
   canvasBusy?: boolean;
-  canvasCandidates?: Record<string, CanvasCandidate[]>;
+  generatingAssetIds?: Set<string>;
   generatingShotIds?: Set<string>;
+  canvasCandidates?: Record<string, CanvasCandidate[]>;
+  onSwitchEpisode: (episodeId: string) => void;
+  onInsertOrSwapCartridge: (cartridge: SkillCartridge, reason: string) => void;
+  onRunOneClick: (input: SimpleOneClickInput) => void;
+  onRegenerateScenes: () => void;
+  onRunPrepAssets: () => void;
+  onGenerateShotsPipeline: (regenerateAll?: boolean) => void;
+  onUpdateProject: (updater: (prev: Project) => Project, runQA?: boolean) => void;
   onSyncToCanvas?: () => void;
-  onOpenInCanvas?: (focusNodeId?: string) => void;
-  onGenerateAssetInCanvas?: (assetId: string) => void;
-  onBatchGenerateAssetsInCanvas?: () => void;
+  onGenerateAssetInCanvas?: (asset: Asset) => void;
   onAdoptAssetCandidate?: (assetId: string, candidate: CanvasCandidate) => void;
-  onGenerateShotInCanvas?: (shotId: string) => void;
-  onBatchGenerateShotsInCanvas?: () => void;
+  onBatchGenerateAssetsInCanvas?: () => void;
+  onGenerateShotInCanvas?: (shot: Shot, providerId: string) => void;
+  onBatchGenerateShotsInCanvas?: (providerId: string) => void;
   onSelectShotTake?: (shotId: string, nodeId: string) => void;
-  onMergeFinalVideo?: () => void;
-  onRunOneClick: (draftInput: {
-    title: string;
-    synopsis: string;
-    scriptDraft?: string;
-    genre: string;
-    targetDurationSec: number;
-    aspectRatio: Project['aspectRatio'];
-    visualStyle: string;
-    maxClipDurationSec: number;
-    createNewProject: boolean;
-  }) => void;
-  onRegenerateStoryPipeline?: () => void;
-  onGenerateAssetsPipeline?: () => void;
-  onGenerateShotsPipeline?: () => void;
-  onUpdateProject: (updater: (prev: Project) => Project, logSummary?: string) => void;
+  onMergeFinalVideo?: (orderedNodeIds: string[], title: string) => void;
   onOpenSettings: () => void;
   onSwitchToPro: () => void;
   onExportMarkdown: (providerId: string) => void;
+  onTranslateH3Prompts?: (shotIds?: string[], force?: boolean) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -84,91 +100,145 @@ const IDEA_PRESETS = [
   {
     label: '科幻悬疑短片',
     title: '深海信标',
-    genre: '科幻悬疑短片',
     targetDurationSec: 60,
     aspectRatio: '2.39:1' as const,
-    visualStyle: '35mm 电影胶片质感，深海冷蓝与琥珀暖光强对比',
-    synopsis: '一名深海潜水员在海底沉船废墟中，发现一座仍在规律闪烁的旧时代琥珀色信标，靠近后竟听见自己失踪多年的搭档在无线电里呼救。',
+    synopsis:
+      '一名深海潜水员在海底沉船废墟中，发现一座仍在规律闪烁的旧时代琥珀色信标，靠近后竟听见自己失踪多年的搭档在无线电里呼救。',
   },
   {
     label: '国风产品宣传',
     title: '青瓷茶韵',
-    genre: '国风产品宣传片',
     targetDurationSec: 30,
     aspectRatio: '16:9' as const,
-    visualStyle: '东方极简美学，柔和自然窗光，高质感微距实拍',
-    synopsis: '清晨薄雾的江南茶室里，制茶师将沸水注入手工青瓷壶，茶烟袅袅升起，镜头从茶叶舒展微距缓缓拉远到窗外竹林。',
+    synopsis:
+      '清晨薄雾的江南茶室里，制茶师将沸水注入手工青瓷壶，茶烟袅袅升起，镜头从茶叶舒展微距缓缓拉远到窗外竹林。',
   },
   {
-    label: '治愈日常 Vlog',
-    title: '周末面包店',
-    genre: '治愈日常 Vlog',
+    label: '竖屏高能短剧',
+    title: '凌晨三点的来电',
     targetDurationSec: 45,
     aspectRatio: '9:16' as const,
-    visualStyle: '日系暖调胶片感，柔和晨光，轻快生活气息',
-    synopsis: '早晨六点的街角面包店，刚出炉的可颂冒着热气，年轻店主把木牌翻成营业中，第一缕阳光照在玻璃橱窗上。',
+    synopsis:
+      '加班到凌晨三点的年轻设计师接到一通陌生来电，对方准确说出她下一秒要推开的电梯门里站着谁，反转在三十秒内连续爆发。',
   },
 ];
 
 export function SimpleStudioView({
   project,
-  aiConfigured,
+  episode,
+  activeCartridge,
+  publishedCartridges,
   pipelineBusy,
   pipelineProgress,
   canvasBusy = false,
-  canvasCandidates = {},
+  generatingAssetIds = new Set(),
   generatingShotIds = new Set(),
+  canvasCandidates = {},
+  onSwitchEpisode,
+  onInsertOrSwapCartridge,
+  onRunOneClick,
+  onRegenerateScenes,
+  onRunPrepAssets,
+  onGenerateShotsPipeline,
+  onUpdateProject,
   onSyncToCanvas,
-  onOpenInCanvas,
   onGenerateAssetInCanvas,
-  onBatchGenerateAssetsInCanvas,
   onAdoptAssetCandidate,
+  onBatchGenerateAssetsInCanvas,
   onGenerateShotInCanvas,
   onBatchGenerateShotsInCanvas,
   onSelectShotTake,
   onMergeFinalVideo,
-  onRunOneClick,
-  onRegenerateStoryPipeline,
-  onGenerateAssetsPipeline,
-  onGenerateShotsPipeline,
-  onUpdateProject,
   onOpenSettings,
   onSwitchToPro,
   onExportMarkdown,
+  onTranslateH3Prompts,
   onNotify,
 }: SimpleStudioViewProps) {
-  const isEmptyProject = project.shots.length === 0;
-  const hasGeneratedStory =
-    project.stage === 'scene_breakdown' ||
-    project.assets.length > 0 ||
-    project.shots.length > 0 ||
-    project.scenes.length > 1 ||
-    (project.scenes[0] && project.scenes[0].title !== '开场主场景');
-  const [composerOpen, setComposerOpen] = useState(isEmptyProject && !hasGeneratedStory);
-  const [storyReviewExpanded, setStoryReviewExpanded] = useState(true);
+  const scenes = episode?.scenes ?? [];
+  const shots = episode?.shots ?? [];
+  const isEmptyProject = shots.length === 0 && scenes.length === 0 && project.assets.length === 0;
+
+  const [composerOpen, setComposerOpen] = useState(isEmptyProject);
+  const [storyExpanded, setStoryExpanded] = useState(true);
+  const [scriptPreviewExpanded, setScriptPreviewExpanded] = useState(false);
+  const [assetsExpanded, setAssetsExpanded] = useState(true);
+  const [confirmBatchVideoOpen, setConfirmBatchVideoOpen] = useState(false);
   const [createNewMode, setCreateNewMode] = useState(false);
 
-  const [titleInput, setTitleInput] = useState(isEmptyProject ? project.title : '');
-  const [synopsisInput, setSynopsisInput] = useState(isEmptyProject ? project.synopsis : '');
-  const [scriptDraftInput, setScriptDraftInput] = useState(
-    isEmptyProject ? project.story.scriptDraft : ''
-  );
+  const [titleInput, setTitleInput] = useState(project.title);
+  const [synopsisInput, setSynopsisInput] = useState(project.synopsis);
+  const [scriptDraftInput, setScriptDraftInput] = useState(episode?.inputScript ?? '');
   const [scriptFileName, setScriptFileName] = useState('');
   const scriptFileRef = useRef<HTMLInputElement | null>(null);
-  const [genreInput, setGenreInput] = useState(project.genre || '科幻悬疑短片');
+  const [cartridgeIdInput, setCartridgeIdInput] = useState<string>(
+    project.cartridgeId ?? publishedCartridges[0]?.manifest.id ?? ''
+  );
   const [durationInput, setDurationInput] = useState<number>(project.targetDurationSec || 60);
   const [aspectInput, setAspectInput] = useState<Project['aspectRatio']>(project.aspectRatio);
-  const [styleInput, setStyleInput] = useState(project.visualStyle);
-  const [maxClipInput, setMaxClipInput] = useState<number>(project.maxClipDurationSec ?? 8);
 
-  const [providerId, setProviderId] = useState<string>(() => loadPreferredProviderId());
-  const updateProviderId = (nextId: string) => {
-    setProviderId(nextId);
-    savePreferredProviderId(nextId);
-  };
+  // Sync composer inputs when switching project so each project displays its own synopsis and script.
+  useEffect(() => {
+    setCreateNewMode(false);
+    setComposerOpen(isEmptyProject);
+    setScriptPreviewExpanded(false);
+    setScriptFileName('');
+    setTitleInput(project.title);
+    setSynopsisInput(project.synopsis);
+    setScriptDraftInput(episode?.inputScript ?? '');
+    setCartridgeIdInput(project.cartridgeId ?? publishedCartridges[0]?.manifest.id ?? '');
+    setDurationInput(project.targetDurationSec || 60);
+    setAspectInput(project.aspectRatio);
+  }, [project.id]);
+
+  // Sync episode script input when switching episodes within the same project.
+  useEffect(() => {
+    if (createNewMode) return;
+    setScriptFileName('');
+    setSynopsisInput(project.synopsis);
+    setScriptDraftInput(episode?.inputScript ?? '');
+  }, [episode?.id]);
+
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [uploadingAssetId, setUploadingAssetId] = useState<string | null>(null);
   const [previewImage, setPreviewImage] = useState<{ src: string; title: string } | null>(null);
+
+  const providerId = project.preferredProviderId || VIDEO_PROVIDER_ADAPTERS[0].config.id;
+  const providerAdapter = getProviderAdapter(providerId);
+  const autoTranslatedH3KeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (providerId !== 'minimax_h3' || !onTranslateH3Prompts || pipelineBusy) return;
+    const pendingIds: string[] = [];
+    for (const sh of shots) {
+      const pv = getActivePromptVersion(sh);
+      if (!pv) continue;
+      const key = `${sh.id}:${pv.sourceHash}`;
+      if (autoTranslatedH3KeysRef.current.has(key)) continue;
+      const ap = providerAdapter.adaptPrompt({
+        project,
+        shot: sh,
+        promptVersion: pv,
+        cartridge: activeCartridge,
+      }).adaptedPrompt;
+      if (hasUntranslatedH3Chinese(ap)) {
+        autoTranslatedH3KeysRef.current.add(key);
+        pendingIds.push(sh.id);
+      }
+    }
+    if (pendingIds.length > 0) {
+      onTranslateH3Prompts(pendingIds, false);
+    }
+  }, [providerId, shots, pipelineBusy, project.id, episode?.id]);
+  const allAssetsGenerated = areAllAssetsGenerated(project);
+  const isStoryboardComplete = isEpisodeStoryboardComplete(episode);
+
+  const readyVideoShots = episode
+    ? shots
+        .map((sh) => ({ shot: sh, take: getActiveShotVideoTake(episode, sh) }))
+        .filter((item) => Boolean(item.take?.videoUrl))
+    : [];
+  const pendingVideoShotCount = shots.length - readyVideoShots.length;
 
   const copyText = async (key: string, text: string, label: string) => {
     try {
@@ -181,26 +251,74 @@ export function SimpleStudioView({
     }
   };
 
+  const handleUploadScriptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = await readUploadedScriptFile(file);
+      const prevScript = scriptDraftInput.trim();
+      const prevSynopsis = synopsisInput.trim();
+      setScriptDraftInput(parsed.content);
+      setScriptFileName(file.name);
+      if (!titleInput.trim() && parsed.title) {
+        setTitleInput(parsed.title);
+      }
+      if (!prevSynopsis || prevSynopsis === prevScript) {
+        setSynopsisInput(summarizeScriptSynopsis(parsed.content));
+      }
+      onNotify(`已导入剧本《${file.name}》（${parsed.content.length} 字），将忠实按原剧本拆场。`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '读取剧本文件失败');
+    }
+  };
+
   const handleUploadAssetImage = async (asset: Asset, file: File) => {
     setUploadingAssetId(asset.id);
     try {
-      const imported = await storageAdapter.importAssetFile(project.id, file);
-      onUpdateProject(
-        (prev) => ({
-          ...prev,
-          assets: prev.assets.map((a) =>
-            a.id === asset.id
-              ? {
-                  ...a,
-                  referenceImageUrl: imported.assetUrl,
-                  referenceStorageKey: imported.storageKey,
-                  updatedAt: new Date().toISOString(),
-                }
-              : a
-          ),
-        }),
-        `为资产 ${asset.name} 上传参考图`
-      );
+      if (storageAdapter.isDesktop()) {
+        const imported = await storageAdapter.importAssetFile(project.id, file);
+        onUpdateProject(
+          (prev) => ({
+            ...prev,
+            assets: prev.assets.map((a) =>
+              a.id === asset.id
+                ? {
+                    ...a,
+                    referenceImageUrl: imported.assetUrl,
+                    referenceStorageKey: imported.storageKey,
+                    referenceAuthority: a.referenceAuthority || `${a.code} 上传参考图（${file.name}）`,
+                    updatedAt: new Date().toISOString(),
+                  }
+                : a
+            ),
+          }),
+          true
+        );
+      } else {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('读取图片失败'));
+          reader.readAsDataURL(file);
+        });
+        onUpdateProject(
+          (prev) => ({
+            ...prev,
+            assets: prev.assets.map((a) =>
+              a.id === asset.id
+                ? {
+                    ...a,
+                    referenceImageUrl: dataUrl,
+                    referenceAuthority: a.referenceAuthority || `${a.code} 上传参考图（${file.name}）`,
+                    updatedAt: new Date().toISOString(),
+                  }
+                : a
+            ),
+          }),
+          true
+        );
+      }
       onNotify(`已为「${asset.name}」上传参考图`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '上传参考图失败');
@@ -218,86 +336,162 @@ export function SimpleStudioView({
     setScriptFileName('');
   };
 
-  const handleUploadScriptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const parsed = await readUploadedScriptFile(file);
-      setScriptDraftInput(parsed.content);
-      setScriptFileName(file.name);
-      if (!titleInput.trim() && parsed.title) {
-        setTitleInput(parsed.title);
-      }
-      onNotify(`已导入剧本《${file.name}》（${parsed.content.length} 字），将忠实按原剧本拆场。`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : '读取剧本文件失败');
-    }
-  };
-
   const handleSubmitPipeline = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanScript = scriptDraftInput.trim();
     const effectiveSynopsis =
       synopsisInput.trim() || (cleanScript ? summarizeScriptSynopsis(cleanScript) : '');
     if (!effectiveSynopsis && !cleanScript) {
-      onNotify('请上传自有剧本，或写几句话创意让 AI 自由发挥。');
+      onNotify('请上传自有剧本，或输入几句话创意梗概。');
       return;
     }
+    setComposerOpen(false);
     onRunOneClick({
-      title: titleInput.trim() || effectiveSynopsis.slice(0, 12),
+      title: titleInput.trim() || effectiveSynopsis.slice(0, 14),
       synopsis: effectiveSynopsis,
       scriptDraft: cleanScript || undefined,
-      genre: genreInput.trim() || 'AI 创意短片',
+      cartridgeId: cartridgeIdInput || null,
       targetDurationSec: Math.min(3600, Math.max(10, Number(durationInput) || 60)),
       aspectRatio: aspectInput,
-      visualStyle: styleInput.trim() || '自然写实电影质感',
-      maxClipDurationSec: Math.min(30, Math.max(2, Number(maxClipInput) || 8)),
       createNewProject: createNewMode,
     });
   };
 
-  const providerAdapter = getProviderAdapter(providerId);
+  const handleMergeClick = () => {
+    if (!onMergeFinalVideo || !episode) return;
+    const orderedNodeIds = readyVideoShots
+      .map((item) => item.take?.nodeId)
+      .filter((id): id is string => Boolean(id));
+    if (orderedNodeIds.length < 2) {
+      onNotify('至少需要 2 个已关联画布节点的出片镜头才能合成成片。');
+      return;
+    }
+    onMergeFinalVideo(orderedNodeIds, `${project.title} · ${episode.title} 成片`);
+  };
+
+  const renderStoryboardActionBar = () => (
+    <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="space-y-1">
+        <p className="text-xs font-semibold text-zinc-900">
+          确认剧本与资产后，一键生成分镜并自动编译视频 Prompt
+        </p>
+        <p className="text-xs text-zinc-500">
+          {pipelineBusy
+            ? pipelineProgress
+            : '默认只补全当前分集尚未生成分镜的场次；写入后自动执行确定性编译。'}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        {!isStoryboardComplete && (
+          <button
+            type="button"
+            disabled={pipelineBusy || scenes.length === 0}
+            onClick={() => onGenerateShotsPipeline(false)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+          >
+            <Film className="h-3.5 w-3.5" />
+            <span>
+              {pipelineBusy
+                ? '生成中...'
+                : shots.length > 0
+                  ? '补全缺失分镜 Prompt'
+                  : '第 3 步：生成分镜与视频 Prompt'}
+            </span>
+          </button>
+        )}
+        {shots.length > 0 && (
+          <button
+            type="button"
+            disabled={pipelineBusy}
+            onClick={() => onGenerateShotsPipeline(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-zinc-200 bg-white text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${pipelineBusy ? 'animate-spin' : ''}`} />
+            <span>重新生成全部分镜</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
 
   return (
-    <div className="max-w-[1100px] mx-auto px-4 sm:px-6 lg:px-8 py-7 space-y-7">
+    <div className="max-w-[1100px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
       {/* Top Action Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold tracking-tight text-[#111827]">{project.title}</h1>
-            <span className="px-2 py-0.5 rounded bg-[#EEF1F5] text-[11px] font-medium text-[#475569]">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-zinc-900 truncate">
+              {project.title}
+            </h1>
+            <span className="px-2 py-0.5 rounded bg-zinc-200/70 text-[11px] font-medium text-zinc-700">
               {project.aspectRatio}
             </span>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-50 border border-orange-200 text-[11px] font-medium text-[#C2410C]">
+              <Disc3 className="h-3 w-3" />
+              {activeCartridge ? activeCartridge.manifest.name : '未选卡带（裸机）'}
+            </span>
+            {project.episodes.length > 1 && episode && (
+              <select
+                aria-label="切换分集"
+                value={episode.id}
+                onChange={(e) => onSwitchEpisode(e.target.value)}
+                className="rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-xs font-medium text-zinc-800"
+              >
+                {project.episodes.map((ep) => (
+                  <option key={ep.id} value={ep.id}>
+                    {ep.id} · {ep.title}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
-          <p className="text-sm text-[#64748B] mt-1 line-clamp-2">{project.synopsis}</p>
+          <p className="text-xs sm:text-sm text-zinc-500 mt-1 line-clamp-2">{project.synopsis}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleStartNewIdea}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-200 bg-white text-xs font-medium text-zinc-900 hover:bg-zinc-50"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>写个新创意</span>
           </button>
+          {!composerOpen && (
+            <button
+              type="button"
+              onClick={() => {
+                setCreateNewMode(false);
+                setTitleInput(project.title);
+                setSynopsisInput(project.synopsis);
+                setScriptDraftInput(episode?.inputScript ?? '');
+                setCartridgeIdInput(project.cartridgeId ?? '');
+                setDurationInput(project.targetDurationSec || 60);
+                setAspectInput(project.aspectRatio);
+                setComposerOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-200 bg-white text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>修改剧情 / 换卡带</span>
+            </button>
+          )}
           {onSyncToCanvas && !isEmptyProject && (
             <button
               type="button"
               disabled={canvasBusy}
               onClick={onSyncToCanvas}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-200 bg-white text-xs font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-50"
             >
               <Layers className="h-3.5 w-3.5 text-[#C2410C]" />
               <span>{project.canvasBinding?.canvasProjectId ? '增量同步画布' : '同步到画布'}</span>
             </button>
           )}
-          {!isEmptyProject && (
+          {shots.length > 0 && (
             <button
               type="button"
               onClick={() => onExportMarkdown(providerId)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-200 bg-white text-xs font-medium text-zinc-900 hover:bg-zinc-50"
             >
               <Download className="h-3.5 w-3.5" />
               <span>导出全部 Prompt</span>
@@ -306,36 +500,31 @@ export function SimpleStudioView({
           <button
             type="button"
             onClick={onOpenSettings}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#334155] hover:text-[#111827] hover:bg-[#F8FAFC]"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-200 bg-white text-xs font-medium text-zinc-700 hover:bg-zinc-50"
           >
-            <SlidersHorizontal className="h-3.5 w-3.5 text-[#64748B]" />
+            <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-500" />
             <span>模型设置</span>
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${aiConfigured ? 'bg-[#16A34A]' : 'bg-[#EA580C]'}`}
-              title={aiConfigured ? 'AI 模型已就绪' : 'AI 模型未配置'}
-            />
           </button>
           <button
             type="button"
             onClick={onSwitchToPro}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] text-xs font-medium text-[#475569] hover:text-[#111827]"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-600 hover:text-zinc-900"
           >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span>切换专业导演模式</span>
+            <span>切换专业模式</span>
           </button>
         </div>
       </div>
 
-      {/* One-Click Idea Composer */}
-      {(composerOpen || (isEmptyProject && !hasGeneratedStory)) && (
-        <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-4">
-          <div className="flex items-center justify-between gap-3">
+      {/* Idea / Script Composer */}
+      {(composerOpen || isEmptyProject) && (
+        <section className="rounded-xl border border-zinc-200 bg-white p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-bold text-[#111827]">
-                {createNewMode ? '新建创意：一句话生成全片资产与分镜 Prompt' : '一句话想法 → 一键生成全片'}
+              <h2 className="text-base font-bold text-zinc-900">
+                {createNewMode ? '新建创意 / 导入剧本' : '输入创意或上传剧本，一键拆场建档'}
               </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                写下你想拍的画面或故事，系统自动帮你拆出「角色/场景生图 Prompt」和「逐镜头视频 Prompt」。
+              <p className="text-xs text-zinc-500 mt-0.5">
+                手动选择技能卡带并填写故事或上传纯文本剧本，AI 自动完成筹备建档与物理拆场。
               </p>
             </div>
             {!isEmptyProject && (
@@ -345,15 +534,16 @@ export function SimpleStudioView({
                   setComposerOpen(false);
                   setCreateNewMode(false);
                 }}
-                className="text-xs text-[#64748B] hover:text-[#111827]"
+                className="text-xs text-zinc-500 hover:text-zinc-900"
               >
                 收起
               </button>
             )}
           </div>
 
+          {/* Presets */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-[#64748B]">试试灵感示例：</span>
+            <span className="text-[11px] font-medium text-zinc-500">快速试玩：</span>
             {IDEA_PRESETS.map((preset) => (
               <button
                 key={preset.label}
@@ -361,12 +551,12 @@ export function SimpleStudioView({
                 onClick={() => {
                   setTitleInput(preset.title);
                   setSynopsisInput(preset.synopsis);
-                  setGenreInput(preset.genre);
+                  setScriptDraftInput('');
+                  setScriptFileName('');
                   setDurationInput(preset.targetDurationSec);
                   setAspectInput(preset.aspectRatio);
-                  setStyleInput(preset.visualStyle);
                 }}
-                className="px-2.5 py-1 rounded-full bg-[#F1F5F9] hover:bg-[#E2E8F0] text-xs text-[#334155] transition-colors"
+                className="px-2.5 py-1 rounded-full border border-zinc-200 bg-zinc-50 text-xs text-zinc-700 hover:border-zinc-400 hover:text-zinc-900 transition-colors"
               >
                 {preset.label}
               </button>
@@ -374,135 +564,67 @@ export function SimpleStudioView({
           </div>
 
           <form onSubmit={handleSubmitPipeline} className="space-y-4">
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor="simple-synopsis" className="block text-xs font-medium text-[#334155]">
-                  {scriptDraftInput.trim()
-                    ? '补充一句话看点（选填 · 已载入自有剧本）'
-                    : '核心创意与故事梗概（未上传剧本时，AI 将据此自由发挥编写剧情）'}
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    ref={scriptFileRef}
-                    type="file"
-                    accept=".txt,.md,.markdown,.fountain,.srt,.csv,text/plain,text/markdown"
-                    onChange={(e) => void handleUploadScriptFile(e)}
-                    className="hidden"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => scriptFileRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[#DCE1E8] bg-[#FAFBFD] text-xs font-medium text-[#111827] hover:bg-[#F1F5F9]"
-                  >
-                    <Upload className="h-3.5 w-3.5 text-[#C2410C]" />
-                    <span>上传剧本 (.txt / .md)</span>
-                  </button>
-                </div>
-              </div>
-
-              {scriptDraftInput.trim() && (
-                <div className="rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] p-3 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#166534]">
-                      <FileText className="h-3.5 w-3.5 shrink-0" />
-                      <span>
-                        已载入自有剧本{scriptFileName ? `《${scriptFileName}》` : ''}（{scriptDraftInput.trim().length} 字）· 拆场将严守原剧本内容
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setScriptDraftInput('');
-                        setScriptFileName('');
-                      }}
-                      className="inline-flex items-center gap-1 text-xs text-[#64748B] hover:text-[#DC2626]"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>移除剧本</span>
-                    </button>
-                  </div>
-                  <textarea
-                    rows={4}
-                    value={scriptDraftInput}
-                    onChange={(e) => setScriptDraftInput(e.target.value)}
-                    aria-label="自有剧本正文"
-                    className="w-full rounded-md border border-[#DCE1E8] bg-white px-3 py-2 text-xs text-[#111827] leading-relaxed focus:border-[#18181B] focus:outline-none"
-                  />
-                </div>
-              )}
-
-              <textarea
-                id="simple-synopsis"
-                rows={3}
-                value={synopsisInput}
-                onChange={(e) => setSynopsisInput(e.target.value)}
-                placeholder={
-                  scriptDraftInput.trim()
-                    ? '可选补充一句核心基调或看点；留空将直接按上方自有剧本拆解...'
-                    : '例如：雨夜街角面馆，深夜打烊前走进一位浑身湿透却提着干爽旧皮箱的陌生客人...（不传剧本时 AI 会围绕创意自由发挥）'
-                }
-                className="w-full rounded-lg border border-[#DCE1E8] bg-[#FAFBFD] px-3.5 py-2.5 text-sm text-[#111827] placeholder:text-[#94A3B8] focus:border-[#18181B] focus:bg-white focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {/* Cartridge Manual Selection + Basic Params */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
-                <label htmlFor="simple-title" className="block text-xs text-[#64748B] mb-1">
-                  片名（可留空自动生成）
+                <label htmlFor="simple-cartridge" className="block text-xs font-medium text-zinc-600 mb-1">
+                  技能卡带（手动选择）
+                </label>
+                <select
+                  id="simple-cartridge"
+                  value={cartridgeIdInput}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setCartridgeIdInput(nextId);
+                    if (!createNewMode && nextId && nextId !== project.cartridgeId) {
+                      const picked = publishedCartridges.find((c) => c.manifest.id === nextId);
+                      if (picked) {
+                        onInsertOrSwapCartridge(picked, '极简模式手动切换卡带');
+                      }
+                    }
+                  }}
+                  className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900"
+                >
+                  <option value="">暂不插带（裸机）</option>
+                  {publishedCartridges.map((c) => (
+                    <option key={c.manifest.id} value={c.manifest.id}>
+                      {c.manifest.name} (v{c.manifest.version})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="simple-title" className="block text-xs font-medium text-zinc-600 mb-1">
+                  片名
                 </label>
                 <input
                   id="simple-title"
                   type="text"
                   value={titleInput}
                   onChange={(e) => setTitleInput(e.target.value)}
-                  placeholder="例如：雨夜面馆"
-                  className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-1.5 text-xs text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
+                  placeholder="留空自动提取"
+                  className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900"
                 />
               </div>
               <div>
-                <label htmlFor="simple-genre" className="block text-xs text-[#64748B] mb-1">
-                  影片类型
-                </label>
-                <input
-                  id="simple-genre"
-                  type="text"
-                  value={genreInput}
-                  onChange={(e) => setGenreInput(e.target.value)}
-                  placeholder="例如：科幻悬疑 / 商业宣传 / 竖屏短剧"
-                  className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-1.5 text-xs text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="simple-aspect" className="block text-xs text-[#64748B] mb-1">
-                  画面比例
+                <label htmlFor="simple-aspect" className="block text-xs font-medium text-zinc-600 mb-1">
+                  画幅比例
                 </label>
                 <select
                   id="simple-aspect"
                   value={aspectInput}
                   onChange={(e) => setAspectInput(e.target.value as Project['aspectRatio'])}
-                  className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-1.5 text-xs text-[#111827]"
+                  className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900"
                 >
-                  <option value="16:9">16:9 横屏视频</option>
-                  <option value="9:16">9:16 竖屏短视频</option>
+                  <option value="16:9">16:9 横屏</option>
                   <option value="2.39:1">2.39:1 电影宽银幕</option>
-                  <option value="4:3">4:3 复古画幅</option>
+                  <option value="9:16">9:16 竖屏短剧</option>
+                  <option value="4:3">4:3 复古</option>
                 </select>
               </div>
               <div>
-                <label htmlFor="simple-style" className="block text-xs text-[#64748B] mb-1">
-                  画面风格
-                </label>
-                <input
-                  id="simple-style"
-                  type="text"
-                  value={styleInput}
-                  onChange={(e) => setStyleInput(e.target.value)}
-                  className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-1.5 text-xs text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="simple-duration" className="block text-xs text-[#64748B] mb-1">
-                  目标总长（秒）
+                <label htmlFor="simple-duration" className="block text-xs font-medium text-zinc-600 mb-1">
+                  目标时长 (秒)
                 </label>
                 <input
                   id="simple-duration"
@@ -510,231 +632,285 @@ export function SimpleStudioView({
                   min={10}
                   max={3600}
                   value={durationInput}
-                  onChange={(e) => setDurationInput(Number(e.target.value))}
-                  className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-1.5 text-xs font-mono text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="simple-max-clip" className="block text-xs text-[#64748B] mb-1">
-                  单镜最长（秒）
-                </label>
-                <input
-                  id="simple-max-clip"
-                  type="number"
-                  min={2}
-                  max={30}
-                  value={maxClipInput}
-                  onChange={(e) => setMaxClipInput(Number(e.target.value))}
-                  className="w-full rounded-md border border-[#DCE1E8] bg-[#FAFBFD] px-3 py-1.5 text-xs font-mono text-[#111827] focus:border-[#18181B] focus:bg-white focus:outline-none"
+                  onChange={(e) => setDurationInput(Number(e.target.value) || 60)}
+                  className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-mono text-zinc-900"
                 />
               </div>
             </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-              {!aiConfigured ? (
-                <div className="text-xs text-[#C2410C] flex items-center gap-2">
-                  <span>当前未配置可用 AI 模型，点击按钮会先带你去配置。</span>
+            {/* Synopsis + Script Upload */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="simple-synopsis" className="text-xs font-medium text-zinc-700">
+                  剧情梗概 / 故事创意
+                </label>
+                <div className="flex items-center gap-2">
+                  {scriptDraftInput.trim() &&
+                    synopsisInput.trim() !== summarizeScriptSynopsis(scriptDraftInput) && (
+                      <button
+                        type="button"
+                        onClick={() => setSynopsisInput(summarizeScriptSynopsis(scriptDraftInput))}
+                        className="px-2 py-1 rounded-md border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 transition-colors"
+                      >
+                        从原文提炼梗概
+                      </button>
+                    )}
+                  <input
+                    ref={scriptFileRef}
+                    type="file"
+                    accept=".txt,.md,.fountain,.srt,text/plain,text/markdown"
+                    className="hidden"
+                    onChange={handleUploadScriptFile}
+                  />
                   <button
                     type="button"
-                    onClick={onOpenSettings}
-                    className="underline font-semibold hover:text-[#9A3412]"
+                    onClick={() => scriptFileRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-orange-200 bg-orange-50 text-xs font-medium text-[#C2410C] hover:bg-orange-100 transition-colors"
                   >
-                    现在去配置
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>{scriptFileName ? `已上传：${scriptFileName}` : '上传剧情 / 剧本文件 (.txt/.md)'}</span>
                   </button>
                 </div>
-              ) : (
-                <div className="text-xs text-[#16A34A]">
-                  {pipelineBusy ? pipelineProgress : 'AI 模型已就绪 · 先生成剧本给您审核，过关后再提取资产'}
-                </div>
-              )}
+              </div>
+              <textarea
+                id="simple-synopsis"
+                rows={3}
+                value={synopsisInput}
+                onChange={(e) => setSynopsisInput(e.target.value)}
+                placeholder="用几句话描述你的故事、人物与核心冲突..."
+                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-900 leading-relaxed focus:border-zinc-900 focus:outline-none"
+              />
+            </div>
 
+            {/* Optional Full Script Textarea (shown when uploaded or user wants to paste full script) */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label htmlFor="simple-script" className="text-xs font-medium text-zinc-600">
+                  完整剧情 / 剧本原文（可选，上传后自动填入，拆场时忠实遵循原文）
+                </label>
+                {scriptDraftInput && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScriptDraftInput('');
+                      setScriptFileName('');
+                    }}
+                    className="text-[11px] text-zinc-400 hover:text-zinc-700"
+                  >
+                    清空原文
+                  </button>
+                )}
+              </div>
+              <textarea
+                id="simple-script"
+                rows={scriptDraftInput ? 6 : 2}
+                value={scriptDraftInput}
+                onChange={(e) => setScriptDraftInput(e.target.value)}
+                placeholder="可直接粘贴完整剧本或点击上方「上传剧情 / 剧本文件」导入..."
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50/60 px-3 py-2 text-xs text-zinc-800 leading-relaxed focus:bg-white focus:border-zinc-900 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+              <div className="text-xs text-zinc-500">
+                {pipelineBusy
+                  ? pipelineProgress
+                  : '将依次运行 AI 筹备解析（角色与资产建档）与本集物理拆场，全部结果与专业模式实时同步。'}
+              </div>
               <button
                 type="submit"
                 disabled={pipelineBusy}
-                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#18181B] text-sm font-medium text-white hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap shrink-0"
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-zinc-900 text-sm font-medium text-white hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
-                <Sparkles className="h-4 w-4" />
-                <span>{pipelineBusy ? '正在生成剧本...' : '第 1 步：生成总纲与剧本（待审核）'}</span>
+                {pipelineBusy ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4 text-[#FDBA74]" />
+                )}
+                <span>{pipelineBusy ? '正在执行 AI 拆场...' : '第 1 步：生成总纲、资产与拆场'}</span>
               </button>
             </div>
           </form>
         </section>
       )}
 
-      {/* Section 0: Script & Scene Review Gate */}
-      {hasGeneratedStory && project.scenes.length > 0 && (
-        <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-4">
+      {/* Step 1: Script & Scene Review */}
+      {scenes.length > 0 && episode && (
+        <section className="rounded-xl border border-zinc-200 bg-white p-5 sm:p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-bold text-[#111827] flex items-center gap-2">
+              <h2 className="text-base font-bold text-zinc-900 flex items-center gap-2">
                 <FileText className="h-4 w-4 text-[#C2410C]" />
-                <span>第 1 步：剧本与拆场审核（共 {project.scenes.length} 场）</span>
-                {project.assets.length > 0 ? (
-                  <span className="px-2 py-0.5 rounded bg-[#F0FDF4] border border-[#BBF7D0] text-[11px] font-medium text-[#166534]">
-                    已审核过关
-                  </span>
-                ) : (
-                  <span className="px-2 py-0.5 rounded bg-[#FFF7ED] border border-[#FED7AA] text-[11px] font-medium text-[#C2410C]">
-                    待审核过关
+                <span>第 1 步：剧本与拆场审核（共 {scenes.length} 场）</span>
+                {project.assets.length > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-emerald-700">
+                    已提取 {project.assets.length} 项资产
                   </span>
                 )}
               </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                可直接修改各场剧本台词与戏剧目标；不满意可点重生成，确认过关后再提取角色与场景资产。
+              <p className="text-xs text-zinc-500 mt-0.5">
+                可直接原地修改各场标题、戏剧目标与剧本段落；所有修改会同步到专业模式。
               </p>
             </div>
             <button
               type="button"
-              onClick={() => setStoryReviewExpanded((v) => !v)}
-              className="text-xs font-medium text-[#475569] hover:text-[#111827]"
+              onClick={() => setStoryExpanded((v) => !v)}
+              className="text-xs font-medium text-zinc-600 hover:text-zinc-900"
             >
-              {storyReviewExpanded ? '收起剧本详情' : '展开查看/修改剧本'}
+              {storyExpanded ? '收起场次详情' : '展开查看/修改'}
             </button>
           </div>
 
-          {storyReviewExpanded && (
-            <div className="space-y-4">
-              <div className="rounded-lg border border-[#ECEEF2] bg-[#FAFBFD] p-3.5 space-y-2">
-                <div>
-                  <span className="text-[11px] font-semibold text-[#64748B]">一句话梗概（Logline）：</span>
-                  <span className="text-xs text-[#111827]">{project.story.logline}</span>
-                </div>
-                {project.story.themeStatement && (
-                  <div>
-                    <span className="text-[11px] font-semibold text-[#64748B]">主题与动机：</span>
-                    <span className="text-xs text-[#334155]">{project.story.themeStatement}</span>
-                  </div>
-                )}
-                {project.story.beats.length > 0 && (
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1.5">
-                    {project.story.beats.map((beat) => (
-                      <div key={beat.id} className="rounded border border-[#E2E8F0] bg-white p-2.5">
-                        <div className="text-[11px] font-semibold text-[#C2410C]">
-                          {beat.act} · {beat.title}
-                        </div>
-                        <p className="text-[11px] text-[#475569] mt-1 leading-relaxed">{beat.summary}</p>
-                      </div>
-                    ))}
-                  </div>
-                )}
+          {episode.inputScript.trim() && (
+            <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 px-3.5 py-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-zinc-700">
+                  {episode.id} 本集剧本原文（{episode.inputScript.trim().length} 字）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setScriptPreviewExpanded((v) => !v)}
+                  className="text-[11px] font-medium text-zinc-600 hover:text-zinc-900"
+                >
+                  {scriptPreviewExpanded ? '收起原文' : '查看原文'}
+                </button>
               </div>
+              {scriptPreviewExpanded && (
+                <pre className="whitespace-pre-wrap font-sans text-xs text-zinc-700 leading-relaxed max-h-60 overflow-y-auto border-t border-zinc-200 pt-2">
+                  {episode.inputScript}
+                </pre>
+              )}
+            </div>
+          )}
 
-              <div className="space-y-3">
-                {project.scenes.map((sc) => (
-                  <div
-                    key={sc.id}
-                    className="rounded-lg border border-[#E2E8F0] bg-[#FAFBFD] p-3.5 space-y-2"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-[#C2410C]">{sc.id}</span>
-                        <input
-                          type="text"
-                          value={sc.title}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            onUpdateProject((prev) => ({
-                              ...prev,
-                              scenes: prev.scenes.map((item) =>
-                                item.id === sc.id ? { ...item, title: val } : item
-                              ),
-                            }));
-                          }}
-                          className="rounded border border-transparent hover:border-[#DCE1E8] focus:border-[#18181B] bg-transparent focus:bg-white px-1.5 py-0.5 text-xs font-semibold text-[#111827] focus:outline-none"
-                        />
-                      </div>
-                      <span className="text-[11px] text-[#64748B]">
-                        {sc.intExt} · {sc.timeOfDay} · {sc.weather}
-                      </span>
+          {storyExpanded && (
+            <div className="space-y-3">
+              {scenes.map((sc) => (
+                <div
+                  key={sc.id}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3.5 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-semibold text-[#C2410C]">{sc.id}</span>
+                      <input
+                        type="text"
+                        value={sc.title}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          onUpdateProject((prev) => ({
+                            ...prev,
+                            episodes: prev.episodes.map((ep) =>
+                              ep.id === episode.id
+                                ? {
+                                    ...ep,
+                                    scenes: ep.scenes.map((item) =>
+                                      item.id === sc.id ? { ...item, title: val } : item
+                                    ),
+                                  }
+                                : ep
+                            ),
+                          }));
+                        }}
+                        className="rounded border border-transparent hover:border-zinc-300 focus:border-zinc-900 bg-transparent focus:bg-white px-1.5 py-0.5 text-xs font-semibold text-zinc-900 focus:outline-none"
+                      />
                     </div>
-                    <input
-                      type="text"
-                      value={sc.dramaticGoal}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        onUpdateProject((prev) => ({
-                          ...prev,
-                          scenes: prev.scenes.map((item) =>
-                            item.id === sc.id ? { ...item, dramaticGoal: val } : item
-                          ),
-                        }));
-                      }}
-                      placeholder="本场戏剧目标..."
-                      className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1 text-xs text-[#334155] focus:border-[#18181B] focus:outline-none"
-                    />
-                    <textarea
-                      rows={3}
-                      value={sc.scriptSegment}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        onUpdateProject((prev) => ({
-                          ...prev,
-                          scenes: prev.scenes.map((item) =>
-                            item.id === sc.id ? { ...item, scriptSegment: val } : item
-                          ),
-                        }));
-                      }}
-                      className="w-full rounded border border-[#DCE1E8] bg-white px-2.5 py-1.5 text-xs text-[#111827] leading-relaxed focus:border-[#18181B] focus:outline-none"
-                    />
+                    <span className="text-[11px] text-zinc-500">
+                      {sc.intExt} · {sc.timeOfDay} · {sc.weather}
+                    </span>
                   </div>
-                ))}
-              </div>
+                  <input
+                    type="text"
+                    value={sc.dramaticGoal}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      onUpdateProject((prev) => ({
+                        ...prev,
+                        episodes: prev.episodes.map((ep) =>
+                          ep.id === episode.id
+                            ? {
+                                ...ep,
+                                scenes: ep.scenes.map((item) =>
+                                  item.id === sc.id ? { ...item, dramaticGoal: val } : item
+                                ),
+                              }
+                            : ep
+                        ),
+                      }));
+                    }}
+                    placeholder="本场戏剧目标..."
+                    className="w-full rounded border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-700 focus:border-zinc-900 focus:outline-none"
+                  />
+                  <textarea
+                    rows={3}
+                    value={sc.scriptSegment}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      onUpdateProject((prev) => ({
+                        ...prev,
+                        episodes: prev.episodes.map((ep) =>
+                          ep.id === episode.id
+                            ? {
+                                ...ep,
+                                scenes: ep.scenes.map((item) =>
+                                  item.id === sc.id ? { ...item, scriptSegment: val } : item
+                                ),
+                              }
+                            : ep
+                        ),
+                      }));
+                    }}
+                    className="w-full rounded border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 leading-relaxed focus:border-zinc-900 focus:outline-none"
+                  />
+                </div>
+              ))}
             </div>
           )}
 
-          {(onRegenerateStoryPipeline || onGenerateAssetsPipeline) && (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-[#ECEEF2]">
-              <div className="text-xs text-[#64748B]">
-                {pipelineBusy
-                  ? pipelineProgress
-                  : project.assets.length === 0
-                    ? '请确认上方剧情与台词无误后，再进入资产提取。'
-                    : '如需大改剧情，可重生成剧本或修改上方场次后重新提取资产。'}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {onRegenerateStoryPipeline && (
-                  <button
-                    type="button"
-                    disabled={pipelineBusy}
-                    onClick={onRegenerateStoryPipeline}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-50"
-                  >
-                    <Sparkles className="h-3.5 w-3.5 text-[#C2410C]" />
-                    <span>不满意，重生成剧本</span>
-                  </button>
-                )}
-                {onGenerateAssetsPipeline && (
-                  <button
-                    type="button"
-                    disabled={pipelineBusy}
-                    onClick={onGenerateAssetsPipeline}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#18181B] text-white text-xs font-medium hover:bg-[#27272A] disabled:opacity-50"
-                  >
-                    <Check className="h-3.5 w-3.5" />
-                    <span>
-                      {project.assets.length > 0
-                        ? '按当前剧本重新提取资产'
-                        : '确认剧本过关，第 2 步：提取角色与场景资产'}
-                    </span>
-                  </button>
-                )}
-              </div>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-zinc-100">
+            <span className="text-xs text-zinc-500">
+              {pipelineBusy ? pipelineProgress : '确认场次无误后，可补充提取资产或直接进入分镜生成。'}
+            </span>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={pipelineBusy}
+                onClick={onRegenerateScenes}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-200 bg-white text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-[#C2410C]" />
+                <span>重新拆场</span>
+              </button>
+              <button
+                type="button"
+                disabled={pipelineBusy}
+                onClick={onRunPrepAssets}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#FDBA74]" />
+                <span>{project.assets.length > 0 ? '补充提取角色与资产' : '第 2 步：提取角色与场景资产'}</span>
+              </button>
             </div>
-          )}
+          </div>
         </section>
       )}
 
-      {/* Section 1: Assets & Image Generation Prompts */}
+      {/* Step 2: Assets & Reference Images */}
       {project.assets.length > 0 && (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-bold text-[#111827] flex items-center gap-2">
+              <h2 className="text-base font-bold text-zinc-900 flex items-center gap-2">
                 <ImageIcon className="h-4 w-4 text-[#C2410C]" />
-                <span>第 2 步：角色与场景资产（先出图，再拍片）</span>
+                <span>第 2 步：角色、场景与道具参考图（{project.assets.length} 项）</span>
+                {allAssetsGenerated && (
+                  <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-emerald-700">
+                    全部已配图
+                  </span>
+                )}
               </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                可直接点击「画布生图」自动出图并回填，或进入无限画布多卡抽卡后选定定妆。
+              <p className="text-xs text-zinc-500 mt-0.5">
+                可上传本地参考图、复制生图 Prompt，或在桌面端直接通过 YoYo 画布一键生图。
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -743,293 +919,187 @@ export function SimpleStudioView({
                   type="button"
                   disabled={canvasBusy}
                   onClick={onBatchGenerateAssetsInCanvas}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#18181B] text-white text-xs font-medium hover:bg-[#27272A] disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
                 >
-                  {canvasBusy ? (
-                    <Loader2 className="h-3.5 w-3.5 text-[#FBBF24] animate-spin" />
-                  ) : (
-                    <Zap className="h-3.5 w-3.5 text-[#FBBF24]" />
-                  )}
-                  <span>{canvasBusy ? '同步提交中...' : '一键画布出未出图资产'}</span>
+                  <Zap className="h-3.5 w-3.5 text-[#FBBF24]" />
+                  <span>批量画布生图</span>
                 </button>
               )}
-              <span className="text-xs text-[#64748B] tabular-nums">{project.assets.length} 项资产</span>
+              <button
+                type="button"
+                onClick={() => setAssetsExpanded((v) => !v)}
+                className="text-xs font-medium text-zinc-600 hover:text-zinc-900"
+              >
+                {assetsExpanded ? '收起资产卡片' : '展开资产卡片'}
+              </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {project.assets.map((asset) => {
-              const imgPrompt = asset.imagePrompt || synthesizeAssetImagePrompt(project, asset);
-              const isCopied = copiedKey === `ast-${asset.id}`;
-              return (
-                <div
-                  key={asset.id}
-                  className="rounded-lg border border-[#E2E8F0] bg-white p-4 space-y-3"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      {asset.referenceImageUrl ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewImage({ src: asset.referenceImageUrl!, title: asset.name })
-                          }
-                          title="点击查看大图"
-                          className="shrink-0 rounded-md overflow-hidden border border-[#E2E8F0] hover:border-[#18181B] transition-colors cursor-zoom-in"
-                        >
-                          <ResilientImage
-                            src={asset.referenceImageUrl}
-                            alt={asset.name}
-                            aspectClass="aspect-video"
-                            className="w-24 h-[54px] object-cover"
-                          />
-                        </button>
-                      ) : (
-                        <div className="w-24 h-[54px] rounded-md bg-[#F1F5F9] border border-[#E2E8F0] flex items-center justify-center text-[11px] font-mono text-[#64748B] shrink-0">
-                          {asset.code}
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-sm text-[#111827] truncate">
+          {assetsExpanded && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {project.assets.map((asset) => {
+                const imgSrc = asset.referenceImageUrl;
+                const imgPrompt =
+                  asset.imagePrompt || synthesizeAssetImagePrompt(project, asset);
+                const isCopied = copiedKey === `ast-${asset.id}`;
+                const isGenerating = generatingAssetIds.has(asset.id);
+                const isUploading = uploadingAssetId === asset.id;
+
+                return (
+                  <div
+                    key={asset.id}
+                    className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3 flex flex-col"
+                  >
+                    <div className="flex items-start gap-3">
+                      <div
+                        className={`w-28 shrink-0 rounded-lg overflow-hidden border border-zinc-200 ${
+                          imgSrc ? 'cursor-zoom-in' : ''
+                        }`}
+                        onClick={() => {
+                          if (imgSrc) setPreviewImage({ src: imgSrc, title: `${asset.code} · ${asset.name}` });
+                        }}
+                      >
+                        <ResilientImage
+                          src={imgSrc}
+                          alt={asset.name}
+                          title={asset.name}
+                          subtitle={ASSET_TYPE_LABELS[asset.type]}
+                          aspectClass="aspect-square"
+                        />
+                      </div>
+
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono text-[11px] font-bold text-[#C2410C]">
+                            {asset.code}
+                          </span>
+                          <span className="text-sm font-semibold text-zinc-900 truncate">
                             {asset.name}
                           </span>
-                          <span className="px-1.5 py-0.5 rounded bg-[#F1F5F9] text-[11px] text-[#475569] shrink-0">
+                          <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-[10px] text-zinc-600">
                             {ASSET_TYPE_LABELS[asset.type]}
                           </span>
+                        </div>
+                        <p className="text-xs text-zinc-500 line-clamp-2">{asset.summary}</p>
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <label className="inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 cursor-pointer">
+                            <Upload className="h-3 w-3" />
+                            <span>{isUploading ? '上传中...' : '上传参考图'}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              disabled={isUploading}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                if (file) void handleUploadAssetImage(asset, file);
+                              }}
+                            />
+                          </label>
+                          {onGenerateAssetInCanvas && (
+                            <button
+                              type="button"
+                              disabled={canvasBusy || isGenerating}
+                              onClick={() => onGenerateAssetInCanvas(asset)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#C2410C] text-white text-[11px] font-medium hover:bg-[#9A3412] disabled:opacity-60"
+                            >
+                              {isGenerating ? (
+                                <>
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                  <span>生图中</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Sparkles className="h-3 w-3" />
+                                  <span>{imgSrc ? '重新生图' : '画布生图'}</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {onAdoptAssetCandidate && (
+                      <CanvasCandidateStrip
+                        candidates={canvasCandidates[asset.id] ?? []}
+                        primaryNodeId={project.canvasBinding?.assetNodeMap[asset.id]}
+                        disabled={canvasBusy}
+                        onSelect={(cand) => onAdoptAssetCandidate(asset.id, cand)}
+                      />
+                    )}
+
+                    <div className="rounded-md bg-zinc-50 border border-zinc-200/80 p-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-zinc-500">生图 Prompt</span>
+                        <div className="flex items-center gap-2">
                           <button
                             type="button"
                             onClick={() => {
-                              const nextStatus = asset.status === '已锁定' ? '审核中' : '已锁定';
-                              onUpdateProject(
-                                (prev) => ({
-                                  ...prev,
-                                  assets: prev.assets.map((a) =>
-                                    a.id === asset.id
-                                      ? { ...a, status: nextStatus, updatedAt: new Date().toISOString() }
-                                      : a
-                                  ),
-                                }),
-                                `将资产 ${asset.code} 切换为「${nextStatus}」`
-                              );
-                            }}
-                            title={
-                              asset.status === '已锁定'
-                                ? '资产已锁定定版，点击可解除锁定'
-                                : '点击锁定资产定版'
-                            }
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-medium shrink-0 transition-colors ${
-                              asset.status === '已锁定'
-                                ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D] hover:bg-[#DCFCE7]'
-                                : 'border-[#E2E8F0] bg-white text-[#64748B] hover:border-[#18181B] hover:text-[#111827]'
-                            }`}
-                          >
-                            <Lock className="h-2.5 w-2.5" />
-                            <span>{asset.status === '已锁定' ? '已锁定' : '锁定'}</span>
-                          </button>
-                        </div>
-                        <p className="text-xs text-[#64748B] mt-0.5 line-clamp-2">{asset.summary}</p>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
-                      {onGenerateAssetInCanvas && (
-                        <button
-                          type="button"
-                          disabled={canvasBusy}
-                          onClick={() => onGenerateAssetInCanvas(asset.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#18181B] text-[11px] font-medium text-white hover:bg-[#27272A] disabled:opacity-50"
-                        >
-                          {canvasBusy ? (
-                            <Loader2 className="h-3 w-3 text-[#FBBF24] animate-spin" />
-                          ) : (
-                            <Zap className="h-3 w-3 text-[#FBBF24]" />
-                          )}
-                          <span>{canvasBusy ? '提交中...' : '画布生图'}</span>
-                        </button>
-                      )}
-                      {onOpenInCanvas && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenInCanvas(project.canvasBinding?.assetNodeMap[asset.id])}
-                          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-[11px] font-medium text-[#334155] hover:bg-[#F8FAFC]"
-                          title="拉开无限画布定位到此资产节点"
-                        >
-                          <ExternalLink className="h-3 w-3" />
-                          <span>精修</span>
-                        </button>
-                      )}
-                      <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-[11px] font-medium text-[#334155] hover:bg-[#F8FAFC] cursor-pointer">
-                        <Upload className="h-3 w-3" />
-                        <span>{uploadingAssetId === asset.id ? '上传中' : '传参考图'}</span>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            e.target.value = '';
-                            if (file) void handleUploadAssetImage(asset, file);
-                          }}
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  {(canvasCandidates[asset.id]?.length ?? 0) > 1 && onAdoptAssetCandidate && (
-                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                      <span className="text-[11px] text-[#64748B] shrink-0">
-                        画布抽卡({canvasCandidates[asset.id].length})：
-                      </span>
-                      {canvasCandidates[asset.id].map((cand, cIdx) => {
-                        const isPrimary = project.canvasBinding?.assetNodeMap[asset.id] === cand.nodeId;
-                        const thumbSrc =
-                          cand.filePath && isTauri()
-                            ? convertFileSrc(cand.filePath)
-                            : cand.mediaUrl || '';
-                        const label = cand.seq != null ? `#${String(cand.seq).padStart(2, '0')}` : `卡 ${cIdx + 1}`;
-                        return (
-                          <button
-                            key={cand.nodeId}
-                            type="button"
-                            onClick={() => onAdoptAssetCandidate(asset.id, cand)}
-                            title={`设为当前参考图：${cand.title || label}`}
-                            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] shrink-0 ${
-                              isPrimary
-                                ? 'border-[#16A34A] bg-[#F0FDF4] text-[#166534] font-medium'
-                                : 'border-[#DCE1E8] bg-white text-[#475569] hover:border-[#18181B]'
-                            }`}
-                          >
-                            {thumbSrc && (
-                              <img
-                                src={thumbSrc}
-                                alt={label}
-                                className="w-8 h-[18px] rounded-xs object-cover border border-[#E2E8F0]"
-                              />
-                            )}
-                            {isPrimary && <CheckCircle2 className="h-3 w-3 shrink-0" />}
-                            <span>{label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  <div className="rounded-md bg-[#FAFBFD] border border-[#ECEEF2] p-2.5 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-[#64748B]">资产生图 Prompt</span>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextPrompt = synthesizeAssetImagePrompt(project, asset);
-                            onUpdateProject(
-                              (prev) => ({
+                              const fresh = synthesizeAssetImagePrompt(project, asset);
+                              onUpdateProject((prev) => ({
                                 ...prev,
                                 assets: prev.assets.map((a) =>
-                                  a.id === asset.id ? { ...a, imagePrompt: nextPrompt } : a
+                                  a.id === asset.id ? { ...a, imagePrompt: fresh } : a
                                 ),
-                              }),
-                              `重新合成资产 ${asset.code} 生图提示词`
-                            );
-                            onNotify(`已按最新规范重新合成《${asset.name}》生图 Prompt`);
-                          }}
-                          title="按最新资产规范与当前属性重新生成生图 Prompt"
-                          className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-2 py-1 rounded-md border border-[#FDBA74] bg-[#FFF7ED] text-[11px] font-medium text-[#C2410C] hover:bg-[#FFEDD5]"
-                        >
-                          <Sparkles className="h-3 w-3 shrink-0" />
-                          <span>重新合成提示词</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => copyText(`ast-${asset.id}`, imgPrompt, `${asset.name} 生图 Prompt`)}
-                          className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 text-[11px] font-medium text-[#C2410C] hover:underline"
-                        >
-                          {isCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                          <span>{isCopied ? '已复制' : '复制生图 Prompt'}</span>
-                        </button>
+                              }));
+                              onNotify(`已重新合成「${asset.name}」生图 Prompt`);
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-600 hover:text-zinc-900"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>重合成</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => copyText(`ast-${asset.id}`, imgPrompt, `${asset.name} 生图 Prompt`)}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#C2410C] hover:underline"
+                          >
+                            {isCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                            <span>{isCopied ? '已复制' : '复制'}</span>
+                          </button>
+                        </div>
                       </div>
+                      <textarea
+                        rows={3}
+                        value={imgPrompt}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          onUpdateProject((prev) => ({
+                            ...prev,
+                            assets: prev.assets.map((a) =>
+                              a.id === asset.id ? { ...a, imagePrompt: val } : a
+                            ),
+                          }));
+                        }}
+                        className="w-full bg-transparent text-xs text-zinc-800 leading-relaxed focus:outline-none resize-none"
+                      />
                     </div>
-                    <textarea
-                      rows={4}
-                      value={imgPrompt}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        onUpdateProject((prev) => ({
-                          ...prev,
-                          assets: prev.assets.map((a) =>
-                            a.id === asset.id ? { ...a, imagePrompt: val } : a
-                          ),
-                        }));
-                      }}
-                      className="w-full bg-transparent text-xs text-[#111827] leading-relaxed focus:outline-none resize-none"
-                    />
                   </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {onGenerateShotsPipeline && (
-            <div className="rounded-lg border border-[#E2E8F0] bg-[#FAFBFD] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-1">
-                <p className="text-xs font-semibold text-[#111827]">
-                  资产补全并确认参考图后，再生成分镜与视频 Prompt
-                </p>
-                <p className="text-xs text-[#64748B]">
-                  {pipelineBusy
-                    ? pipelineProgress
-                    : `当前单镜最长限制为 ${project.maxClipDurationSec ?? 8} 秒，超出动作会自动拆分为多个短镜。`}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <label htmlFor="assets-step-max-clip" className="text-xs text-[#64748B]">
-                  单镜上限(秒)：
-                </label>
-                <input
-                  id="assets-step-max-clip"
-                  type="number"
-                  min={2}
-                  max={30}
-                  value={project.maxClipDurationSec ?? 8}
-                  onChange={(e) => {
-                    const sec = Math.min(30, Math.max(2, Number(e.target.value) || 8));
-                    onUpdateProject((prev) => ({ ...prev, maxClipDurationSec: sec }));
-                  }}
-                  className="w-16 rounded-md border border-[#DCE1E8] bg-white px-2 py-1.5 text-xs font-mono text-[#111827]"
-                />
-                <button
-                  type="button"
-                  disabled={pipelineBusy}
-                  onClick={onGenerateShotsPipeline}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#18181B] text-white text-xs font-medium hover:bg-[#27272A] disabled:opacity-50"
-                >
-                  <Film className="h-3.5 w-3.5" />
-                  <span>
-                    {pipelineBusy
-                      ? '生成中...'
-                      : project.shots.length > 0
-                        ? '按当前资产重生成分镜 Prompt'
-                        : '第 3 步：基于已定资产生成分镜与视频 Prompt'}
-                  </span>
-                </button>
-              </div>
+                );
+              })}
             </div>
           )}
+
+          {renderStoryboardActionBar()}
         </section>
       )}
 
-      {/* Section 2: Shots & Video Generation Prompts */}
-      {project.shots.length > 0 && (
+      {/* If scenes exist but no assets yet, still offer storyboard bar */}
+      {scenes.length > 0 && project.assets.length === 0 && renderStoryboardActionBar()}
+
+      {/* Step 3: Shots & Video Prompts */}
+      {shots.length > 0 && episode && (
         <section className="space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-bold text-[#111827] flex items-center gap-2">
+              <h2 className="text-base font-bold text-zinc-900 flex items-center gap-2">
                 <Film className="h-4 w-4 text-[#C2410C]" />
-                <span>第 3 步：逐镜头视频 Prompt 清单（{project.shots.length} 镜）</span>
+                <span>第 3 步：逐镜头视频 Prompt 清单（{shots.length} 镜）</span>
               </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                选择你使用的视频生成平台，直接复制对应 Prompt 去生成视频片段。
+              <p className="text-xs text-zinc-500 mt-0.5">
+                切换目标视频模型平台即可复制适配后的提示词，或在桌面端直接通过画布出片。
               </p>
             </div>
 
@@ -1038,21 +1108,24 @@ export function SimpleStudioView({
                 <button
                   type="button"
                   disabled={canvasBusy}
-                  onClick={onBatchGenerateShotsInCanvas}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#18181B] text-white text-xs font-medium hover:bg-[#27272A] disabled:opacity-50"
+                  onClick={() => setConfirmBatchVideoOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
                 >
                   <Zap className="h-3.5 w-3.5 text-[#FBBF24]" />
                   <span>批量画布拍未出片镜头</span>
                 </button>
               )}
-              <label htmlFor="simple-provider-select" className="text-xs text-[#64748B]">
+              <label htmlFor="simple-provider-select" className="text-xs text-zinc-500">
                 目标平台：
               </label>
               <select
                 id="simple-provider-select"
                 value={providerId}
-                onChange={(e) => updateProviderId(e.target.value)}
-                className="rounded-md border border-[#DCE1E8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827]"
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  onUpdateProject((prev) => ({ ...prev, preferredProviderId: nextId }), false);
+                }}
+                className="rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-900"
               >
                 {VIDEO_PROVIDER_ADAPTERS.map((ad) => (
                   <option key={ad.config.id} value={ad.config.id}>
@@ -1064,52 +1137,62 @@ export function SimpleStudioView({
           </div>
 
           <div className="space-y-3">
-            {project.shots.map((shot) => {
-              const scene = project.scenes.find((s) => s.id === shot.sceneId);
+            {shots.map((shot, idx) => {
+              const scene = scenes.find((s) => s.id === shot.sceneId);
+              const startSec = shots
+                .slice(0, idx)
+                .reduce((sum, s) => sum + (s.durationSec || 0), 0);
+              const endSec = startSec + (shot.durationSec || 0);
               const activeVer = getActivePromptVersion(shot);
-              const adapted = providerAdapter.adaptPrompt({
-                project,
-                shot,
-                masterPrompt: activeVer?.masterPrompt ?? '',
-                negativeConstraints: activeVer?.negativeConstraints ?? '',
-                continuityConstraints: activeVer?.continuityConstraints ?? '',
-              });
+              const adaptation = activeVer
+                ? providerAdapter.adaptPrompt({
+                    project,
+                    shot,
+                    promptVersion: activeVer,
+                    cartridge: activeCartridge,
+                  })
+                : null;
+              const adaptedPrompt = adaptation?.adaptedPrompt ?? '';
+              const chinesePrompt = adaptation?.chinesePrompt;
               const isCopied = copiedKey === `shot-${shot.id}`;
               const linkedAssets = shot.linkedAssetIds
                 .map((id) => project.assets.find((a) => a.id === id))
                 .filter((a): a is Asset => Boolean(a));
+              const videoTakes = getShotVideoTakes(episode, shot.id);
+              const activeTake = getActiveShotVideoTake(episode, shot);
+              const isGenerating = generatingShotIds.has(shot.id);
 
               return (
                 <div
                   key={shot.id}
-                  className="rounded-lg border border-[#E2E8F0] bg-white p-4 space-y-3"
+                  className="rounded-xl border border-zinc-200 bg-white p-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-mono text-xs font-bold text-[#C2410C]">{shot.code}</span>
-                      <span className="text-sm font-semibold text-[#111827]">{shot.title}</span>
-                      {scene && (
-                        <span className="text-xs text-[#64748B]">· {scene.title}</span>
-                      )}
+                      <span className="text-sm font-semibold text-zinc-900">{shot.title}</span>
+                      {scene && <span className="text-xs text-zinc-500">· {scene.title}</span>}
                     </div>
-                    <div className="flex items-center gap-2 text-xs text-[#64748B] font-mono">
+                    <div className="flex items-center gap-2 text-xs text-zinc-500 font-mono">
                       <span>{shot.shotScale}</span>
                       <span>·</span>
                       <span>{shot.cameraMovement}</span>
                       <span>·</span>
-                      <span>{shot.durationSec}s</span>
+                      <span>
+                        {startSec}-{endSec}s（{shot.durationSec}s）
+                      </span>
                     </div>
                   </div>
 
-                  <p className="text-xs text-[#334155] leading-relaxed">{shot.action}</p>
+                  <p className="text-xs text-zinc-700 leading-relaxed">{shot.action}</p>
 
                   {linkedAssets.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-[#64748B]">参考资产：</span>
+                      <span className="text-[11px] text-zinc-500">参考资产：</span>
                       {linkedAssets.map((la) => (
                         <span
                           key={la.id}
-                          className="px-2 py-0.5 rounded bg-[#F1F5F9] text-[11px] text-[#334155]"
+                          className="px-2 py-0.5 rounded bg-zinc-100 text-[11px] text-zinc-700"
                         >
                           {la.name}
                         </span>
@@ -1117,109 +1200,108 @@ export function SimpleStudioView({
                     </div>
                   )}
 
-                  <div className="rounded-md bg-[#FAFBFD] border border-[#ECEEF2] p-3 space-y-2">
+                  <div className="rounded-md bg-zinc-50 border border-zinc-200/80 p-3 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-[#64748B]">
+                      <span className="text-[11px] font-medium text-zinc-500">
                         {providerAdapter.config.name} 视频 Prompt
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {onGenerateShotInCanvas && (() => {
-                          const isGenerating = generatingShotIds.has(shot.id);
-                          const hasVideo = Boolean(
-                            shot.generatedVideoUrl ||
-                              shot.generatedVideoStorageKey ||
-                              (shot.takes && shot.takes.length > 0)
-                          );
-                          return (
-                            <button
-                              type="button"
-                              disabled={canvasBusy || isGenerating}
-                              onClick={() => onGenerateShotInCanvas(shot.id)}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium transition-colors disabled:opacity-70 ${
-                                isGenerating
-                                  ? 'bg-[#D97706] text-white cursor-wait'
-                                  : hasVideo
-                                  ? 'border border-[#0F766E] bg-[#F0FDFA] text-[#0F766E] hover:bg-[#CCFBF1]'
-                                  : 'bg-[#C2410C] text-white hover:bg-[#9A3412]'
-                              }`}
-                            >
-                              {isGenerating ? (
-                                <>
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                  <span>视频生成中</span>
-                                </>
-                              ) : hasVideo ? (
-                                <>
-                                  <RefreshCw className="h-3 w-3" />
-                                  <span>重新拍视频</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Zap className="h-3 w-3" />
-                                  <span>画布拍视频</span>
-                                </>
-                              )}
-                            </button>
-                          );
-                        })()}
-                        {onOpenInCanvas && (
+                        {onGenerateShotInCanvas && (
                           <button
                             type="button"
-                            onClick={() => onOpenInCanvas(project.canvasBinding?.shotNodeMap[shot.id])}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#DCE1E8] bg-white text-[11px] font-medium text-[#334155] hover:bg-[#F8FAFC]"
+                            disabled={canvasBusy || isGenerating}
+                            onClick={() => onGenerateShotInCanvas(shot, providerId)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium transition-colors disabled:opacity-60 ${
+                              isGenerating
+                                ? 'bg-amber-600 text-white cursor-wait'
+                                : activeTake?.videoUrl
+                                  ? 'border border-teal-700 bg-teal-50 text-teal-800 hover:bg-teal-100'
+                                  : 'bg-[#C2410C] text-white hover:bg-[#9A3412]'
+                            }`}
                           >
-                            <ExternalLink className="h-3 w-3" />
-                            <span>画布精修</span>
+                            {isGenerating ? (
+                              <>
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                                <span>视频生成中</span>
+                              </>
+                            ) : (
+                              <>
+                                <Clapperboard className="h-3 w-3" />
+                                <span>{activeTake?.videoUrl ? '重拍一版' : '画布拍视频'}</span>
+                              </>
+                            )}
                           </button>
                         )}
                         <button
                           type="button"
                           onClick={() =>
-                            copyText(`shot-${shot.id}`, adapted.adaptedPrompt, `${shot.code} 视频 Prompt`)
+                            copyText(`shot-${shot.id}`, adaptedPrompt, `${shot.code} 视频 Prompt`)
                           }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#18181B] text-[11px] font-medium text-white hover:bg-[#27272A]"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium text-[#C2410C] hover:underline"
                         >
                           {isCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                          <span>{isCopied ? '已复制' : '复制视频 Prompt'}</span>
+                          <span>{isCopied ? '已复制' : '复制 Prompt'}</span>
                         </button>
                       </div>
                     </div>
-                    <pre className="text-xs text-[#111827] whitespace-pre-wrap font-sans leading-relaxed">
-                      {adapted.adaptedPrompt}
-                    </pre>
+                    {chinesePrompt && adaptedPrompt ? (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div className="rounded border border-zinc-200 bg-white p-3 space-y-1.5">
+                          <div className="text-[11px] font-semibold text-zinc-700">
+                            英文交付 Prompt（复制 / 画布出片实际使用）
+                          </div>
+                          <p className="text-xs text-zinc-800 whitespace-pre-wrap leading-relaxed font-mono">
+                            {adaptedPrompt}
+                          </p>
+                        </div>
+                        <div className="rounded border border-zinc-200/80 bg-zinc-100/60 p-3 space-y-1.5">
+                          <div className="text-[11px] font-semibold text-zinc-600">
+                            中文对照 Prompt（方便核对镜头内容）
+                          </div>
+                          <p className="text-xs text-zinc-700 whitespace-pre-wrap leading-relaxed">
+                            {chinesePrompt}
+                          </p>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-zinc-800 whitespace-pre-wrap leading-relaxed font-mono">
+                        {adaptedPrompt || '（尚未编译 Prompt，请点击上方补全或切回专业模式编译）'}
+                      </p>
+                    )}
                   </div>
 
-                  {(shot.generatedVideoUrl || (shot.takes && shot.takes.length > 0)) && (
-                    <div className="rounded-md border border-[#E2E8F0] bg-[#FAFBFD] p-3 space-y-2">
+                  {videoTakes.length > 0 && (
+                    <div className="space-y-2 pt-1">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-[#166534]">
-                          已出片预览{(shot.takes?.length ?? 0) > 1 ? `（共 ${shot.takes?.length} 个 Take）` : ''}
+                        <span className="text-[11px] font-medium text-zinc-500">
+                          已出片预览（共 {videoTakes.length} 版）
                         </span>
-                        {(shot.takes?.length ?? 0) > 1 && onSelectShotTake && (
+                        {videoTakes.length > 1 && onSelectShotTake && (
                           <div className="flex flex-wrap items-center gap-1">
-                            {shot.takes!.map((tk, idx) => {
-                              const active = (shot.selectedTakeNodeId || shot.takes![0]?.nodeId) === tk.nodeId;
+                            {videoTakes.map((tk, tIdx) => {
+                              const selected = activeTake?.id === tk.id;
                               return (
                                 <button
-                                  key={tk.nodeId}
+                                  key={tk.id}
                                   type="button"
-                                  onClick={() => onSelectShotTake(shot.id, tk.nodeId)}
-                                  className={`px-2 py-0.5 rounded text-[11px] border ${
-                                    active
-                                      ? 'border-[#16A34A] bg-[#F0FDF4] text-[#166534] font-medium'
-                                      : 'border-[#DCE1E8] bg-white text-[#475569]'
+                                  onClick={() => tk.nodeId && onSelectShotTake(shot.id, tk.nodeId)}
+                                  className={`px-2 py-0.5 rounded text-[11px] font-medium border ${
+                                    selected
+                                      ? 'border-zinc-900 bg-zinc-900 text-white'
+                                      : 'border-zinc-200 bg-white text-zinc-600 hover:text-zinc-900'
                                   }`}
                                 >
-                                  Take {idx + 1}
+                                  Take {tIdx + 1}
                                 </button>
                               );
                             })}
                           </div>
                         )}
                       </div>
-                      {shot.generatedVideoUrl && (
+                      {activeTake?.videoUrl && (
                         <video
-                          src={shot.generatedVideoUrl}
+                          key={activeTake.storageKey || activeTake.videoUrl}
+                          src={activeTake.videoUrl}
                           controls
                           preload="metadata"
                           className="w-full max-h-[260px] rounded bg-black object-contain"
@@ -1231,119 +1313,66 @@ export function SimpleStudioView({
               );
             })}
           </div>
-
-          {onGenerateShotsPipeline && (
-            <div className="rounded-lg border border-[#E2E8F0] bg-[#FAFBFD] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-1">
-                <p className="text-xs font-semibold text-[#111827]">
-                  资产补全并确认参考图后，再生成分镜与视频 Prompt
-                </p>
-                <p className="text-xs text-[#64748B]">
-                  {pipelineBusy
-                    ? pipelineProgress
-                    : `当前单镜最长限制为 ${project.maxClipDurationSec ?? 8} 秒，超出动作会自动拆分为多个短镜。`}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <label htmlFor="assets-step-max-clip" className="text-xs text-[#64748B]">
-                  单镜上限(秒)：
-                </label>
-                <input
-                  id="assets-step-max-clip"
-                  type="number"
-                  min={2}
-                  max={30}
-                  value={project.maxClipDurationSec ?? 8}
-                  onChange={(e) => {
-                    const sec = Math.min(30, Math.max(2, Number(e.target.value) || 8));
-                    onUpdateProject((prev) => ({ ...prev, maxClipDurationSec: sec }));
-                  }}
-                  className="w-16 rounded-md border border-[#DCE1E8] bg-white px-2 py-1.5 text-xs font-mono text-[#111827]"
-                />
-                <button
-                  type="button"
-                  disabled={pipelineBusy}
-                  onClick={onGenerateShotsPipeline}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#18181B] text-white text-xs font-medium hover:bg-[#27272A] disabled:opacity-50"
-                >
-                  <Film className="h-3.5 w-3.5" />
-                  <span>
-                    {pipelineBusy
-                      ? '生成中...'
-                      : project.shots.length > 0
-                        ? '按当前资产重生成分镜 Prompt'
-                        : '第 3 步：基于已定资产生成分镜与视频 Prompt'}
-                  </span>
-                </button>
-              </div>
-            </div>
-          )}
         </section>
       )}
 
-      {/* Section 3: Final Video Deliverables & Assembly */}
-      {project.shots.length >= 2 && onMergeFinalVideo && (
-        <section className="rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-4">
+      {/* Step 4: Final Video Merge (Desktop) */}
+      {shots.length >= 2 && onMergeFinalVideo && (
+        <section className="rounded-xl border border-zinc-200 bg-white p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-bold text-[#111827] flex items-center gap-2">
+              <h2 className="text-base font-bold text-zinc-900 flex items-center gap-2">
                 <Clapperboard className="h-4 w-4 text-[#C2410C]" />
-                <span>第 3 步：最终成片合成与版本管理</span>
+                <span>第 4 步：最终成片合成</span>
               </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                按分镜顺序将各镜头选定 Take 通过画布 ffmpeg 统一分辨率与音轨，一键合成完整成片并双边落库。
+              <p className="text-xs text-zinc-500 mt-0.5">
+                按分镜顺序将各镜头已选 Take 拼接为完整成片并落库。
               </p>
             </div>
             <button
               type="button"
-              disabled={canvasBusy || project.shots.filter((s) => s.generatedVideoUrl).length < 2}
-              onClick={onMergeFinalVideo}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#18181B] text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-40 shrink-0"
+              disabled={canvasBusy || readyVideoShots.length < 2}
+              onClick={handleMergeClick}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-900 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-40 shrink-0"
             >
               <Clapperboard className="h-3.5 w-3.5" />
               <span>
                 {canvasBusy
                   ? '正在合成成片...'
-                  : `一键合成全片 (${project.shots.filter((s) => s.generatedVideoUrl).length}/${project.shots.length} 镜就绪)`}
+                  : `一键合成全片 (${readyVideoShots.length}/${shots.length} 镜就绪)`}
               </span>
             </button>
           </div>
 
           <div className="flex flex-wrap gap-1.5">
-            {project.shots.map((sh) => (
-              <span
-                key={sh.id}
-                className={`px-2 py-1 rounded text-[11px] font-mono border ${
-                  sh.generatedVideoUrl
-                    ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#166534]'
-                    : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#94A3B8]'
-                }`}
-              >
-                {sh.code} {sh.generatedVideoUrl ? '✓' : '待拍'}
-              </span>
-            ))}
+            {shots.map((sh) => {
+              const ready = readyVideoShots.some((item) => item.shot.id === sh.id);
+              return (
+                <span
+                  key={sh.id}
+                  className={`px-2 py-1 rounded text-[11px] font-mono border ${
+                    ready
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                      : 'border-zinc-200 bg-zinc-50 text-zinc-400'
+                  }`}
+                >
+                  {sh.code} {ready ? '✓' : '待拍'}
+                </span>
+              );
+            })}
           </div>
 
           {(project.deliverables?.length ?? 0) > 0 && (
-            <div className="space-y-3 pt-2 border-t border-[#ECEEF2]">
+            <div className="space-y-3 pt-2 border-t border-zinc-100">
               {project.deliverables!.slice(0, 3).map((deliv) => (
-                <div key={deliv.id} className="rounded-lg border border-[#E2E8F0] bg-[#FAFBFD] p-3 space-y-2">
+                <div
+                  key={deliv.id}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 space-y-2"
+                >
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-[#111827]">{deliv.title}</span>
-                      {deliv.genSize && (
-                        <span className="font-mono text-[11px] text-[#64748B]">{deliv.genSize}</span>
-                      )}
-                    </div>
-                    {deliv.canvasNodeId && onOpenInCanvas && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenInCanvas(deliv.canvasNodeId)}
-                        className="inline-flex items-center gap-1 text-[11px] text-[#C2410C] hover:underline"
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                        <span>在画布查看/配乐</span>
-                      </button>
+                    <span className="font-semibold text-zinc-900">{deliv.title}</span>
+                    {deliv.genSize && (
+                      <span className="font-mono text-[11px] text-zinc-500">{deliv.genSize}</span>
                     )}
                   </div>
                   {deliv.videoUrl && (
@@ -1361,26 +1390,71 @@ export function SimpleStudioView({
         </section>
       )}
 
+      {/* Batch Video Confirmation Modal */}
+      {confirmBatchVideoOpen && onBatchGenerateShotsInCanvas && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-900/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setConfirmBatchVideoOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-xl border border-zinc-200 bg-white p-5 shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-bold text-zinc-900">是否批量生成未出片视频？</h3>
+              <p className="text-xs text-zinc-500 leading-relaxed">
+                {pendingVideoShotCount > 0
+                  ? `确认后将向画布提交 ${pendingVideoShotCount} 个未出片镜头的视频生成任务（共 ${shots.length} 镜）。`
+                  : `当前全部 ${shots.length} 个镜头均已有出片视频。`}
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmBatchVideoOpen(false)}
+                className="px-3 py-1.5 rounded-md border border-zinc-200 bg-white text-xs font-medium text-zinc-600 hover:bg-zinc-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={canvasBusy || pendingVideoShotCount === 0}
+                onClick={() => {
+                  setConfirmBatchVideoOpen(false);
+                  onBatchGenerateShotsInCanvas(providerId);
+                }}
+                className="px-3.5 py-1.5 rounded-md bg-zinc-900 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+              >
+                确认生成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Image Preview Lightbox */}
       {previewImage && (
         <div
           className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
           onClick={() => setPreviewImage(null)}
         >
           <div
-            className="max-w-4xl w-full bg-white rounded-xl overflow-hidden shadow-2xl border border-[#E2E8F0]"
+            className="max-w-4xl w-full bg-white rounded-xl overflow-hidden shadow-2xl border border-zinc-200"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#E2E8F0]">
-              <span className="text-sm font-medium text-[#111827]">{previewImage.title}</span>
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-zinc-200">
+              <span className="text-sm font-medium text-zinc-900">{previewImage.title}</span>
               <button
                 type="button"
                 onClick={() => setPreviewImage(null)}
-                className="text-xs text-[#64748B] hover:text-[#111827] px-2 py-1 rounded"
+                className="text-xs text-zinc-500 hover:text-zinc-900 px-2 py-1 rounded"
               >
                 关闭
               </button>
             </div>
-            <div className="bg-[#111827] flex items-center justify-center p-3">
+            <div className="bg-zinc-900 flex items-center justify-center p-3">
               <img
                 src={previewImage.src}
                 alt={previewImage.title}

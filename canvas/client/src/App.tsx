@@ -46,8 +46,10 @@ import { useToolbarActions } from "./hooks/use-toolbar-actions";
 import { AppDialogs } from "./components/AppDialogs";
 import { BridgeSetupModal, type BridgeSummary } from "./components/BridgeSetupModal";
 import { AgySetupModal } from "./components/AgySetupModal";
+import { ComfySetupModal } from "./components/ComfySetupModal";
 import { GeminiWebSetupModal } from "./components/GeminiWebSetupModal";
 import { useAgyStatus } from "./hooks/use-agy";
+import { useComfyStatus } from "./hooks/use-comfy";
 import { useGeminiWebStatus } from "./hooks/use-gemini-web";
 import { AppCanvasWorkspace } from "./components/AppCanvasWorkspace";
 import { TopProjectBar } from "./components/TopProjectBar";
@@ -114,9 +116,11 @@ export function App() {
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
   const [agyModalOpen, setAgyModalOpen] = useState(false);
+  const [comfyModalOpen, setComfyModalOpen] = useState(false);
   const { status: agyStatus } = useAgyStatus();
   const [geminiWebModalOpen, setGeminiWebModalOpen] = useState(false);
   const { status: geminiWebStatus } = useGeminiWebStatus();
+  const comfy = useComfyStatus();
   const [bridgeSummary, setBridgeSummary] = useState<BridgeSummary | null>(null);
   const [bridgeSummaryTimeout, setBridgeSummaryTimeout] = useState(false);
   const [agentOpen, setAgentOpen] = useState(false);
@@ -936,6 +940,15 @@ export function App() {
         onOpenAgyModal={() => setAgyModalOpen(true)}
         geminiWebStatus={geminiWebStatus}
         onOpenGeminiWebModal={() => setGeminiWebModalOpen(true)}
+        comfyLocalMode={comfy.isLocalMode}
+        comfyReady={comfy.ready}
+        onToggleComfyLocalMode={(local) => {
+          void comfy.setLocalMode(local).then(
+            () => showToast(local ? "已切换为本地 ComfyUI 生成" : "已切换为 Muse / AGY / Gemini 生成"),
+            (err) => showToast(err instanceof Error ? err.message : String(err)),
+          );
+        }}
+        onOpenComfyModal={() => setComfyModalOpen(true)}
         importReport={importReport}
         dismissImportReport={() => setImportReport(null)}
       />
@@ -1199,6 +1212,12 @@ export function App() {
       <GeminiWebSetupModal
         open={geminiWebModalOpen}
         onClose={() => setGeminiWebModalOpen(false)}
+        showToast={showToast}
+      />
+
+      <ComfySetupModal
+        open={comfyModalOpen}
+        onClose={() => setComfyModalOpen(false)}
         showToast={showToast}
       />
     </div>

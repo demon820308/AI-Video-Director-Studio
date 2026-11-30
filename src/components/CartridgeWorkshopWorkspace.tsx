@@ -43,6 +43,7 @@ import {
   runCartridgeSandboxTrial,
   validateCartridgeMetaSpec,
 } from '../machine/cartridgeWorkshopEngine';
+import { assistCartridgeWithAI } from '../machine/aiGeneratorClient';
 
 interface CartridgeWorkshopWorkspaceProps {
   officialCartridges: SkillCartridge[];
@@ -87,6 +88,9 @@ const QA_CHECK_TYPE_OPTIONS: { value: CartridgeQARuleSpec['checkType']; label: s
   { value: 'memory_audit', label: '记忆账本待入账审计 (memory_audit)' },
   { value: 'dailies_unreviewed_or_rejected', label: '毛片审片打回拦截 (dailies_unreviewed_or_rejected)' },
   { value: 'required_extension_field', label: '卡带专属必填字段 (required_extension_field)' },
+  { value: 'adjacent_scale_repeat', label: '相邻镜景别递进律 (adjacent_scale_repeat)' },
+  { value: 'prompt_hygiene_risk', label: 'SD2.5 字面执行卫生检查 (prompt_hygiene_risk)' },
+  { value: 'physics_density_overload', label: '物理自洽与密度预算 (physics_density_overload)' },
 ];
 
 export function CartridgeWorkshopWorkspace({
@@ -249,24 +253,19 @@ export function CartridgeWorkshopWorkspace({
     }
 
     try {
-      const resp = await fetch('/api/cartridges/assist', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: aiMode,
-          cartridge: selectedCartridge,
-          userPrompt: aiPrompt,
-          activePiece,
-          clarifyingAnswers: withClarifyAnswers,
-          validationErrors: validationErrors ?? validateCartridgeMetaSpec(selectedCartridge),
-          trialReport,
-          aiConfig: aiModelConfig,
-        }),
+      const data = await assistCartridgeWithAI({
+        mode: aiMode,
+        cartridge: selectedCartridge,
+        userPrompt: aiPrompt,
+        activePiece,
+        clarifyingAnswers: withClarifyAnswers,
+        validationErrors: validationErrors ?? validateCartridgeMetaSpec(selectedCartridge),
+        trialReport,
+        aiConfig: aiModelConfig,
       });
 
-      if (resp.ok) {
-        const data = await resp.json();
-        const r = data.result ?? {};
+      if (data?.result) {
+        const r = data.result as Record<string, any>;
         if (r.mountPointGap && r.mountPointGap.missingMountPoint) {
           const gap: MountPointGapReport = {
             id: `GAP-${Date.now().toString(36).toUpperCase()}`,

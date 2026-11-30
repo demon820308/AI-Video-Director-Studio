@@ -17,8 +17,10 @@ import {
   type CanvasNode,
   type GenMode,
 } from "../types";
+import { CustomSelect } from "./CustomSelect";
 import { IconCheck, IconPlay } from "../icons";
 import { useAgyStatus, type AgyEngine } from "../hooks/use-agy";
+import { buildNodeEngineOptions, useComfyStatus } from "../hooks/use-comfy";
 import { useGeminiWebStatus } from "../hooks/use-gemini-web";
 
 /** 生成配置 node body, structured after the user's spec sheet: mode
@@ -51,18 +53,28 @@ export function ConfigNodeBody({
   onOpenComposer: (node: CanvasNode) => void;
 }) {
   const agy = useAgyStatus();
+  const comfy = useComfyStatus();
   const geminiWeb = useGeminiWebStatus();
   const mode: GenMode = node.genMode ?? "image";
-  const supportsAgy = mode === "image" || mode === "text";
-  const imageDefaultEngine: AgyEngine = geminiWeb.ready
-    ? "gemini-web"
-    : agy.ready
-      ? "agy"
-      : "muse";
-  const engine: AgyEngine = supportsAgy
+  const supportsEngineSwitch = mode === "image" || mode === "text" || mode === "video";
+  const defaultEngine: AgyEngine =
+    mode === "image"
+      ? comfy.isLocalMode
+        ? "comfyui"
+        : geminiWeb.ready
+          ? "gemini-web"
+          : agy.ready
+            ? "agy"
+            : "muse"
+      : mode === "video"
+        ? comfy.isLocalMode
+          ? "comfyui"
+          : "muse"
+        : "muse";
+  const engine: AgyEngine = supportsEngineSwitch
     ? agy.effectiveEngineFor(
         node.id,
-        mode === "image" ? imageDefaultEngine : "muse",
+        defaultEngine,
         mode === "image" ? geminiWeb.ready : false,
       )
     : "muse";
@@ -140,37 +152,24 @@ export function ConfigNodeBody({
          * row below it carries ONLY the parameters the platform
          * channel really honors （生图比例/尺寸、视频比例/时长） —
          * audio and text have none to offer. */}
-        {supportsAgy ? (
-          <select
-            value={engine}
-            onChange={(e) => {
-              const next = e.target.value as AgyEngine;
-              void agy.setNodeEngine(node.id, next);
-            }}
-            onPointerDown={(e) => e.stopPropagation()}
-            className="w-auto max-w-[165px] shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--text)]"
-            aria-label="选择生成通道"
-          >
-            <option value="muse">
-              {mode === "image" && (geminiWeb.ready || agy.ready)
-                ? "Muse 桥"
-                : "Muse 桥（默认）"}
-            </option>
-            <option value="agy" disabled={!agy.ready}>
-              {mode === "image"
-                ? `Nano Banana · AGY${!geminiWeb.ready && agy.ready ? "（默认）" : ""}`
-                : agy.ready
-                  ? `${agy.shortModelName} · AGY`
-                  : "AGY"}
-              {!agy.ready ? "（需部署并登录）" : ""}
-            </option>
-            {mode === "image" ? (
-              <option value="gemini-web" disabled={!geminiWeb.ready}>
-                Gemini 网页版 (Pro)
-                {geminiWeb.ready ? "（默认）" : "（需登录）"}
-              </option>
-            ) : null}
-          </select>
+        {supportsEngineSwitch ? (
+          <div onPointerDown={(e) => e.stopPropagation()} className="max-w-[165px] shrink-0">
+            <CustomSelect
+              ariaLabel="选择生成通道"
+              value={engine}
+              onChange={(next) => void agy.setNodeEngine(node.id, next as AgyEngine)}
+              className="w-auto max-w-[165px] rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[11px]"
+              options={buildNodeEngineOptions({
+                mode,
+                comfyLocalMode: comfy.isLocalMode,
+                comfyReady: comfy.ready,
+                agyReady: agy.ready,
+                agyShortModelName: agy.shortModelName,
+                geminiWebReady: geminiWeb.ready,
+                effectiveEngine: engine,
+              })}
+            />
+          </div>
         ) : (
           <select
             value="platform"

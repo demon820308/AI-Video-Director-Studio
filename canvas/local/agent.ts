@@ -151,8 +151,102 @@ const AGENT_RESPONSE_JSON_SCHEMA = {
 };
 
 const CONFIG_PATH = resolve(DATA_DIR, "agent-config.json");
+const STUDIO_LLM_CONFIG_PATH = process.env.YOYO_STUDIO_LLM_CONFIG_PATH?.trim() || "";
+
+type StudioLlmProfile = {
+  id: string;
+  name: string;
+  vendor?: string;
+  protocol: "agy" | "openai_compatible" | "gemini" | "anthropic";
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+};
+
+type StudioLlmStore = {
+  activeProfileId: string;
+  profiles: StudioLlmProfile[];
+};
+
+function mapStudioToAgentProfile(sp: StudioLlmProfile): AgentProfile {
+  if (sp.protocol === "agy") {
+    return {
+      id: sp.id,
+      name: sp.name,
+      provider: "agy",
+      baseUrl: "",
+      apiKey: "",
+      model: sp.model || "gemini-4-hydrogen-medium",
+    };
+  }
+  if (sp.protocol === "anthropic") {
+    return {
+      id: sp.id,
+      name: sp.name,
+      provider: "anthropic",
+      baseUrl: sp.baseUrl || "https://api.anthropic.com/v1",
+      apiKey: sp.apiKey || "",
+      model: sp.model,
+    };
+  }
+  if (sp.protocol === "gemini") {
+    return {
+      id: sp.id,
+      name: sp.name,
+      provider: "openai",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: sp.apiKey || "",
+      model: sp.model || "gemini-2.5-flash",
+    };
+  }
+  return {
+    id: sp.id,
+    name: sp.name,
+    provider: "openai",
+    baseUrl: sp.baseUrl || "https://api.openai.com/v1",
+    apiKey: sp.apiKey || "",
+    model: sp.model,
+  };
+}
+
+function mapAgentToStudioProfile(ap: AgentProfile, prev?: StudioLlmProfile): StudioLlmProfile {
+  const protocol: StudioLlmProfile["protocol"] =
+    ap.provider === "agy"
+      ? "agy"
+      : ap.provider === "anthropic"
+        ? "anthropic"
+        : prev?.protocol === "gemini"
+          ? "gemini"
+          : "openai_compatible";
+  return {
+    id: ap.id,
+    name: ap.name,
+    vendor: prev?.vendor || (ap.provider === "agy" ? "Antigravity CLI" : ap.provider === "anthropic" ? "Anthropic" : "OpenAI 兼容"),
+    protocol,
+    baseUrl: protocol === "gemini" ? (prev?.baseUrl || "https://generativelanguage.googleapis.com/v1beta") : ap.baseUrl,
+    apiKey: ap.apiKey,
+    model: ap.model,
+  };
+}
 
 function loadConfig(): StoredAgentConfig {
+  if (STUDIO_LLM_CONFIG_PATH && existsSync(STUDIO_LLM_CONFIG_PATH)) {
+    try {
+      const studio = JSON.parse(readFileSync(STUDIO_LLM_CONFIG_PATH, "utf8")) as Partial<StudioLlmStore>;
+      if (Array.isArray(studio.profiles) && studio.profiles.length > 0) {
+        const profiles = studio.profiles.map(mapStudioToAgentProfile);
+        const activeProfileId =
+          typeof studio.activeProfileId === "string" &&
+          (studio.activeProfileId === BUILTIN_MUSE_PROFILE.id ||
+            profiles.some((p) => p.id === studio.activeProfileId))
+            ? studio.activeProfileId
+            : profiles[0]?.id ?? BUILTIN_MUSE_PROFILE.id;
+        return { activeProfileId, profiles };
+      }
+    } catch {
+      // fall through to local agent-config.json
+    }
+  }
   try {
     if (existsSync(CONFIG_PATH)) {
       const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8")) as Partial<StoredAgentConfig>;
@@ -185,6 +279,31 @@ function loadConfig(): StoredAgentConfig {
 function saveConfig(cfg: StoredAgentConfig): void {
   mkdirSync(DATA_DIR, { recursive: true });
   writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), "utf8");
+  if (STUDIO_LLM_CONFIG_PATH) {
+    try {
+      let prevProfiles: StudioLlmProfile[] = [];
+      if (existsSync(STUDIO_LLM_CONFIG_PATH)) {
+        const prev = JSON.parse(readFileSync(STUDIO_LLM_CONFIG_PATH, "utf8")) as Partial<StudioLlmStore>;
+        if (Array.isArray(prev.profiles)) prevProfiles = prev.profiles;
+      }
+      const prevMap = new Map(prevProfiles.map((p) => [p.id, p]));
+      const nextStudioProfiles = cfg.profiles
+        .filter((p) => p.provider !== "muse")
+        .map((p) => mapAgentToStudioProfile(p, prevMap.get(p.id)));
+      if (nextStudioProfiles.length > 0) {
+        const activeId = nextStudioProfiles.some((p) => p.id === cfg.activeProfileId)
+          ? cfg.activeProfileId
+          : (nextStudioProfiles[0]?.id ?? cfg.activeProfileId);
+        writeFileSync(
+          STUDIO_LLM_CONFIG_PATH,
+          JSON.stringify({ activeProfileId: activeId, profiles: nextStudioProfiles }, null, 2),
+          "utf8",
+        );
+      }
+    } catch {
+      // ignore sync write error
+    }
+  }
 }
 
 export function maskKey(key: string): string {
