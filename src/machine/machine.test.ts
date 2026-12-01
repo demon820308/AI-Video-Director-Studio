@@ -1417,8 +1417,9 @@ test('19. MiniMax H3 separates Chinese mirror from adaptedPrompt, binds <Subject
       minimax_h3: { prompt: cachedEnglish, sourceHash: pv.sourceHash },
     },
   };
-  const secondPass = h3.adaptPrompt({ project: proj, shot: sh, promptVersion: pvWithEn, cartridge: drama });
-  // D1: Deterministically injects all linked subject_definitions (including <Subject 2> from <Picture 2>), [Shot 1], and music lock while preserving cached English narrative/dialogue
+  const shWithDialogue = { ...sh, dialogue: '再见了。' };
+  const secondPass = h3.adaptPrompt({ project: proj, shot: shWithDialogue, promptVersion: pvWithEn, cartridge: drama });
+  // D1: Deterministically injects all linked subject_definitions (including <Subject 2> from <Picture 2>), [Shot 1], shot.dialogue, and music lock while preserving cached English narrative
   assert.ok(secondPass.adaptedPrompt.includes('subject_definitions:'));
   assert.ok(secondPass.adaptedPrompt.includes('<Subject 1>'));
   assert.ok(secondPass.adaptedPrompt.includes('<Subject 2>'));
@@ -1429,7 +1430,7 @@ test('19. MiniMax H3 separates Chinese mirror from adaptedPrompt, binds <Subject
   assert.ok(!secondPass.warnings.some((w) => w.includes('正文仍含中文')));
 
   const stalePv = { ...pvWithEn, sourceHash: 'STALE_HASH' };
-  const thirdPass = h3.adaptPrompt({ project: proj, shot: sh, promptVersion: stalePv, cartridge: drama });
+  const thirdPass = h3.adaptPrompt({ project: proj, shot: shWithDialogue, promptVersion: stalePv, cartridge: drama });
   assert.notEqual(thirdPass.adaptedPrompt, secondPass.adaptedPrompt);
 });
 
@@ -2192,5 +2193,149 @@ test('25. Batch 3 Craft & Performance Layer Gates (P2/P3 & D1-D4): pure-adj ban,
   assert.ok(lensViolations.some((v) => v.kind === 'vague_equipment'));
   assert.ok(lensViolations.some((v) => v.kind === 'compound_movement'));
   assert.ok(lensViolations.some((v) => v.kind === 'adjacent_same_scale'));
+});
+
+test('26. H3 deterministic dialogue injection: raw H3 without dialogue + shot.dialogue -> verbatim injection & dialogue_missing guard', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  const ep = proj.episodes[0];
+  const ref2vaAssets = proj.assets.slice(0, 2).map((a) => a.id);
+  const dialogueLine = '这卷磁带不能播出去。';
+
+  const ref2vaShot: Shot = {
+    ...ep.shots[0],
+    id: 'sh-dlg-ref2va',
+    code: 'S01-SH01',
+    order: 1,
+    linkedAssetIds: ref2vaAssets,
+    dialogue: dialogueLine,
+  };
+  const i2vaShot: Shot = {
+    ...ep.shots[0],
+    id: 'sh-dlg-i2va',
+    code: 'S01-SH02',
+    order: 2,
+    linkedAssetIds: [ref2vaAssets[0]],
+    dialogue: dialogueLine,
+  };
+  ep.shots = [ref2vaShot, i2vaShot];
+
+  const rawRef2vaNoDialogue = [
+    'subject_definitions:',
+    '<Subject 1> is the dimly lit diner interior from <Picture 1>.',
+    '<Subject 2> is the tired night-shift owner from <Picture 2>.',
+    '',
+    'summary: [reference generation] A 5.00s live-action 47 deg FOV shot.',
+    '',
+    'detailed_description: [Shot 1] Live-action physical photography inside <Subject 1>. <Subject 2> taps the counter edge and lowers eyelashes toward the tape deck.',
+    '',
+    'overall_soundscape: Rain on glass and low refrigerator hum.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+
+  const rawI2vaNoDialogue = [
+    'integrated_multimodal_description: [Shot 2] Starting from <Picture 1>, camera holds steady on the counter while fingers pause over the eject button.',
+    '',
+    'overall_soundscape: Steady rain and quiet room tone.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+
+  const compiledRef2va = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot: ref2vaShot,
+    cartridge: drama,
+    rawLlmH3Prompt: rawRef2vaNoDialogue,
+    shotOrderOverride: 1,
+  });
+  const compiledI2va = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot: i2vaShot,
+    cartridge: drama,
+    rawLlmH3Prompt: rawI2vaNoDialogue,
+    shotOrderOverride: 2,
+  });
+
+  const expectedTag = `Spoken dialogue: <d>[Chinese] ${dialogueLine}</d>.`;
+  assert.ok(compiledRef2va.includes(expectedTag));
+  assert.ok(compiledI2va.includes(expectedTag));
+  assert.equal(validateH3PromptCompliance(proj, ep, ref2vaShot, compiledRef2va, drama).length, 0);
+  assert.equal(validateH3PromptCompliance(proj, ep, i2vaShot, compiledI2va, drama).length, 0);
+
+  const missingDlgRef2va = compiledRef2va.replace(expectedTag, '');
+  const missingIssues = validateH3PromptCompliance(proj, ep, ref2vaShot, missingDlgRef2va, drama);
+  assert.ok(missingIssues.some((i) => i.kind === 'dialogue_missing'));
+});
+
+test('27. H3 deterministic dialogue injection: raw H3 with inline dialogue + shot.dialogue -> single copy from shot.dialogue', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  const ep = proj.episodes[0];
+  const ref2vaAssets = proj.assets.slice(0, 2).map((a) => a.id);
+  const authoritativeDialogue = '别关灯，再等五分钟。';
+
+  const ref2vaShot: Shot = {
+    ...ep.shots[0],
+    id: 'sh-dlg-dedup-ref2va',
+    code: 'S01-SH01',
+    order: 1,
+    linkedAssetIds: ref2vaAssets,
+    dialogue: authoritativeDialogue,
+  };
+  const i2vaShot: Shot = {
+    ...ep.shots[0],
+    id: 'sh-dlg-dedup-i2va',
+    code: 'S01-SH02',
+    order: 2,
+    linkedAssetIds: [ref2vaAssets[0]],
+    dialogue: authoritativeDialogue,
+  };
+  ep.shots = [ref2vaShot, i2vaShot];
+
+  const rawRef2vaWithLlmDialogue = [
+    'subject_definitions:',
+    '<Subject 1> is the dimly lit diner interior from <Picture 1>.',
+    '<Subject 2> is the tired night-shift owner from <Picture 2>.',
+    '',
+    'summary: [reference generation] A 5.00s live-action 47 deg FOV shot.',
+    '',
+    'detailed_description: [Shot 1] <Subject 2> wipes the counter and whispers <d>[Chinese] 模型擅自改写的台词</d>. Spoken dialogue: <d>[Chinese] 别关灯，再等十分钟。</d>.',
+    '',
+    'overall_soundscape: Rain on glass and low refrigerator hum.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+
+  const rawI2vaWithLlmDialogue = [
+    'integrated_multimodal_description: [Shot 2] Starting from <Picture 1>, hands rest on the counter. Spoken dialogue: <d>[Chinese] 错误版本台词</d>.',
+    '',
+    'overall_soundscape: Steady rain and quiet room tone.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+
+  for (const [shot, raw, order] of [
+    [ref2vaShot, rawRef2vaWithLlmDialogue, 1],
+    [i2vaShot, rawI2vaWithLlmDialogue, 2],
+  ] as const) {
+    const compiled = compileMinimaxH3Prompt({
+      project: proj,
+      episode: ep,
+      shot,
+      cartridge: drama,
+      rawLlmH3Prompt: raw,
+      shotOrderOverride: order,
+    });
+    const dMatches = compiled.match(/<d>[\s\S]*?<\/d>/g) ?? [];
+    assert.equal(dMatches.length, 1);
+    assert.equal(dMatches[0], `<d>[Chinese] ${authoritativeDialogue}</d>`);
+    assert.equal(compiled.includes('模型擅自改写的台词'), false);
+    assert.equal(compiled.includes('再等十分钟'), false);
+    assert.equal(compiled.includes('错误版本台词'), false);
+    assert.equal(validateH3PromptCompliance(proj, ep, shot, compiled, drama).length, 0);
+  }
 });
 

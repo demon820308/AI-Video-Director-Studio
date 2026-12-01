@@ -1216,6 +1216,14 @@ export function compileMinimaxH3Prompt(params: {
   const stripLeadingShotTag = (body: string): string =>
     body.replace(/^(?:\[Shot\s+\d+\]\s*)+/i, '').trim();
 
+  const stripInlineDialogue = (body: string): string =>
+    body
+      .replace(/\s*\bspoken\s+dialogue\s*:\s*<d>[\s\S]*?<\/d>\.?/gi, '')
+      .replace(/\s*<d>[\s\S]*?<\/d>\.?/gi, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\s+([.,;!?])/g, '$1')
+      .trim();
+
   if (mode === 'Ref2VA') {
     const subjectDefs = assets.map((a, idx) => {
       const slotNum = idx + 1;
@@ -1260,7 +1268,7 @@ export function compileMinimaxH3Prompt(params: {
 
     const fallbackBody = `Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} framing (${shot.cameraAngle}, ${shot.cameraPosition}). ${motionEn}. Spatial layout: ${replaceAssetNamesWithSubjects(shot.spatialRelation)}; axis: ${axisEn}; eyeline: ${eyelineEn}. Action and performance: ${replaceAssetNamesWithSubjects(shot.action)}; ${replaceAssetNamesWithSubjects(perfText)}.${dialogueEn} Everyone else listens with lips closed and at rest. Lighting and grade: ${shot.lighting}; ${shot.colorPalette}.`;
     const bodyCore = parsed?.body
-      ? stripLeadingShotTag(replaceAssetNamesWithSubjects(parsed.body))
+      ? `${stripInlineDialogue(stripLeadingShotTag(replaceAssetNamesWithSubjects(parsed.body)))}${dialogueEn}`.trim()
       : fallbackBody;
 
     return [
@@ -1283,7 +1291,9 @@ export function compileMinimaxH3Prompt(params: {
   const leadRef = mode === 'I2VA' ? 'Starting from <Picture 1>, ' : '';
   const activePv = getActivePromptVersion(shot);
   const fallbackBody = `${leadRef}Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} shot (${shot.cameraPosition}, ${shot.cameraAngle}). ${motionEn}. Framing: ${shot.composition}, ${shot.subjectPlacement}. Action & performance: ${shot.action}; ${perfText}.${dialogueEn} Everyone else listens with lips closed and at rest. Lighting: ${shot.lighting}; palette: ${shot.colorPalette}. Continuity: ${activePv?.continuityConstraints || 'Maintain consistent wardrobe, hands, and eyeline'}.`;
-  const bodyCore = parsed?.body ? stripLeadingShotTag(parsed.body) : fallbackBody;
+  const bodyCore = parsed?.body
+    ? `${stripInlineDialogue(stripLeadingShotTag(parsed.body))}${dialogueEn}`.trim()
+    : fallbackBody;
 
   return [
     `integrated_multimodal_description: [Shot ${shotOrder}] ${bodyCore}`,
@@ -1298,6 +1308,7 @@ export interface H3ComplianceIssue {
   kind:
     | 'structure_drift'
     | 'shot_number_mismatch'
+    | 'dialogue_missing'
     | 'subject_template_mismatch'
     | 'music_lock_mismatch'
     | 'untranslated_chinese'
@@ -1386,6 +1397,12 @@ export function validateH3PromptCompliance(
   const descBlock = promptText.match(
     /(?:detailed_description|integrated_multimodal_description):([\s\S]*?)\n\noverall_soundscape:/i
   )?.[1] ?? '';
+  if (shot.dialogue?.trim() && !/<d>[\s\S]*?<\/d>/i.test(descBlock)) {
+    issues.push({
+      kind: 'dialogue_missing',
+      message: `D1 拦截：镜头 ${shot.code} 存在对白字段但 H3 词正文缺失 <d> 对白注入。`,
+    });
+  }
   const leak = detectUnexpandedAbstractEmotionInText(descBlock);
   if (leak) {
     issues.push({
