@@ -1398,8 +1398,18 @@ export function normalizeAIShotDrafts(params: {
       const actionText = String(r.action || '');
       const audioNotesText =
         typeof r.audioNotes === 'string' && r.audioNotes.trim() ? r.audioNotes.trim() : undefined;
-      let dialogueText =
-        typeof r.dialogue === 'string' && r.dialogue.trim() ? r.dialogue.trim() : undefined;
+      const rawDialogue =
+        r.dialogue ?? r.dialog ?? r.spokenDialogue ?? r.spoken_dialogue ?? r.lines;
+      let dialogueText: string | undefined;
+      if (typeof rawDialogue === 'string' && rawDialogue.trim()) {
+        dialogueText = rawDialogue.trim();
+      } else if (Array.isArray(rawDialogue)) {
+        const joined = rawDialogue
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter(Boolean)
+          .join(' / ');
+        if (joined) dialogueText = joined;
+      }
       if (dialogueText) {
         const expOverlap = findShotExpositionOverlap(
           dialogueText,
@@ -1564,7 +1574,7 @@ export async function requestAIShotStoryboard(params: {
     targetShotCount = 4,
     userDirective,
     aiConfig,
-    groundingMode = 'auto',
+    groundingMode = 'fact_sheet_only',
   } = params;
   const sheet = assembleContinuitySheet(project, episode.id);
   const validAssetIds = new Set(project.assets.map((a) => a.id));
@@ -1583,10 +1593,15 @@ export async function requestAIShotStoryboard(params: {
       }).supported;
     } else {
       const cfg = aiConfig ?? DEFAULT_AI_MODEL_CONFIG;
-      visionSupported = isVisionCapableLlmConfig({
-        provider: cfg.provider,
-        model: cfg.model,
-      }).supported;
+      // server.ts passes allowVisionFallback: true and callAgyJsonWithRetry drops images in that mode,
+      // so skip reading/uploading base64 reference images for agy.
+      visionSupported =
+        cfg.provider === 'agy'
+          ? false
+          : isVisionCapableLlmConfig({
+              provider: cfg.provider,
+              model: cfg.model,
+            }).supported;
     }
   }
 
@@ -1802,6 +1817,7 @@ export async function runEpisodeStoryboardBatch(params: {
   maxScenes?: number;
   sleep?: (ms: number) => Promise<void>;
   requestShots?: typeof requestAIShotStoryboard;
+  concurrency?: number;
   onProgress?: (index: number, total: number, scene: Scene) => void;
   onSceneSettled?: (project: Project) => void;
 }): Promise<{ project: Project; summary: EpisodeStoryboardBatchSummary }> {
@@ -1815,6 +1831,7 @@ export async function runEpisodeStoryboardBatch(params: {
     maxScenes,
     sleep = defaultSleep,
     requestShots = requestAIShotStoryboard,
+    concurrency = 3,
     onProgress,
     onSceneSettled,
   } = params;
@@ -1866,75 +1883,38 @@ export async function runEpisodeStoryboardBatch(params: {
   const failedScenes: { id: string; title: string; reason: string }[] = [];
   let skippedCount = 0;
 
+  const pendingTasks: Array<{ index: number; scene: Scene }> = [];
   for (let i = 0; i < scenesToProcess.length; i++) {
     const sc = scenesToProcess[i];
     const currentEp = current.episodes.find((e) => e.id === episodeId);
     if (!currentEp) break;
-
     if (currentEp.shots.some((sh) => sh.sceneId === sc.id)) {
       skippedCount += 1;
       continue;
     }
+    pendingTasks.push({ index: i, scene: sc });
+  }
 
-    onProgress?.(i + 1, scenesToProcess.length, sc);
+  const baseEpisodeShots = (current.episodes.find((e) => e.id === episodeId)?.shots ?? []).slice();
+  const baseStamp = Date.now().toString(36);
+  const generatedBySceneId = new Map<
+    string,
+    { index: number; scene: Scene; drafts: AIShotStoryboardProposal['shots']; settledAt: string }
+  >();
 
-    const outcome = await executeSceneWithRetry(async () => {
-      const sceneAlloc = currentEp.structureLock?.sceneAllocations.find((a) => a.sceneId === sc.id);
-      const proposal = await requestShots({
-        project: current,
-        episode: currentEp,
-        scene: sc,
-        cartridge,
-        targetShotCount: sceneAlloc?.targetShotCount ?? targetShotCount,
-        aiConfig,
-      });
-      if (!proposal.shots || proposal.shots.length === 0) {
-        throw new Error(`场次 ${sc.id} 分镜解析为空或未返回有效镜头`);
-      }
-      return proposal;
-    }, sleep);
-
-    if (!outcome.ok) {
-      if (outcome.fatal) {
-        throw outcome.error;
-      }
-      const now = new Date().toISOString();
-      const reasonSummary = outcome.reason.slice(0, 180);
-      failedScenes.push({ id: sc.id, title: sc.title, reason: reasonSummary });
-      current = writeCheckpoint(
-        {
-          ...current,
-          updatedAt: now,
-          activityLog: [
-            {
-              id: `act-sb-fail-${Date.now().toString(36)}-${i}`,
-              timestamp: now,
-              actor: 'AI 分镜流水线',
-              category: 'shot' as const,
-              summary: `分镜生成失败：${sc.id}「${sc.title}」（已重试 2 次仍失败：${reasonSummary}）`,
-            },
-            ...current.activityLog,
-          ].slice(0, 40),
-        },
-        {
-          stageId: 'director_storyboard',
-          episodeId,
-          status: 'in_progress',
-          completedUnits: getDoneSceneIds(current),
-          humanApproved: false,
-          notes: `completed_scenes:${getDoneSceneIds(current).join(',')}`,
-        }
-      );
-      onSceneSettled?.(current);
-      continue;
-    }
-
-    const now = new Date().toISOString();
-    const scNum = sc.id.replace(/\D/g, '') || String(i + 1).padStart(2, '0');
-    const baseOrder = currentEp.shots.length;
-    const newShots: Shot[] = outcome.value.shots.map((draft, idx) => {
+  const buildSceneShots = (
+    proj: Project,
+    ep: Episode,
+    sceneIndex: number,
+    sc: Scene,
+    drafts: AIShotStoryboardProposal['shots'],
+    baseOrder: number,
+    settledAt: string
+  ): Shot[] => {
+    const scNum = sc.id.replace(/\D/g, '') || String(sceneIndex + 1).padStart(2, '0');
+    return drafts.map((draft, idx) => {
       const order = baseOrder + idx + 1;
-      const shotId = `sh-${Date.now().toString(36)}-${i}-${idx}`;
+      const shotId = `sh-${baseStamp}-${sceneIndex}-${idx}`;
       const baseShot: Shot = {
         id: shotId,
         code: `S${scNum.padStart(2, '0')}-SH${String(order).padStart(2, '0')}`,
@@ -1983,12 +1963,12 @@ export async function runEpisodeStoryboardBatch(params: {
         promptVersions: [],
         activePromptVersion: 1,
       };
-      const compiled = compileShotPrompt(current, currentEp, baseShot, cartridge);
+      const compiled = compileShotPrompt(proj, ep, baseShot, cartridge);
       const compiledH3 =
         draft.minimaxH3PromptEn && !hasUntranslatedH3Chinese(draft.minimaxH3PromptEn)
           ? compileMinimaxH3Prompt({
-              project: current,
-              episode: currentEp,
+              project: proj,
+              episode: ep,
               shot: baseShot,
               cartridge,
               rawLlmH3Prompt: draft.minimaxH3PromptEn,
@@ -2001,7 +1981,7 @@ export async function runEpisodeStoryboardBatch(params: {
           {
             id: `pv-${shotId}-v1`,
             version: 1,
-            createdAt: now,
+            createdAt: settledAt,
             author: '确定性编译器',
             note: '分镜流水线自动编译',
             sourceHash: compiled.sourceHash,
@@ -2023,25 +2003,133 @@ export async function runEpisodeStoryboardBatch(params: {
         ],
       };
     });
+  };
 
-    current = {
-      ...current,
-      updatedAt: now,
-      episodes: current.episodes.map((ep) =>
-        ep.id === episodeId ? { ...ep, shots: [...ep.shots, ...newShots] } : ep
-      ),
-    };
-    const doneIds = getDoneSceneIds(current);
-    current = writeCheckpoint(current, {
-      stageId: 'director_storyboard',
-      episodeId,
-      status: 'in_progress',
-      completedUnits: doneIds,
-      humanApproved: false,
-      notes: `completed_scenes:${doneIds.join(',')}`,
-    });
-    succeededScenes.push({ id: sc.id, title: sc.title, shotCount: newShots.length });
-    onSceneSettled?.(current);
+  const rebuildOrderedShots = (proj: Project): Shot[] => {
+    const ep = proj.episodes.find((e) => e.id === episodeId);
+    if (!ep) return baseEpisodeShots;
+    const merged: Shot[] = [...baseEpisodeShots];
+    for (let i = 0; i < scenesToProcess.length; i++) {
+      const entry = generatedBySceneId.get(scenesToProcess[i].id);
+      if (!entry) continue;
+      const built = buildSceneShots(
+        proj,
+        ep,
+        entry.index,
+        entry.scene,
+        entry.drafts,
+        merged.length,
+        entry.settledAt
+      );
+      merged.push(...built);
+    }
+    return merged;
+  };
+
+  // Snapshot project/episode before concurrent dispatch so every scene sees identical, deterministic inputs.
+  const dispatchProject = current;
+  const dispatchEpisode = dispatchProject.episodes.find((e) => e.id === episodeId);
+  const maxConcurrency = Math.min(Math.max(1, Math.floor(concurrency || 3)), 3);
+  let cursor = 0;
+  let fatalError: unknown = null;
+
+  const runWorker = async () => {
+    while (cursor < pendingTasks.length && fatalError === null && dispatchEpisode) {
+      const task = pendingTasks[cursor++];
+      const { index: i, scene: sc } = task;
+      onProgress?.(i + 1, scenesToProcess.length, sc);
+
+      const outcome = await executeSceneWithRetry(async () => {
+        const sceneAlloc = dispatchEpisode.structureLock?.sceneAllocations.find(
+          (a) => a.sceneId === sc.id
+        );
+        const proposal = await requestShots({
+          project: dispatchProject,
+          episode: dispatchEpisode,
+          scene: sc,
+          cartridge,
+          targetShotCount: sceneAlloc?.targetShotCount ?? targetShotCount,
+          aiConfig,
+        });
+        if (!proposal.shots || proposal.shots.length === 0) {
+          throw new Error(`场次 ${sc.id} 分镜解析为空或未返回有效镜头`);
+        }
+        return proposal;
+      }, sleep);
+
+      if (fatalError !== null) return;
+
+      if (!outcome.ok) {
+        if (outcome.fatal) {
+          fatalError = outcome.error;
+          return;
+        }
+        const now = new Date().toISOString();
+        const reasonSummary = outcome.reason.slice(0, 180);
+        failedScenes.push({ id: sc.id, title: sc.title, reason: reasonSummary });
+        current = writeCheckpoint(
+          {
+            ...current,
+            updatedAt: now,
+            activityLog: [
+              {
+                id: `act-sb-fail-${Date.now().toString(36)}-${i}`,
+                timestamp: now,
+                actor: 'AI 分镜流水线',
+                category: 'shot' as const,
+                summary: `分镜生成失败：${sc.id}「${sc.title}」（已重试 2 次仍失败：${reasonSummary}）`,
+              },
+              ...current.activityLog,
+            ].slice(0, 40),
+          },
+          {
+            stageId: 'director_storyboard',
+            episodeId,
+            status: 'in_progress',
+            completedUnits: getDoneSceneIds(current),
+            humanApproved: false,
+            notes: `completed_scenes:${getDoneSceneIds(current).join(',')}`,
+          }
+        );
+        onSceneSettled?.(current);
+        continue;
+      }
+
+      const now = new Date().toISOString();
+      generatedBySceneId.set(sc.id, {
+        index: i,
+        scene: sc,
+        drafts: outcome.value.shots,
+        settledAt: now,
+      });
+      const orderedShots = rebuildOrderedShots(current);
+      current = {
+        ...current,
+        updatedAt: now,
+        episodes: current.episodes.map((ep) =>
+          ep.id === episodeId ? { ...ep, shots: orderedShots } : ep
+        ),
+      };
+      const doneIds = getDoneSceneIds(current);
+      current = writeCheckpoint(current, {
+        stageId: 'director_storyboard',
+        episodeId,
+        status: 'in_progress',
+        completedUnits: doneIds,
+        humanApproved: false,
+        notes: `completed_scenes:${doneIds.join(',')}`,
+      });
+      succeededScenes.push({ id: sc.id, title: sc.title, shotCount: outcome.value.shots.length });
+      onSceneSettled?.(current);
+    }
+  };
+
+  const workerCount = Math.min(maxConcurrency, pendingTasks.length);
+  if (workerCount > 0) {
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+  if (fatalError !== null) {
+    throw fatalError;
   }
 
   let reconciliationRejected = false;

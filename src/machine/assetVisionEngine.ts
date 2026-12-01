@@ -1497,11 +1497,11 @@ export function buildScenesPromptContract(input: {
       ? `【当前卡带灵魂·拆场方法论】\n${cartridgeSoulPrompt}`
       : '你是 AI Video Director Studio 的分集剧本统筹与物理拆场专家。',
     cartridgeExpertsBrief ? `【卡带专家团方法论与红线】\n${cartridgeExpertsBrief}` : '',
-    '铁律 1（S1 只对编剧定版稿负责 · 原文外实体为零）：拆场唯一忠实对象是编剧部定版稿（literaryScript），禁止以原始种子作为拆场依据！拆解的物理场次结构（场数、场序、空间转换）必须与定版稿一致，定版稿中没有的情节、场景、道具、人物、台词严禁新增，新增实体必须为零。',
+    '铁律 1（S1 只对编剧定版稿负责 · 原文外实体为零）：拆场唯一忠实对象是编剧部定版稿（literaryScript），禁止以原始种子作为拆场依据！拆解的物理场次结构（场数、场序、空间转换）必须与定版稿一致，且定版稿中推动剧情与情绪的有效角色对白必须原样保留在对应场次的 scriptSegment 中；定版稿中没有的情节、场景、道具、人物、台词严禁新增，新增实体必须为零。',
     '铁律 2（S3 卡带预算配比 + A5 绑定零空缺）：场次数量严格匹配定版稿场次并落在卡带 budget.recommendedScenesMin ~ recommendedScenesMax 区间内；参照 targetDurationSec 与 structurePlanPreview 锁定各场时长配比与反转落点（twistAnchor）。每场必须绑定有效的 locationAssetId（严格取自 type="location" 的 assets[].id，禁止留空！）；referencedAssetIds 与 recommendedCastAssetIds 严格使用提供的 assets[].id。',
     '铁律 3（A5 平面关系继承 + A2 视觉事实表 + S2 状态线台账）：凡已提供 visualFacts.locationFacts 的场景资产，其左右参照、门窗方位与 180° 轴线基准已在资产层一次定版，spatialLayout 必须直接继承且严禁翻转；lightingNote 须与 visualConstitution / routingSheet 对齐，确保能为状态线台账（道具状态、人物佩戴、灯光状态、场景绑定）提供完整初始化依据。',
     '铁律 4（卡带分集扩展字段）：若 cartridge.schema.fields 存在 level="episode" 的字段，请在 episodeExtensionsDraft 中逐一生成对应 key 的值（其中 twistAnchor 必须严格对齐结构层锁定的反转时间落点）。',
-    '铁律 5（S5 解说否决 · 对白只许漏、不许讲全）：拆场时必须执行解说否决——同一信息若已被画面动作、道具变化或声音/音效实证呈现，禁止让人物用对白复述或口头宣布规则！输出 scriptSegment 中不得保留任何对已被声画实证信息的对白复述句；删去复述对白后请记录在 expositionVetoes 数组中。',
+    '铁律 5（S5 解说否决 · 只删复述解说、不删正常对白）：拆场时仅剔除纯粹口头复述已被画面/音效实证信息的冗余解说句（并记录在 expositionVetoes 中），绝不得删除推动剧情或人物冲突的正常对白。',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1586,7 +1586,7 @@ export function buildScenesPromptContract(input: {
         },
       },
     },
-    required: ['summary', 'scenes'],
+    required: ['scenes'],
   };
 
   return { systemInstruction, prompt, jsonSchema };
@@ -1680,7 +1680,7 @@ export function buildShotsPromptContract(input: {
     '- narrativeGroupType（选填）仅可取: montage / progression / causal / contrast',
     '铁律 2（180° 轴线、出入点与俯视坐标）：同场相邻镜头默认保持「A侧（标准轴线内）」或「中性轴线」；inPoint/outPoint 必须写首末帧具体可见姿态与落点（严禁写“承接上一镜/衔接下一镜”等套话）；blocking 为俯视调度百分比坐标（cameraX/Y、subjectX/Y 取 0-100，axisAngleDeg 取 0-180），须与 subjectPlacement 和 axisSide 一致。',
     '铁律 3（A2 视觉事实表 + A4 状态变体表 + A5 空间基准 + S2 状态线台账）：凡涉及外貌、服装、道具、空间左右参照，一律以 visualFacts 为唯一事实源；linkedAssetIds 必须使用提供的 assets[].id 且场景绑定严禁与本场 locationAssetId 错位；assetStates[assetId] 只能严格填写该资产 stateVariants 中登记过的 stateName。每镜必须在 stateLedgerRefs 中引用本集《状态线台账（stateLedger）》条目 ID，禁止脱离台账临场记忆！',
-    '铁律 4（S1 忠于编剧定版稿 + S5 解说否决）：每个镜头动作（action）、出现道具与对白（dialogue）必须严格源自编剧定版稿（literaryScript）与本场 scriptSegment，定版稿外不得新增场景/道具/人物/台词；遵循 S5 解说否决——若信息已在 action 或 audioNotes 实证呈现，禁止在 dialogue 中复述。',
+    '铁律 4（S1 忠于编剧定版稿 + 完整保留角色对白 + S5 解说否决）：每个镜头动作（action）、出现道具与对白（dialogue）必须严格源自编剧定版稿（literaryScript）与本场 scriptSegment，定版稿外不得新增场景/道具/人物/台词；凡本场 scriptSegment 包含角色对话时，必须将台词完整拆分并分配到对应镜头的 dialogue 字段中（无对白的动作/空镜填 ""），并同步写入 minimaxH3PromptEn 的 <d>[Chinese] ...</d> 中，严禁遗漏原剧本对白；仅禁止在 dialogue 中新增纯粹复述声画实证信息的解说词（S5）。',
     '铁律 5（S3 时长配比与反转落点执行）：本场所有镜头的 durationSec 累计必须严格贴合结构层锁定的本场配比时长（sceneAllocation.allocatedSec，全片总偏差超过 ±5% 将被打回），并在指定场次按 lockedTwistAnchor 落点兑现反转。',
     '铁律 6（D2 全局锁定表 + D3 俗套意象黑名单）：严禁在锁定表之外新设 BGM/低鸣配乐或漂移色温（lighting/colorPalette 仅可使用 lockedCraftLocks.colorTempQuota 中的色温与 lightingBaseline 光位）；严禁命中卡带俗套意象黑名单（心跳同频/泪珠特写/慢镜奔跑/钟表倒转等），末尾镜与情绪收尾必须以本片 imagerySystem 已建立的物理意象内部解决。',
     hasMultimodalImages
@@ -1788,7 +1788,7 @@ export function buildShotsPromptContract(input: {
         },
       },
     },
-    required: ['summary', 'shots'],
+    required: ['shots'],
   };
 
   return { systemInstruction, prompt, jsonSchema };
@@ -1922,9 +1922,69 @@ export function resolveShotGroundingMode(
   return visionFallbackUsed ? 'fact_sheet_fallback' : 'multimodal';
 }
 
+const ASSET_IMAGE_CACHE_LIMIT = 24;
+const ASSET_IMAGE_MAX_DIM = 1024;
+const assetImageAttachmentCache = new Map<string, { mimeType: string; base64: string }>();
+
+function cacheAssetImageAttachment(url: string, data: { mimeType: string; base64: string }) {
+  if (assetImageAttachmentCache.size >= ASSET_IMAGE_CACHE_LIMIT) {
+    const oldestKey = assetImageAttachmentCache.keys().next().value;
+    if (oldestKey) assetImageAttachmentCache.delete(oldestKey);
+  }
+  assetImageAttachmentCache.set(url, data);
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return typeof btoa === 'function' ? btoa(binary) : Buffer.from(bytes).toString('base64');
+}
+
+async function downscaleImageBlobIfNeeded(
+  blob: Blob,
+  mimeType: string
+): Promise<{ mimeType: string; base64: string } | null> {
+  if (
+    typeof document === 'undefined' ||
+    typeof createImageBitmap !== 'function' ||
+    (blob.size < 300 * 1024 && (mimeType === 'image/jpeg' || mimeType === 'image/webp'))
+  ) {
+    return null;
+  }
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(blob);
+    const maxDim = Math.max(bitmap.width, bitmap.height);
+    if (maxDim <= ASSET_IMAGE_MAX_DIM && blob.size < 300 * 1024) {
+      return null;
+    }
+    const scale = maxDim > ASSET_IMAGE_MAX_DIM ? ASSET_IMAGE_MAX_DIM / maxDim : 1;
+    const targetW = Math.max(1, Math.round(bitmap.width * scale));
+    const targetH = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx <= 0) return null;
+    return { mimeType: 'image/jpeg', base64: dataUrl.slice(commaIdx + 1) };
+  } catch {
+    return null;
+  } finally {
+    bitmap?.close();
+  }
+}
+
 /**
  * Encodes an Asset's `referenceImageUrl` (data URL or browser-fetchable HTTP/asset URL)
  * into base64 for multimodal LLM vision endpoints (A1/A2 inspection and A3 shot grounding).
+ * Downscales large images in browser environments and caches encoded payloads by URL.
  */
 export async function loadAssetImageAsAttachment(
   asset: Pick<Asset, 'code' | 'name' | 'type' | 'referenceImageUrl'>,
@@ -1934,9 +1994,25 @@ export async function loadAssetImageAsAttachment(
   if (!url) return null;
   const label = labelOverride || `${asset.code} ${asset.name} (${asset.type})`;
 
+  const cached = assetImageAttachmentCache.get(url);
+  if (cached) {
+    return { label, ...cached };
+  }
+
   const dataMatch = url.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
   if (dataMatch) {
-    return { label, mimeType: dataMatch[1], base64: dataMatch[2] };
+    let result = { mimeType: dataMatch[1], base64: dataMatch[2] };
+    if (typeof fetch === 'function' && result.base64.length > 400 * 1024) {
+      try {
+        const blob = await (await fetch(url)).blob();
+        const resized = await downscaleImageBlobIfNeeded(blob, result.mimeType);
+        if (resized) result = resized;
+      } catch {
+        // fallback to original data URL payload
+      }
+    }
+    cacheAssetImageAttachment(url, result);
+    return { label, ...result };
   }
 
   if (typeof fetch !== 'function') return null;
@@ -1953,16 +2029,13 @@ export async function loadAssetImageAsAttachment(
       : /\.webp(\?|$)/i.test(url)
       ? 'image/webp'
       : 'image/png';
-    const bytes = new Uint8Array(buf);
-    let binary = '';
-    const chunkSize = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-    }
-    const base64 = typeof btoa === 'function'
-      ? btoa(binary)
-      : Buffer.from(bytes).toString('base64');
-    return { label, mimeType, base64 };
+    const resized =
+      typeof Blob !== 'undefined'
+        ? await downscaleImageBlobIfNeeded(new Blob([buf], { type: mimeType }), mimeType)
+        : null;
+    const result = resized ?? { mimeType, base64: bytesToBase64(new Uint8Array(buf)) };
+    cacheAssetImageAttachment(url, result);
+    return { label, ...result };
   } catch {
     return null;
   }

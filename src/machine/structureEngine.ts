@@ -208,7 +208,7 @@ const PROP_ENTITY_NOUNS = [
 ];
 
 const EXPOSITION_MARKER_REGEX =
-  /(这盘|这卷|这块|这枚|这个|意味着|也就是说|换句话说|你看|听到了吗|你看得出|其实这是|原来这是|上面写着|正在倒转|已经湿透|已经被|划破了|划裂了|停在了)/;
+  /(这盘|这卷|这块|这枚|意味着|也就是说|换句话说|听到了吗|你看得出|其实这是|原来这是|上面写着|正在倒转|正在逆向|已经湿透|已经被|划破了|划裂了|停在了)/;
 
 // ---------- S1: Writers' Room Literary Script Fidelity ----------
 
@@ -1267,20 +1267,22 @@ function findSpokenOverlapWithEvidence(
 
   const spokenTokens = extractContentTokens(spoken);
   const hits = spokenTokens.filter((tok) => evidence.includes(tok));
-  if (hits.length >= 2) {
-    // Filter out tiny overlapping bigrams if they are substrings of one another and represent <=1 distinct concept
-    const uniqueConcepts: string[] = [];
-    for (const h of hits) {
-      if (!uniqueConcepts.some((u) => u.includes(h) || h.includes(u))) {
-        uniqueConcepts.push(h);
-      }
+  if (hits.length === 0) return [];
+
+  const uniqueConcepts: string[] = [];
+  for (const h of hits) {
+    if (!uniqueConcepts.some((u) => u.includes(h) || h.includes(u))) {
+      uniqueConcepts.push(h);
     }
-    if (uniqueConcepts.length >= 2) return uniqueConcepts;
-    if (uniqueConcepts.length >= 1 && EXPOSITION_MARKER_REGEX.test(spoken)) {
-      return uniqueConcepts;
-    }
-  } else if (hits.length >= 1 && EXPOSITION_MARKER_REGEX.test(spoken)) {
-    return hits;
+  }
+  const overlapRatio = hits.length / Math.max(1, spokenTokens.length);
+  // Require explicit exposition phrasing with >=2 overlapping concepts, or heavy (>=3 concepts & >=45%) restatement
+  // so normal narrative dialogue referencing on-screen people/props is never stripped.
+  if (uniqueConcepts.length >= 3 && overlapRatio >= 0.45) {
+    return uniqueConcepts;
+  }
+  if (uniqueConcepts.length >= 2 && EXPOSITION_MARKER_REGEX.test(spoken)) {
+    return uniqueConcepts;
   }
   return [];
 }

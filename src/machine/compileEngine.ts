@@ -1206,6 +1206,9 @@ export function compileMinimaxH3Prompt(params: {
   const perfText = shot.performanceBeat
     ? `${shot.performanceBeat.actionChain}; ${shot.performanceBeat.eyeTask}; ${shot.performanceBeat.breath}`
     : shot.performance;
+  const dialogueEn = shot.dialogue?.trim()
+    ? ` Spoken dialogue: <d>[Chinese] ${shot.dialogue.trim()}</d>.`
+    : '';
   const soundscape =
     parsed?.overallSoundscape ||
     'Natural ambient room tone and subtle physical foley strictly aligned to the on-screen action timeline.';
@@ -1255,7 +1258,7 @@ export function compileMinimaxH3Prompt(params: {
       parsed?.summary?.replace(/\bcinematic\b/gi, `${fovDeg} deg FOV`).replace(/\s+/g, ' ').trim() ||
       `[reference generation] A ${durationFormatted}s live-action ${fovDeg} deg FOV ${shot.shotScale} shot${sceneLabelEn} preserving all referenced subjects and spatial continuity.`;
 
-    const fallbackBody = `Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} framing (${shot.cameraAngle}, ${shot.cameraPosition}). ${motionEn}. Spatial layout: ${replaceAssetNamesWithSubjects(shot.spatialRelation)}; axis: ${axisEn}; eyeline: ${eyelineEn}. Action and performance: ${replaceAssetNamesWithSubjects(shot.action)}; ${replaceAssetNamesWithSubjects(perfText)}. Everyone else listens with lips closed and at rest. Lighting and grade: ${shot.lighting}; ${shot.colorPalette}.`;
+    const fallbackBody = `Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} framing (${shot.cameraAngle}, ${shot.cameraPosition}). ${motionEn}. Spatial layout: ${replaceAssetNamesWithSubjects(shot.spatialRelation)}; axis: ${axisEn}; eyeline: ${eyelineEn}. Action and performance: ${replaceAssetNamesWithSubjects(shot.action)}; ${replaceAssetNamesWithSubjects(perfText)}.${dialogueEn} Everyone else listens with lips closed and at rest. Lighting and grade: ${shot.lighting}; ${shot.colorPalette}.`;
     const bodyCore = parsed?.body
       ? stripLeadingShotTag(replaceAssetNamesWithSubjects(parsed.body))
       : fallbackBody;
@@ -1279,7 +1282,7 @@ export function compileMinimaxH3Prompt(params: {
 
   const leadRef = mode === 'I2VA' ? 'Starting from <Picture 1>, ' : '';
   const activePv = getActivePromptVersion(shot);
-  const fallbackBody = `${leadRef}Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} shot (${shot.cameraPosition}, ${shot.cameraAngle}). ${motionEn}. Framing: ${shot.composition}, ${shot.subjectPlacement}. Action & performance: ${shot.action}; ${perfText}. Everyone else listens with lips closed and at rest. Lighting: ${shot.lighting}; palette: ${shot.colorPalette}. Continuity: ${activePv?.continuityConstraints || 'Maintain consistent wardrobe, hands, and eyeline'}.`;
+  const fallbackBody = `${leadRef}Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} shot (${shot.cameraPosition}, ${shot.cameraAngle}). ${motionEn}. Framing: ${shot.composition}, ${shot.subjectPlacement}. Action & performance: ${shot.action}; ${perfText}.${dialogueEn} Everyone else listens with lips closed and at rest. Lighting: ${shot.lighting}; palette: ${shot.colorPalette}. Continuity: ${activePv?.continuityConstraints || 'Maintain consistent wardrobe, hands, and eyeline'}.`;
   const bodyCore = parsed?.body ? stripLeadingShotTag(parsed.body) : fallbackBody;
 
   return [

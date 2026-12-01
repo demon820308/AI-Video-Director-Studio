@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::State;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -1003,22 +1003,28 @@ async fn send_json_post(
     timeout_sec: u64,
     label: &str,
 ) -> Result<reqwest::Response, String> {
+    let connect_sec = timeout_sec.min(15).max(5);
     let attempt = |no_proxy: bool| async move {
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout_sec));
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(connect_sec))
+            .timeout(Duration::from_secs(timeout_sec));
         if no_proxy {
             builder = builder.no_proxy();
         }
         let client = builder
             .build()
-            .map_err(|e| (false, false, format!("创建 HTTP 客户端失败: {e}")))?;
+            .map_err(|e| (false, format!("创建 HTTP 客户端失败: {e}")))?;
         let mut req = client.post(endpoint).json(body);
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
+        let started = Instant::now();
         req.send().await.map_err(|e| {
+            // Retry without system proxy on connection failures or fast connect-stage timeouts.
+            let retry_no_proxy = (!e.is_timeout() && (e.is_connect() || e.is_request()))
+                || (e.is_timeout() && started.elapsed() < Duration::from_secs(connect_sec + 5));
             (
-                e.is_timeout(),
-                e.is_connect() || e.is_request(),
+                retry_no_proxy,
                 format!("请求{label}失败: {}", format_reqwest_error(&e)),
             )
         })
@@ -1026,8 +1032,8 @@ async fn send_json_post(
 
     match attempt(false).await {
         Ok(resp) => Ok(resp),
-        Err((false, true, first_err)) => attempt(true).await.map_err(|(_, _, _)| first_err),
-        Err((_, _, err)) => Err(err),
+        Err((true, first_err)) => attempt(true).await.map_err(|(_, _)| first_err),
+        Err((false, err)) => Err(err),
     }
 }
 
@@ -1262,47 +1268,76 @@ async fn complete_with_anthropic(
     let body = json!({
         "model": model,
         "max_tokens": max_tokens,
+        "stream": true,
         "system": req.system_instruction,
         "messages": [
             { "role": "user", "content": user_content }
         ]
     });
 
-    let timeout_sec = req.timeout_sec.unwrap_or(180);
+    let timeout_sec = req.timeout_sec.unwrap_or(300);
     let headers = [
         ("x-api-key", api_key),
         ("anthropic-version", "2023-06-01"),
     ];
     let resp = send_json_post(&endpoint, &headers, &body, timeout_sec, " Claude 接口").await?;
     let status = resp.status();
-    let payload: Value = resp
-        .json()
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let raw_body = resp
+        .text()
         .await
-        .map_err(|e| format!("解析 Claude 响应失败 ({status}): {e}"))?;
+        .map_err(|e| format!("读取 Claude 响应失败 ({status}): {}", format_reqwest_error(&e)))?;
 
     if !status.is_success() {
-        let msg = payload
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .or_else(|| payload.get("message").and_then(|m| m.as_str()))
-            .unwrap_or("Claude 接口返回错误");
+        let msg = serde_json::from_str::<Value>(&raw_body)
+            .ok()
+            .and_then(|payload| {
+                payload
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .or_else(|| payload.get("message").and_then(|m| m.as_str()))
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| {
+                let preview: String = raw_body.trim().chars().take(200).collect();
+                if preview.is_empty() {
+                    "Claude 接口返回错误".to_string()
+                } else {
+                    preview
+                }
+            });
         return Err(format!("Claude 接口错误 ({status}): {msg}"));
     }
 
-    let text = payload
-        .get("content")
-        .and_then(|c| c.as_array())
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                .or_else(|| blocks.iter().find(|b| b.get("text").is_some()))
-        })
-        .and_then(|b| b.get("text"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string();
+    let trimmed = raw_body.trim_start();
+    let text = if content_type.contains("text/event-stream")
+        || trimmed.starts_with("event:")
+        || trimmed.starts_with("data:")
+    {
+        parse_anthropic_sse_text(&raw_body)?
+    } else {
+        let payload: Value = serde_json::from_str(&raw_body)
+            .map_err(|e| format!("解析 Claude 响应失败 ({status}): {e}"))?;
+        payload
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|blocks| {
+                blocks
+                    .iter()
+                    .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .or_else(|| blocks.iter().find(|b| b.get("text").is_some()))
+            })
+            .and_then(|b| b.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
 
     let structured_output = req
         .json_schema
@@ -1315,6 +1350,55 @@ async fn complete_with_anthropic(
         text,
         structured_output,
     })
+}
+
+fn parse_anthropic_sse_text(raw: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match ev.get("type").and_then(|t| t.as_str()) {
+            Some("error") => {
+                let msg = ev
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .or_else(|| ev.get("message").and_then(|m| m.as_str()))
+                    .unwrap_or("上游流式响应返回错误");
+                return Err(format!("Claude 接口错误: {msg}"));
+            }
+            Some("content_block_delta") => {
+                if let Some(delta) = ev.get("delta") {
+                    let delta_type = delta.get("type").and_then(|t| t.as_str());
+                    if delta_type == Some("text_delta") || delta_type.is_none() {
+                        if let Some(t) = delta.get("text").and_then(|s| s.as_str()) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+            Some("content_block_start") => {
+                if let Some(block) = ev.get("content_block") {
+                    if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+                        if let Some(t) = block.get("text").and_then(|s| s.as_str()) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -1721,5 +1805,24 @@ gemini-4-hydrogen-medium\tDuplicate Should Skip
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_anthropic_sse_text_and_ignores_thinking_deltas() {
+        let sse = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me think\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"{\\\"shots\\\":[{\\\"title\\\":\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\\"雨夜\\\"}]}\"}}\n\n",
+            "data: [DONE]\n"
+        );
+        let text = parse_anthropic_sse_text(sse).unwrap();
+        assert_eq!(text, "{\"shots\":[{\"title\":\"雨夜\"}]}");
+
+        let err_sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n";
+        let err = parse_anthropic_sse_text(err_sse).unwrap_err();
+        assert!(err.contains("overloaded"));
     }
 }

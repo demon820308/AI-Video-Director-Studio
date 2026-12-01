@@ -45,7 +45,7 @@ export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string
       prompt,
       jsonSchema,
       maxTokens: 16384,
-      timeoutSec: 180,
+      timeoutSec: 300,
     });
     return {
       provider: res.provider,
@@ -90,7 +90,7 @@ export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string
       prompt,
       jsonSchema,
       maxTokens: 16384,
-      timeoutSec: 180,
+      timeoutSec: 300,
     });
     if (!Array.isArray(res.data?.scenes) || res.data.scenes.length === 0) {
       throw new Error('桌面端 LLM 返回的 scenes 为空，未拆出任何有效场次。');
@@ -119,7 +119,7 @@ export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string
         images: validImages.length > 0 ? validImages : undefined,
         jsonSchema,
         maxTokens: 16384,
-        timeoutSec: 180,
+        timeoutSec: 300,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -130,7 +130,7 @@ export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string
           prompt,
           jsonSchema,
           maxTokens: 16384,
-          timeoutSec: 180,
+          timeoutSec: 300,
         });
       } else {
         throw err;

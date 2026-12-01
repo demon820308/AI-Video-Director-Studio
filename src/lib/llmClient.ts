@@ -236,7 +236,7 @@ export function loadBrowserLlmStore(): LlmConfigStore {
 
 export async function getLlmStore(): Promise<LlmConfigStore> {
   if (isTauri()) {
-    const raw = await invoke<unknown>('get_llm_config');
+    const raw = await invokeTauri<unknown>('get_llm_config');
     return normalizeLlmStore(raw);
   }
   return loadBrowserLlmStore();
@@ -245,7 +245,7 @@ export async function getLlmStore(): Promise<LlmConfigStore> {
 export async function saveLlmStore(store: LlmConfigStore): Promise<LlmConfigStore> {
   const normalized = normalizeLlmStore(store);
   if (isTauri()) {
-    const saved = await invoke<unknown>('save_llm_config', { config: normalized });
+    const saved = await invokeTauri<unknown>('save_llm_config', { config: normalized });
     return normalizeLlmStore(saved);
   }
   for (const profile of normalized.profiles) {
@@ -273,12 +273,31 @@ export async function saveLlmStore(store: LlmConfigStore): Promise<LlmConfigStor
 export function formatTauriError(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message.trim()) return err.message;
   if (typeof err === 'string' && err.trim()) return err;
+  if (err && typeof err === 'object') {
+    const obj = err as Record<string, unknown>;
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message;
+    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error;
+  }
   return fallback;
+}
+
+export function toTauriError(err: unknown, fallback = '桌面端调用失败'): Error {
+  if (err instanceof Error && err.message.trim()) return err;
+  return new Error(formatTauriError(err, fallback));
+}
+
+// Tauri invoke rejects with a plain string from Rust Result<_, String>; wrap as Error so callers using `instanceof Error` don't swallow it.
+async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (err) {
+    throw toTauriError(err, `桌面端命令 ${cmd} 执行失败`);
+  }
 }
 
 export async function fetchLlmModels(profile: LlmProfile): Promise<AgyModelOption[]> {
   if (!isTauri()) return [];
-  return invoke<AgyModelOption[]>('fetch_llm_models', { profile });
+  return invokeTauri<AgyModelOption[]>('fetch_llm_models', { profile });
 }
 
 export async function probeAgyStatus(): Promise<AgyStatus> {
@@ -291,7 +310,7 @@ export async function probeAgyStatus(): Promise<AgyStatus> {
       error: 'agy CLI 仅支持在 Tauri 桌面端调用',
     };
   }
-  return invoke<AgyStatus>('probe_agy_status');
+  return invokeTauri<AgyStatus>('probe_agy_status');
 }
 
 export function isLlmConfigured(
@@ -490,7 +509,7 @@ export async function testLlmConnectivity(
   profile: LlmProfile
 ): Promise<{ model: string; reply: string; elapsedMs: number }> {
   const started = Date.now();
-  const res = await invoke<RustLlmCompleteResponse>('llm_complete', {
+  const res = await invokeTauri<RustLlmCompleteResponse>('llm_complete', {
     req: {
       systemInstruction: '你是连接测试助手，请用简短中文回复。',
       prompt: '请仅回复“连接正常”四个字。',
@@ -542,6 +561,28 @@ export function buildJsonFormatDirective(schema: Record<string, unknown>): strin
   ].join('\n');
 }
 
+export function unwrapDesktopStructuredData(
+  data: Record<string, unknown>,
+  jsonSchema?: Record<string, unknown>
+): Record<string, unknown> {
+  const required = Array.isArray(jsonSchema?.required)
+    ? jsonSchema.required.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+    : [];
+  if (required.length === 0 || required.every((k) => data[k] !== undefined && data[k] !== null)) {
+    return data;
+  }
+  for (const wrapperKey of ['result', 'proposal', 'data']) {
+    const inner = data[wrapperKey];
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      const innerObj = inner as Record<string, unknown>;
+      if (required.every((k) => innerObj[k] !== undefined && innerObj[k] !== null)) {
+        return innerObj;
+      }
+    }
+  }
+  return data;
+}
+
 function validateDesktopRequiredFields(
   data: Record<string, unknown>,
   jsonSchema?: Record<string, unknown>
@@ -554,7 +595,9 @@ function validateDesktopRequiredFields(
     : [];
   for (const key of required) {
     if (data[key] === undefined || data[key] === null) {
-      throw new Error(`桌面端 LLM 返回的 JSON 缺少必填字段：${key}`);
+      throw new Error(
+        `桌面端 LLM 返回的 JSON 缺少必填字段：${key}（实际顶层字段：${Object.keys(data).join(', ')}）`
+      );
     }
   }
 }
@@ -572,7 +615,7 @@ export async function completeStructuredViaDesktopLlm<T = Record<string, unknown
   const systemInstruction = directive
     ? `${params.systemInstruction.trim()}\n\n${directive}`.trim()
     : params.systemInstruction;
-  const res = await invoke<RustLlmCompleteResponse>('llm_complete', {
+  const res = await invokeTauri<RustLlmCompleteResponse>('llm_complete', {
     req: {
       systemInstruction,
       prompt: params.prompt,
@@ -592,11 +635,15 @@ export async function completeStructuredViaDesktopLlm<T = Record<string, unknown
       `桌面端 LLM (${res.provider}/${res.model}) 返回内容不是有效的 JSON 对象，请重试或切换模型。${preview ? `（返回片段：${preview}）` : '（模型返回为空）'}`
     );
   }
-  validateDesktopRequiredFields(parsed as Record<string, unknown>, params.jsonSchema);
+  const unwrapped = unwrapDesktopStructuredData(
+    parsed as Record<string, unknown>,
+    params.jsonSchema
+  );
+  validateDesktopRequiredFields(unwrapped, params.jsonSchema);
   return {
     provider: res.provider,
     model: res.model,
-    data: parsed,
+    data: unwrapped as T,
   };
 }
 

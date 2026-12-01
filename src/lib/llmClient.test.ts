@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import {
   buildJsonFormatDirective,
   DEFAULT_LLM_STORE,
+  formatTauriError,
   isLlmConfigured,
   LLM_CONFIG_STORAGE_KEY,
   normalizeLlmStore,
   normalizeSkillProposal,
   parseJsonObject,
   saveLlmStore,
+  toTauriError,
+  unwrapDesktopStructuredData,
 } from './llmClient';
 
 test('parseJsonObject handles plain JSON, fenced markdown, and prose-wrapped JSON blocks', () => {
@@ -135,4 +138,29 @@ test('saveLlmStore does not persist plaintext apiKey to browser localStorage', a
       delete (globalThis as { localStorage?: Storage }).localStorage;
     }
   }
+});
+
+test('toTauriError wraps plain Rust string and object rejections as Error instances', () => {
+  const fromStr = toTauriError('HTTP 429: rate limit exceeded', 'fallback');
+  assert.ok(fromStr instanceof Error);
+  assert.equal(fromStr.message, 'HTTP 429: rate limit exceeded');
+
+  const fromObj = toTauriError({ error: 'API key missing' }, 'fallback');
+  assert.ok(fromObj instanceof Error);
+  assert.equal(fromObj.message, 'API key missing');
+
+  const existing = new Error('already error');
+  assert.equal(toTauriError(existing, 'fallback'), existing);
+
+  assert.equal(formatTauriError('', 'fallback'), 'fallback');
+});
+
+test('unwrapDesktopStructuredData unwraps result/proposal envelopes when required keys live inside', () => {
+  const schema = { required: ['shots'] };
+  const wrapped = { proposal: { shots: [{ title: '雨夜' }] } };
+  const unwrapped = unwrapDesktopStructuredData(wrapped, schema);
+  assert.ok(Array.isArray(unwrapped.shots));
+
+  const direct = { shots: [{ title: '雨夜' }] };
+  assert.equal(unwrapDesktopStructuredData(direct, schema), direct);
 });

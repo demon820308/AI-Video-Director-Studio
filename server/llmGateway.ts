@@ -960,11 +960,90 @@ async function callGeminiJsonWithRetry(params: {
 /**
  * Live model discovery for OpenAI-compatible (/models) and Anthropic (/v1/models) endpoints.
  */
+function execAgyStreamJson(
+  bin: string,
+  args: string[],
+  prompt: string,
+  timeoutMs: number
+): Promise<{
+  envelope: { status?: string; response?: string; structured_output?: unknown; error?: string } | null;
+  code: number | null;
+  out: string;
+  err: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let out = '';
+    let err = '';
+    let buffer = '';
+    let settled = false;
+    let resultEnvelope: { status?: string; response?: string; structured_output?: unknown; error?: string } | null = null;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(new Error(`agy CLI 请求超时（>${Math.round(timeoutMs / 1000)}s）。`));
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      out += text;
+      buffer += text;
+      let nl = buffer.indexOf('\n');
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(line) as {
+              event?: string;
+              result?: { status?: string; response?: string; structured_output?: unknown; error?: string };
+            };
+            if (parsed.event === 'result' && parsed.result) {
+              resultEnvelope = parsed.result;
+            }
+          } catch {
+            // ignore non-json line
+          }
+        }
+        nl = buffer.indexOf('\n');
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      err += chunk.toString('utf8');
+    });
+    child.on('error', (spawnErr) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(spawnErr);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ envelope: resultEnvelope ?? parseAgyEnvelope(out), code, out, err });
+    });
+
+    const payload = JSON.stringify({
+      event: 'user',
+      message: { role: 'user', content: prompt },
+    });
+    child.stdin.write(`${payload}\n`);
+    child.stdin.end();
+  });
+}
+
 async function callAgyJsonWithRetry(params: {
   model: string;
   systemInstruction: string;
   contents: string;
   images?: LlmImageInput[];
+  allowVisionFallback?: boolean;
   responseSchema: Record<string, unknown>;
   timeoutMs: number;
 }): Promise<Record<string, unknown>> {
@@ -978,10 +1057,11 @@ async function callAgyJsonWithRetry(params: {
 
   let tempDir: string | null = null;
   let imageNote = '';
-  if (params.images && params.images.length > 0) {
+  const effectiveImages = params.allowVisionFallback ? undefined : params.images;
+  if (effectiveImages && effectiveImages.length > 0) {
     tempDir = mkdtempSync(join(tmpdir(), 'avds-agy-img-'));
     const paths: string[] = [];
-    params.images.forEach((img, idx) => {
+    effectiveImages.forEach((img, idx) => {
       const ext = img.mimeType.includes('png')
         ? 'png'
         : img.mimeType.includes('webp')
@@ -1006,14 +1086,15 @@ async function callAgyJsonWithRetry(params: {
 
   const timeoutSecs = Math.max(15, Math.round(params.timeoutMs / 1000));
   const args = [
-    '-p',
-    prompt,
+    '--input-format',
+    'stream-json',
     '--output-format',
-    'json',
+    'stream-json',
     '--disable-slash-commands',
     '--dangerously-skip-permissions',
     '--print-timeout',
     `${timeoutSecs}s`,
+    '-p=',
   ];
   if (params.model.trim()) {
     args.push('--model', params.model.trim());
@@ -1023,29 +1104,46 @@ async function callAgyJsonWithRetry(params: {
   }
 
   try {
-    const run = await execAgy(bin, args, params.timeoutMs + 15_000);
-    const envelope = parseAgyEnvelope(run.out);
-    if (!envelope) {
-      const detail = (run.err || run.out).trim().slice(0, 300);
-      if (/authentication required/i.test(detail)) {
-        throw new Error('agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。');
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const attemptPrompt =
+        attempt === 0
+          ? prompt
+          : `${prompt}\n\n[Retry Notice]\n上次返回的 JSON 存在语法错误，请务必输出严格合法、引号正确转义的单个 JSON 对象，不要夹杂任何 Markdown 围栏或多余说明。`;
+      try {
+        const run = await execAgyStreamJson(bin, args, attemptPrompt, params.timeoutMs + 15_000);
+        const envelope = run.envelope;
+        if (!envelope) {
+          const detail = (run.err || run.out).trim().slice(0, 300);
+          if (/authentication required/i.test(detail)) {
+            throw new Error('agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。');
+          }
+          throw new Error(detail || `agy CLI 执行失败（退出码 ${run.code ?? '未知'}）`);
+        }
+        if (envelope.status !== 'SUCCESS') {
+          const errMsg = (envelope.error || run.err || `状态：${envelope.status ?? 'ERROR'}`).trim();
+          if (/authentication required/i.test(errMsg)) {
+            throw new Error('agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。');
+          }
+          throw new Error(`agy CLI 返回失败：${errMsg.slice(0, 300)}`);
+        }
+        const parsed =
+          envelope.structured_output &&
+          typeof envelope.structured_output === 'object' &&
+          !Array.isArray(envelope.structured_output)
+            ? (envelope.structured_output as Record<string, unknown>)
+            : extractJsonObject(envelope.response ?? '');
+        return validateSchemaRequiredFields(parsed, params.responseSchema);
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt === 0 && /JSON|语法|未包含|缺少必填字段|空文本/i.test(msg)) {
+          continue;
+        }
+        throw err;
       }
-      throw new Error(detail || `agy CLI 执行失败（退出码 ${run.code ?? '未知'}）`);
     }
-    if (envelope.status !== 'SUCCESS') {
-      const errMsg = (envelope.error || run.err || `状态：${envelope.status ?? 'ERROR'}`).trim();
-      if (/authentication required/i.test(errMsg)) {
-        throw new Error('agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。');
-      }
-      throw new Error(`agy CLI 返回失败：${errMsg.slice(0, 300)}`);
-    }
-    const parsed =
-      envelope.structured_output &&
-      typeof envelope.structured_output === 'object' &&
-      !Array.isArray(envelope.structured_output)
-        ? (envelope.structured_output as Record<string, unknown>)
-        : extractJsonObject(envelope.response ?? '');
-    return validateSchemaRequiredFields(parsed, params.responseSchema);
+    throw lastError instanceof Error ? lastError : new Error('agy CLI 返回 JSON 失败');
   } finally {
     if (tempDir) {
       try {
@@ -1240,6 +1338,7 @@ export async function callStructuredLlmJson(params: {
         systemInstruction: params.systemInstruction,
         contents: params.contents,
         images,
+        allowVisionFallback: params.allowVisionFallback,
         responseSchema: params.responseSchema,
         timeoutMs: stageOptions.timeoutMs,
       });

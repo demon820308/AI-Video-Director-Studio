@@ -10,6 +10,7 @@ import {
   normalizeAIShotDrafts,
   normalizePrepAssetsDraft,
   requestAISceneBreakdown,
+  requestAIShotStoryboard,
   runEpisodeStoryboardBatch,
 } from './aiGeneratorClient';
 import {
@@ -20,7 +21,7 @@ import {
 } from './assetVisionEngine';
 import { finalizeEpisodeStructureAndLedger } from './structureEngine';
 import { validateStageArtifact, runGovernanceQA } from './governanceEngine';
-import { compileShotPrompt } from './compileEngine';
+import { compileMinimaxH3Prompt, compileShotPrompt, hasUntranslatedH3Chinese } from './compileEngine';
 import { evaluateWritersRoomGate } from './greenlightGate';
 import { getCartridgeById } from '../packages/cartridgeRegistry';
 import type { Project, Shot } from '../types/studio';
@@ -1387,5 +1388,341 @@ test('Batch 3 P2/D1 Shot Contract & Normalization: performanceBeat precedes shot
   assert.ok(drafts[0].normalizationWarnings?.some((w) => w.includes('D3 俗套意象拦截')));
   assert.ok(drafts[0].normalizationWarnings?.some((w) => w.includes('D2 锁定表拦截')));
   assert.ok(drafts[0].minimaxH3PromptEn?.endsWith('non_diegetic_music: N/A'));
+});
+
+test('runEpisodeStoryboardBatch runs scenes concurrently and preserves scene order & shot numbering', async () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const makeScene = (id: string, order: number, title: string) => ({
+    id,
+    order,
+    title,
+    locationAssetId: 'loc-1',
+    intExt: '内景' as const,
+    timeOfDay: '夜',
+    weather: '晴',
+    lightingNote: '冷光',
+    dramaticGoal: '推进剧情',
+    spatialLayout: '长桌居中',
+    scriptSegment: `${title} 正文`,
+    referencedAssetIds: ['loc-1'],
+  });
+  const prepared = {
+    id: 'proj-concurrent',
+    schemaVersion: '1.1',
+    cartridgeId: drama.manifest.id,
+    cartridgeVersion: drama.manifest.version,
+    title: '并发测试',
+    englishTitle: 'Concurrent',
+    synopsis: '测试',
+    targetDurationSec: 60,
+    aspectRatio: '16:9',
+    status: '筹备中',
+    currentStage: 'director_storyboard',
+    activeEpisodeId: 'EP-01',
+    createdAt: '2026-12-01T00:00:00Z',
+    updatedAt: '2026-12-01T00:00:00Z',
+    routingSheet: { lightingDirection: '冷光', activeVetoes: [] },
+    visualConstitution: {
+      colorScript: '冷暖',
+      lightingRules: '2800K',
+      cameraRules: '单运镜',
+      visualGrammar: '写实',
+      colorTempSpec: '2800K',
+      focalLengthSpec: '47°',
+      lightingRatio: '4:1',
+      continuityRules: '连贯',
+      coreTheme: '测试',
+      toneAndPacing: '稳',
+      locked: false,
+      keyDecisions: [],
+    },
+    assets: [
+      { id: 'loc-1', code: 'LOC-01', name: '房间', type: 'location', summary: '房间', attributes: {}, status: '已定版' },
+    ],
+    characterProfiles: [],
+    episodes: [
+      {
+        id: 'EP-01',
+        title: '第一集',
+        order: 1,
+        scenes: [
+          makeScene('SC-01', 1, '第一场'),
+          makeScene('SC-02', 2, '第二场'),
+          makeScene('SC-03', 3, '第三场'),
+        ],
+        shots: [],
+        castAssetIds: [],
+      },
+    ],
+    memory: { facts: [], appearances: [], unconfirmedCount: 0 },
+    checkpoints: [],
+    checkpointHistory: [],
+    activityLog: [],
+    qaIssues: [],
+    typeExtensions: {},
+  } as unknown as Project;
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const delays: Record<string, number> = { 'SC-01': 35, 'SC-02': 15, 'SC-03': 5 };
+
+  const res = await runEpisodeStoryboardBatch({
+    project: prepared,
+    episodeId: 'EP-01',
+    cartridge: drama,
+    concurrency: 3,
+    requestShots: async ({ scene }) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, delays[scene.id] ?? 10));
+      inFlight -= 1;
+      return {
+        episodeId: 'EP-01',
+        sceneId: scene.id,
+        summary: `${scene.id} ok`,
+        model: 'mock',
+        createdAt: new Date().toISOString(),
+        shots: [
+          {
+            title: `${scene.id}-镜头`,
+            narrativeGroupId: `grp-${scene.id}`,
+            narrativePurpose: '推进',
+            performance: '动作',
+            action: '动作',
+            emotion: '平稳',
+            shotScale: 'MS',
+            fovDeg: 47,
+            cameraPosition: '正面',
+            cameraAngle: '平视',
+            cameraMovement: '固定机位',
+            composition: '三分法',
+            subjectPlacement: '居中',
+            spatialRelation: '正面',
+            axisSide: 'A侧（标准轴线内）',
+            eyelineDirection: '向画面右侧',
+            lighting: '自然光',
+            colorPalette: '中性',
+            visualStyle: '写实',
+            inPoint: '起',
+            outPoint: '落',
+            durationSec: 4,
+            editTransition: '切',
+            continuityNotes: '无',
+            dialogue: '',
+            audioNotes: '环境音',
+            linkedAssetIds: ['loc-1'],
+            minimaxH3PromptEn:
+              'subject_definitions:\nnone\n\nsummary: [Ref2VA] A 4.00s shot.\n\ndetailed_description: [Shot 1] Quiet frame.\n\noverall_soundscape: Ambient.\n\nnon_diegetic_music: N/A',
+          },
+        ],
+      };
+    },
+  });
+
+  assert.equal(maxInFlight, 3);
+  const outEp = res.project.episodes[0];
+  assert.deepEqual(
+    outEp.shots.map((s) => s.sceneId),
+    ['SC-01', 'SC-02', 'SC-03']
+  );
+  assert.deepEqual(
+    outEp.shots.map((s) => s.order),
+    [1, 2, 3]
+  );
+  assert.deepEqual(
+    outEp.shots.map((s) => s.code),
+    ['S01-SH01', 'S02-SH02', 'S03-SH03']
+  );
+  assert.ok(
+    outEp.shots[2].promptVersions[0].providerPromptsEn?.minimax_h3?.prompt.includes('[Shot 3]')
+  );
+});
+
+test('requestAIShotStoryboard skips fetching reference images when provider is agy', async () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const sc = {
+    id: 'SC-01',
+    order: 1,
+    title: '第一场',
+    locationAssetId: 'loc-1',
+    intExt: '内景' as const,
+    timeOfDay: '夜',
+    weather: '晴',
+    lightingNote: '冷光',
+    dramaticGoal: '推进',
+    spatialLayout: '长桌',
+    scriptSegment: '正文',
+    referencedAssetIds: ['loc-1'],
+  };
+  const withImgProject = {
+    id: 'proj-agy-skip',
+    title: '跳过图测试',
+    aspectRatio: '16:9',
+    visualConstitution: {
+      colorScript: '冷暖',
+      lightingRules: '2800K',
+      cameraRules: '单运镜',
+      visualGrammar: '写实',
+      colorTempSpec: '2800K',
+      focalLengthSpec: '47°',
+      lightingRatio: '4:1',
+      continuityRules: '连贯',
+      coreTheme: '测试',
+      toneAndPacing: '稳',
+      locked: false,
+      keyDecisions: [],
+    },
+    routingSheet: { activeVetoes: [] },
+    assets: [
+      {
+        id: 'loc-1',
+        code: 'LOC-01',
+        name: '房间',
+        type: 'location',
+        summary: '房间',
+        attributes: {},
+        status: '已定版',
+        referenceImageUrl: 'https://example.com/ref-asset.png',
+      },
+    ],
+    characterProfiles: [],
+    episodes: [{ id: 'EP-01', title: '第一集', order: 1, scenes: [sc], shots: [], castAssetIds: [] }],
+    memory: { facts: [], appearances: [], unconfirmedCount: 0 },
+  } as unknown as Project;
+
+  const origFetch = globalThis.fetch;
+  const fetchedUrls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    fetchedUrls.push(url);
+    if (url === '/api/generate/shots') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      assert.equal(body.groundingImages, undefined);
+      return new Response(
+        JSON.stringify({
+          provider: 'agy',
+          model: 'gemini-2.5-flash',
+          createdAt: new Date().toISOString(),
+          proposal: { summary: 'ok', shots: [] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected image fetch for agy: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    await requestAIShotStoryboard({
+      project: withImgProject,
+      episode: withImgProject.episodes[0],
+      scene: sc,
+      cartridge: drama,
+      aiConfig: { provider: 'agy', model: 'gemini-2.5-flash' },
+    });
+    assert.deepEqual(fetchedUrls, ['/api/generate/shots']);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('dialogue preservation: S5 keeps normal narrative dialogue, supports alias/array, and H3 fallback includes dialogue', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const sc = {
+    id: 'SC-01',
+    order: 1,
+    title: '初见',
+    locationAssetId: 'loc-1',
+    intExt: '内景' as const,
+    timeOfDay: '夜',
+    weather: '雨',
+    lightingNote: '2800K 台灯',
+    dramaticGoal: '两人初次交锋',
+    spatialLayout: '木桌居中',
+    scriptSegment: '林晚推开木门拿起手机，冷冷看着陈默说：“你看这个手机，昨晚是谁给你打的电话？”',
+    referencedAssetIds: ['loc-1'],
+  };
+  const proj = {
+    id: 'proj-dialogue-keep',
+    title: '对白保留测试',
+    aspectRatio: '16:9',
+    visualConstitution: {
+      colorScript: '冷暖',
+      lightingRules: '2800K',
+      cameraRules: '单运镜',
+      visualGrammar: '写实',
+      colorTempSpec: '2800K',
+      focalLengthSpec: '47°',
+      lightingRatio: '4:1',
+      continuityRules: '连贯',
+      coreTheme: '测试',
+      toneAndPacing: '稳',
+      locked: false,
+      keyDecisions: [],
+    },
+    routingSheet: { lightingDirection: '2800K', activeVetoes: [] },
+    assets: [
+      { id: 'loc-1', code: 'LOC-01', name: 'Studio', type: 'location', summary: 'Dark studio', attributes: {}, status: '已定版' },
+    ],
+    characterProfiles: [],
+    episodes: [{ id: 'EP-01', title: '第一集', order: 1, scenes: [sc], shots: [], castAssetIds: [] }],
+    memory: { facts: [], appearances: [], unconfirmedCount: 0 },
+  } as unknown as Project;
+
+  const drafts = normalizeAIShotDrafts({
+    scene: sc,
+    project: proj,
+    validAssetIds: new Set(['loc-1']),
+    cartridge: drama,
+    rawShots: [
+      {
+        title: '初见质问',
+        action: '林晚推开木门，拿起桌上的手机看向陈默',
+        shotScale: 'MCU',
+        fovDeg: 29,
+        cameraMovement: '固定机位',
+        dialogue: '你看这个手机，昨晚是谁给你打的电话？',
+        linkedAssetIds: ['loc-1'],
+      },
+      {
+        title: '别名数组兼容',
+        action: '陈默低头回避视线',
+        shotScale: 'CU',
+        fovDeg: 18,
+        cameraMovement: '固定机位',
+        dialog: ['我没接。', '那不是我打的。'],
+        linkedAssetIds: ['loc-1'],
+      },
+    ],
+  });
+
+  assert.equal(drafts[0].dialogue, '你看这个手机，昨晚是谁给你打的电话？');
+  assert.equal(drafts[1].dialogue, '我没接。 / 那不是我打的。');
+
+  const h3Fallback = compileMinimaxH3Prompt({
+    project: proj,
+    episode: proj.episodes[0],
+    shot: {
+      ...drafts[0],
+      id: 'sh-1',
+      code: 'S01-SH01',
+      sceneId: 'SC-01',
+      order: 1,
+      status: '规划中',
+      promptVersions: [],
+      activePromptVersion: 1,
+      action: 'Lin Wan opens the wooden door and picks up the phone',
+      performance: 'steady gaze',
+      spatialRelation: 'center frame',
+      composition: 'rule of thirds',
+      subjectPlacement: 'center',
+      cameraPosition: 'front',
+      cameraAngle: 'eye level',
+      lighting: '2800K lamp',
+      colorPalette: 'warm amber',
+    } as unknown as Shot,
+    cartridge: drama,
+  });
+  assert.ok(h3Fallback.includes('<d>[Chinese] 你看这个手机，昨晚是谁给你打的电话？</d>'));
+  assert.equal(hasUntranslatedH3Chinese(h3Fallback), false);
 });
 

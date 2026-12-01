@@ -1182,6 +1182,13 @@ export function SimpleStudioView({
 
                   <p className="text-xs text-zinc-700 leading-relaxed">{shot.action}</p>
 
+                  {shot.dialogue?.trim() && (
+                    <p className="text-xs text-zinc-800 bg-amber-50/70 border border-amber-200/70 rounded px-2.5 py-1.5 leading-relaxed">
+                      <span className="font-semibold text-amber-900 mr-1">对白：</span>
+                      「{shot.dialogue.trim()}」
+                    </p>
+                  )}
+
                   {linkedAssets.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-[11px] text-zinc-500">参考资产：</span>

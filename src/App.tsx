@@ -2588,7 +2588,7 @@ export default function App() {
         regenerateAll,
         onProgress: (index, total, sc) => {
           setSimplePipelineProgress(
-            `正在为第 ${index}/${total} 场「${sc.title}」生成分镜并编译 Prompt…`
+            `正在并行生成分镜并编译 Prompt（第 ${index}/${total} 场「${sc.title}」等）…`
           );
         },
         onSceneSettled: (updated) => {
