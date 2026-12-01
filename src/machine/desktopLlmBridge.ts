@@ -147,6 +147,8 @@ export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string
       systemInstruction,
       prompt,
       jsonSchema,
+      maxTokens: 16384,
+      timeoutSec: 180,
     });
     return {
       provider: res.provider,
@@ -245,7 +247,12 @@ export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string
       systemInstruction,
       prompt,
       jsonSchema,
+      maxTokens: 16384,
+      timeoutSec: 180,
     });
+    if (!Array.isArray(res.data?.scenes) || res.data.scenes.length === 0) {
+      throw new Error('桌面端 LLM 返回的 scenes 为空，未拆出任何有效场次。');
+    }
     return {
       provider: res.provider,
       model: res.model,
@@ -376,7 +383,12 @@ export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string
       systemInstruction,
       prompt,
       jsonSchema,
+      maxTokens: 16384,
+      timeoutSec: 180,
     });
+    if (!Array.isArray(res.data?.shots) || res.data.shots.length === 0) {
+      throw new Error('桌面端 LLM 返回的 shots 为空，未生成任何分镜。');
+    }
     return {
       provider: res.provider,
       model: res.model,
@@ -581,11 +593,16 @@ export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string
       systemInstruction: MINIMAX_H3_TRANSLATE_SYSTEM_PROMPT,
       prompt,
       jsonSchema,
+      maxTokens: 16384,
+      timeoutSec: 180,
     });
+    if (!Array.isArray(res.data?.items) || res.data.items.length === 0) {
+      throw new Error('桌面端 LLM 返回的 H3 翻译 items 为空。');
+    }
     return {
       provider: res.provider,
       model: res.model,
-      items: Array.isArray(res.data?.items) ? res.data.items : [],
+      items: res.data.items,
     } as T;
   }
 

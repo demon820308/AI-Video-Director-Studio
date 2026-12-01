@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -24,6 +25,54 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST?.trim() || '127.0.0.1';
 const isProduction = process.env.NODE_ENV === 'production';
 
+const LOCAL_AUTH_COOKIE = 'avds_local_token';
+
+function isLoopbackHostName(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
+}
+
+function isLoopbackAddress(ip: string | undefined): boolean {
+  if (!ip) return false;
+  const normalized = ip.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '::ffff:127.0.0.1'
+  );
+}
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader) return '';
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
+function tokensMatch(expected: string, actual: string): boolean {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(actual, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function extractPresentedApiToken(req: express.Request): string {
+  const headerToken = req.header('x-avds-token')?.trim();
+  if (headerToken) return headerToken;
+  const authHeader = req.header('authorization')?.trim() ?? '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return parseCookieValue(req.headers.cookie, LOCAL_AUTH_COOKIE);
+}
+
 function handleLlmRouteError(res: express.Response, err: unknown, label: string): void {
   if (err instanceof MissingApiKeyError) {
     res.status(503).json({
@@ -47,15 +96,77 @@ function handleLlmRouteError(res: express.Response, err: unknown, label: string)
   });
 }
 
-async function startServer() {
+export function createServerApp(options?: {
+  apiToken?: string;
+  host?: string;
+}): { app: express.Express; apiToken: string; usingExplicitToken: boolean } {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
+
+  const envToken = (options?.apiToken ?? process.env.AVDS_API_TOKEN ?? '').trim();
+  const usingExplicitToken = envToken.length > 0;
+  const apiToken = usingExplicitToken ? envToken : crypto.randomBytes(24).toString('hex');
+  const effectiveHost = options?.host ?? HOST;
+  const allowAutoLoopbackCookie = !usingExplicitToken && isLoopbackHostName(effectiveHost);
+
+  if (allowAutoLoopbackCookie) {
+    app.use((req, res, next) => {
+      if (
+        req.method === 'GET' &&
+        !req.path.startsWith('/api/') &&
+        (req.headers.accept ?? '').includes('text/html') &&
+        isLoopbackAddress(req.ip || req.socket?.remoteAddress)
+      ) {
+        res.cookie(LOCAL_AUTH_COOKIE, apiToken, {
+          httpOnly: true,
+          sameSite: 'strict',
+          path: '/',
+        });
+      }
+      next();
+    });
+  }
+
+  const requireLocalApiAuth: express.RequestHandler = (req, res, next) => {
+    const presented = extractPresentedApiToken(req);
+    if (!tokensMatch(apiToken, presented)) {
+      res.status(401).json({
+        error: usingExplicitToken
+          ? '未授权访问：服务端已启用访问令牌（AVDS_API_TOKEN），请提供有效的 x-avds-token / Bearer 令牌。'
+          : '未授权访问：缺少有效的本地访问令牌，请通过本地浏览器页面访问或在请求头携带 x-avds-token。',
+        code: 'UNAUTHORIZED',
+      });
+      return;
+    }
+    next();
+  };
+
+  app.post('/api/auth/session', (req, res) => {
+    const presented =
+      typeof req.body?.token === 'string'
+        ? req.body.token.trim()
+        : extractPresentedApiToken(req);
+    if (!tokensMatch(apiToken, presented)) {
+      res.status(401).json({
+        error: '访问令牌无效，无法建立本地会话。',
+        code: 'UNAUTHORIZED',
+      });
+      return;
+    }
+    res.cookie(LOCAL_AUTH_COOKIE, apiToken, {
+      httpOnly: true,
+      sameSite: 'strict',
+      path: '/',
+    });
+    res.json({ ok: true });
+  });
 
   app.get('/api/health', (_req, res) => {
     const providers = getProvidersSummary();
     const gemini = providers.find((p) => p.id === 'gemini');
     res.json({
       ok: true,
+      authRequired: true,
       aiConfigured: providers.some((p) => p.configured),
       model: gemini?.defaultModel ?? 'gemini-4-hydrogen',
       providers: providers.map((p) => ({
@@ -66,13 +177,13 @@ async function startServer() {
     });
   });
 
-  app.get('/api/ai/providers', (_req, res) => {
+  app.get('/api/ai/providers', requireLocalApiAuth, (_req, res) => {
     res.json({
       providers: getProvidersSummary(),
     });
   });
 
-  app.post('/api/ai/models', async (req, res) => {
+  app.post('/api/ai/models', requireLocalApiAuth, async (req, res) => {
     try {
       const result = await fetchProviderModels(req.body?.aiConfig);
       res.json(result);
@@ -81,7 +192,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/ai/test', async (req, res) => {
+  app.post('/api/ai/test', requireLocalApiAuth, async (req, res) => {
     try {
       const result = await testProviderConnection(req.body?.aiConfig);
       res.json(result);
@@ -90,9 +201,9 @@ async function startServer() {
     }
   });
 
-  app.post('/api/skills/execute', async (req, res) => {
+  app.post('/api/skills/execute', requireLocalApiAuth, async (req, res) => {
     try {
-      const { skillId, skillName, systemInstruction, contextPayload, userDirective, aiConfig } =
+      const { skillId, skillName, systemInstruction, contextPayload, userDirective, aiConfig, llmOptions } =
         req.body ?? {};
       if (!skillId || !systemInstruction) {
         res.status(400).json({ error: '缺少必填参数 skillId 或 systemInstruction。' });
@@ -109,6 +220,8 @@ async function startServer() {
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
+        stage: 'skills',
+        llmOptions,
         systemInstruction: String(systemInstruction),
         contents: prompt,
         featureLabel: '专家 Skill 推理',
@@ -140,6 +253,7 @@ async function startServer() {
               items: { type: Type.STRING },
             },
           },
+          required: ['summary', 'rationale', 'recommendations'],
         },
       });
 
@@ -155,9 +269,9 @@ async function startServer() {
     }
   });
 
-  app.post('/api/qa/analyze', async (req, res) => {
+  app.post('/api/qa/analyze', requireLocalApiAuth, async (req, res) => {
     try {
-      const { projectSnapshot, aiConfig } = req.body ?? {};
+      const { projectSnapshot, aiConfig, llmOptions } = req.body ?? {};
       if (!projectSnapshot) {
         res.status(400).json({ error: '缺少 projectSnapshot 参数。' });
         return;
@@ -165,6 +279,8 @@ async function startServer() {
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
+        stage: 'qa',
+        llmOptions,
         featureLabel: 'AI 深度连续性审查',
         contents: `请作为资深电影场记与 AI 视频制作监制，审查以下项目数据的连续性、资产一致性、轴线视线逻辑和 Prompt 完整性，返回 2-5 条高价值、具体可执行的问题（勿重复显而易见的空值错误）：\n\n${JSON.stringify(projectSnapshot)}`,
         systemInstruction:
@@ -190,6 +306,7 @@ async function startServer() {
               },
             },
           },
+          required: ['issues'],
         },
       });
 
@@ -206,7 +323,7 @@ async function startServer() {
 
   // ---------- AI-Driven Structured Pipeline Generation (Proposal-Only, Strictly Grounded) ----------
 
-  app.post('/api/generate/prep', async (req, res) => {
+  app.post('/api/generate/prep', requireLocalApiAuth, async (req, res) => {
     try {
       const {
         projectTitle,
@@ -217,6 +334,7 @@ async function startServer() {
         cartridge,
         existingAssets,
         aiConfig,
+        llmOptions,
       } = req.body ?? {};
       if (!synopsis || typeof synopsis !== 'string' || !synopsis.trim()) {
         res.status(400).json({ error: '请先喂入原始剧情梗概或品牌 Brief，机器绝不无中生有编造内容。' });
@@ -263,6 +381,8 @@ async function startServer() {
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
+        stage: 'prep',
+        llmOptions,
         featureLabel: 'AI 筹备一键解析',
         contents,
         systemInstruction,
@@ -353,6 +473,7 @@ async function startServer() {
               },
             },
           },
+          required: ['summary', 'visualConstitutionDraft', 'characterProfiles', 'assetsDraft'],
         },
       });
 
@@ -367,7 +488,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/generate/scenes', async (req, res) => {
+  app.post('/api/generate/scenes', requireLocalApiAuth, async (req, res) => {
     try {
       const {
         projectTitle,
@@ -381,6 +502,7 @@ async function startServer() {
         cartridge,
         userDirective,
         aiConfig,
+        llmOptions,
       } = req.body ?? {};
       if (!inputScript || typeof inputScript !== 'string' || !inputScript.trim()) {
         res.status(400).json({ error: '请先在本集输入剧情原文后再执行 AI 智能拆场。' });
@@ -418,6 +540,8 @@ async function startServer() {
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
+        stage: 'scenes',
+        llmOptions,
         featureLabel: 'AI 智能拆场',
         contents,
         systemInstruction,
@@ -470,6 +594,10 @@ async function startServer() {
         },
       });
 
+      if (!Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
+        throw new Error('上游模型返回的 scenes 为空，未拆出任何有效场次。');
+      }
+
       res.json({
         provider,
         model,
@@ -484,7 +612,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/generate/shots', async (req, res) => {
+  app.post('/api/generate/shots', requireLocalApiAuth, async (req, res) => {
     try {
       const {
         projectTitle,
@@ -501,6 +629,7 @@ async function startServer() {
         targetShotCount,
         userDirective,
         aiConfig,
+        llmOptions,
       } = req.body ?? {};
       if (!scene || !scene.id) {
         res.status(400).json({ error: '缺少目标场次 scene 数据，无法执行 AI 拆镜。' });
@@ -559,6 +688,8 @@ async function startServer() {
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
+        stage: 'shots',
+        llmOptions,
         featureLabel: 'AI 批量拆镜',
         contents,
         systemInstruction,
@@ -616,8 +747,13 @@ async function startServer() {
               },
             },
           },
+          required: ['summary', 'shots'],
         },
       });
+
+      if (!Array.isArray(parsed.shots) || parsed.shots.length === 0) {
+        throw new Error('上游模型返回的 shots 为空，未生成任何分镜。');
+      }
 
       res.json({
         provider,
@@ -634,7 +770,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/cartridges/assist', async (req, res) => {
+  app.post('/api/cartridges/assist', requireLocalApiAuth, async (req, res) => {
     try {
       const {
         mode,
@@ -645,6 +781,7 @@ async function startServer() {
         validationErrors,
         trialReport,
         aiConfig,
+        llmOptions,
       } = req.body ?? {};
       if (!mode || !cartridge) {
         res.status(400).json({ error: '缺少必填参数 mode 或 cartridge。' });
@@ -675,6 +812,8 @@ async function startServer() {
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
+        stage: 'cartridges',
+        llmOptions,
         featureLabel: 'AI 制带助手',
         contents: prompt,
         systemInstruction,
@@ -716,6 +855,7 @@ async function startServer() {
               },
             },
           },
+          required: ['summary', 'changes'],
         },
       });
 
@@ -731,9 +871,9 @@ async function startServer() {
     }
   });
 
-  app.post('/api/translate/h3', async (req, res) => {
+  app.post('/api/translate/h3', requireLocalApiAuth, async (req, res) => {
     try {
-      const { shots, aiConfig } = req.body ?? {};
+      const { shots, aiConfig, llmOptions } = req.body ?? {};
       if (!Array.isArray(shots) || shots.length === 0) {
         res.status(400).json({ error: '缺少待翻译的分镜列表 shots。' });
         return;
@@ -746,6 +886,8 @@ async function startServer() {
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
+        stage: 'translate_h3',
+        llmOptions,
         systemInstruction: MINIMAX_H3_TRANSLATE_SYSTEM_PROMPT,
         contents: prompt,
         featureLabel: 'MiniMax H3 纯英文编译',
@@ -768,11 +910,21 @@ async function startServer() {
         },
       });
 
-      res.json({ provider, model, items: Array.isArray(parsed.items) ? parsed.items : [] });
+      if (!Array.isArray(parsed.items) || parsed.items.length === 0) {
+        throw new Error('上游模型返回的 H3 翻译 items 为空。');
+      }
+
+      res.json({ provider, model, items: parsed.items });
     } catch (err: unknown) {
       handleLlmRouteError(res, err, 'MiniMax H3 纯英文编译');
     }
   });
+
+  return { app, apiToken, usingExplicitToken };
+}
+
+export async function startServer() {
+  const { app, apiToken, usingExplicitToken } = createServerApp();
 
   if (!isProduction) {
     const vite = await createViteServer({
@@ -790,7 +942,20 @@ async function startServer() {
 
   app.listen(PORT, HOST, () => {
     console.log(`AI Video Director Studio running on http://${HOST}:${PORT}`);
+    if (!usingExplicitToken) {
+      if (isLoopbackHostName(HOST)) {
+        console.log(
+          `[AVDS Auth] 已启用本地鉴权：同源本地浏览器将自动下发 HttpOnly 会话 Cookie；外部脚本调用请使用请求头 x-avds-token: ${apiToken}（或设置 AVDS_API_TOKEN 环境变量）。`
+        );
+      } else {
+        console.warn(
+          `[AVDS Auth] 警告：监听非回环地址 ${HOST} 且未设置 AVDS_API_TOKEN，已拒绝自动签发 Cookie；所有 LLM 路由必须携带 x-avds-token: ${apiToken}。`
+        );
+      }
+    }
   });
 }
 
-startServer();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  startServer();
+}

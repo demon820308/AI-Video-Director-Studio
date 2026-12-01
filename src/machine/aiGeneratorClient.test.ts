@@ -447,3 +447,164 @@ test('executeSceneWithRetry aborts fatal errors immediately and runEpisodeStoryb
   const cp = resumed.project.checkpoints.find((c) => c.stageId === 'director_storyboard');
   assert.equal(cp?.status, 'completed');
 });
+
+test('runEpisodeStoryboardBatch does not truncate episodes with >12 scenes when cartridge budget exceeds 12', async () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const highBudgetCartridge = {
+    ...drama,
+    budget: {
+      ...drama.budget,
+      recommendedScenesMax: 18,
+    },
+  };
+  const scenes = Array.from({ length: 15 }, (_, idx) => ({
+    id: `SC-${String(idx + 1).padStart(2, '0')}`,
+    order: idx + 1,
+    title: `第${idx + 1}场`,
+    locationAssetId: 'loc-1',
+    intExt: '内景' as const,
+    timeOfDay: '夜',
+    weather: '晴',
+    lightingNote: '冷光',
+    dramaticGoal: '推进剧情',
+    spatialLayout: '长桌居中',
+    scriptSegment: `场次 ${idx + 1} 正文`,
+    referencedAssetIds: ['loc-1'],
+  }));
+
+  const proj = {
+    id: 'proj-15-scenes',
+    schemaVersion: '1.1',
+    cartridgeId: highBudgetCartridge.manifest.id,
+    cartridgeVersion: highBudgetCartridge.manifest.version,
+    title: '超12场测试',
+    englishTitle: 'Fifteen Scenes',
+    synopsis: '测试',
+    targetDurationSec: 180,
+    aspectRatio: '16:9',
+    status: '筹备中',
+    currentStage: 'director_storyboard',
+    activeEpisodeId: 'EP-01',
+    createdAt: '2026-12-01T00:00:00Z',
+    updatedAt: '2026-12-01T00:00:00Z',
+    routingTags: {
+      genrePrimary: 'suspense',
+      emotionPrimary: 'tense',
+      formatPrimary: 'cinema',
+      constraintTags: [],
+      confidence: 'high',
+      userConfirmed: true,
+    },
+    routingSheet: {
+      generatedAt: '2026-12-01T00:00:00Z',
+      tagsSnapshot: {
+        genrePrimary: 'suspense',
+        emotionPrimary: 'tense',
+        formatPrimary: 'cinema',
+        constraintTags: [],
+        confidence: 'high',
+        userConfirmed: true,
+      },
+      lightingDirection: '冷调侧逆光',
+      cameraDirection: '稳镜',
+      scaleAndPacingDirection: '3-5s',
+      activeVetoes: [],
+      resolutions: [],
+    },
+    toneOptions: [],
+    selectedToneId: '',
+    selectedToneLocked: true,
+    visualConstitution: {
+      coreTheme: '测试',
+      toneAndPacing: '稳',
+      visualGrammar: '写实',
+      colorScript: '冷灰蓝',
+      lightingRatio: '4:1',
+      colorTempSpec: '5600K',
+      focalLengthSpec: '35mm',
+      lightingRules: '侧逆光',
+      cameraRules: '固定',
+      continuityRules: '连贯',
+      locked: true,
+      keyDecisions: [],
+    },
+    characterProfiles: [],
+    assets: [],
+    story: { logline: '', synopsis: '', themeStatement: '', beats: [] },
+    memory: { facts: [], appearances: [], rejections: [], pendingProposals: [] },
+    unfreezeRecords: [],
+    checkpoints: [],
+    checkpointHistory: [],
+    typeExtensions: {},
+    episodes: [
+      {
+        id: 'EP-01',
+        order: 1,
+        title: '第一集',
+        inputScript: '测试',
+        castAssetIds: [],
+        castConfirmed: true,
+        scenes,
+        shots: [],
+        takes: [],
+        stageRevisions: {},
+        settled: false,
+        typeExtensions: {},
+      },
+    ],
+    qaIssues: [],
+    skillHistory: [],
+    mockJobs: [],
+    activityLog: [],
+  } as unknown as Project;
+
+  const processedSceneIds: string[] = [];
+  const res = await runEpisodeStoryboardBatch({
+    project: proj,
+    episodeId: 'EP-01',
+    cartridge: highBudgetCartridge,
+    sleep: async () => {},
+    requestShots: async ({ scene }) => {
+      processedSceneIds.push(scene.id);
+      return {
+        episodeId: 'EP-01',
+        sceneId: scene.id,
+        summary: 'ok',
+        model: 'test',
+        createdAt: '2026-12-01T00:00:00Z',
+        shots: [
+          {
+            title: `${scene.id} 镜1`,
+            narrativeGroupId: `NG-${scene.id}`,
+            narrativePurpose: '推进',
+            shotScale: 'MS',
+            cameraPosition: 'A侧',
+            cameraAngle: '平视',
+            cameraMovement: '固定机位',
+            composition: '居中',
+            subjectPlacement: '画中',
+            action: '人物走向控制台',
+            performance: '低头看表盘',
+            emotion: '紧张',
+            spatialRelation: '台前',
+            axisSide: 'A侧（标准轴线内）',
+            eyelineDirection: '向画面右侧',
+            lighting: '冷光',
+            colorPalette: '冷灰蓝',
+            visualStyle: '写实',
+            inPoint: '人物站在门边',
+            outPoint: '手停在开关旁',
+            durationSec: 4,
+            editTransition: '硬切',
+            continuityNotes: '连贯',
+            linkedAssetIds: [],
+          },
+        ],
+      };
+    },
+  });
+
+  assert.equal(processedSceneIds.length, 15);
+  assert.equal(res.summary.succeededScenes.length, 15);
+  assert.equal(res.project.episodes[0].shots.length, 15);
+});

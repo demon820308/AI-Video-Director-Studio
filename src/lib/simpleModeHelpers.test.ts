@@ -49,6 +49,29 @@ test('isEpisodeStoryboardComplete verifies scene coverage and active prompts', (
 
   ep.shots = [];
   assert.equal(isEpisodeStoryboardComplete(ep), false);
+
+  // Verify >12 scenes are all checked (no hardcoded 12-scene slice)
+  const baseShot = structuredClone(INITIAL_SEED_PROJECTS[0].episodes[0].shots[0]);
+  const fourteenScenes = Array.from({ length: 14 }, (_, idx) => ({
+    ...ep.scenes[0],
+    id: `SC-${idx + 1}`,
+    order: idx + 1,
+    title: `场次 ${idx + 1}`,
+  }));
+  ep.scenes = fourteenScenes;
+  ep.shots = fourteenScenes.slice(0, 12).map((sc, idx) => ({
+    ...baseShot,
+    id: `sh-${idx + 1}`,
+    sceneId: sc.id,
+  }));
+  assert.equal(isEpisodeStoryboardComplete(ep), false);
+
+  ep.shots = fourteenScenes.map((sc, idx) => ({
+    ...baseShot,
+    id: `sh-${idx + 1}`,
+    sceneId: sc.id,
+  }));
+  assert.equal(isEpisodeStoryboardComplete(ep), true);
 });
 
 test('getActiveShotVideoTake prefers selectedTakeNodeId and falls back to latest video take', () => {

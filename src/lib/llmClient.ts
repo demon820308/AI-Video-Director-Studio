@@ -214,12 +214,21 @@ export function getActiveLlmProfile(store: LlmConfigStore): LlmProfile {
   );
 }
 
+const sessionBrowserApiKeys = new Map<string, string>();
+
 export function loadBrowserLlmStore(): LlmConfigStore {
   try {
     if (typeof localStorage === 'undefined') return DEFAULT_LLM_STORE;
     const raw = localStorage.getItem(LLM_CONFIG_STORAGE_KEY);
     if (!raw) return DEFAULT_LLM_STORE;
-    return normalizeLlmStore(JSON.parse(raw));
+    const normalized = normalizeLlmStore(JSON.parse(raw));
+    return {
+      ...normalized,
+      profiles: normalized.profiles.map((p) => ({
+        ...p,
+        apiKey: p.apiKey || sessionBrowserApiKeys.get(p.id) || '',
+      })),
+    };
   } catch {
     return DEFAULT_LLM_STORE;
   }
@@ -239,9 +248,21 @@ export async function saveLlmStore(store: LlmConfigStore): Promise<LlmConfigStor
     const saved = await invoke<unknown>('save_llm_config', { config: normalized });
     return normalizeLlmStore(saved);
   }
+  for (const profile of normalized.profiles) {
+    if (profile.apiKey.trim()) {
+      sessionBrowserApiKeys.set(profile.id, profile.apiKey);
+    } else {
+      sessionBrowserApiKeys.delete(profile.id);
+    }
+  }
+  // Never persist plaintext API keys in browser localStorage
+  const redacted: LlmConfigStore = {
+    ...normalized,
+    profiles: normalized.profiles.map((p) => ({ ...p, apiKey: '' })),
+  };
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LLM_CONFIG_STORAGE_KEY, JSON.stringify(normalized));
+      localStorage.setItem(LLM_CONFIG_STORAGE_KEY, JSON.stringify(redacted));
     }
   } catch {
     // ignore storage quota
@@ -521,11 +542,29 @@ export function buildJsonFormatDirective(schema: Record<string, unknown>): strin
   ].join('\n');
 }
 
+function validateDesktopRequiredFields(
+  data: Record<string, unknown>,
+  jsonSchema?: Record<string, unknown>
+): void {
+  if (Object.keys(data).length === 0) {
+    throw new Error('桌面端 LLM 返回了空 JSON 对象 {}，缺少必填字段。');
+  }
+  const required = Array.isArray(jsonSchema?.required)
+    ? jsonSchema.required.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+    : [];
+  for (const key of required) {
+    if (data[key] === undefined || data[key] === null) {
+      throw new Error(`桌面端 LLM 返回的 JSON 缺少必填字段：${key}`);
+    }
+  }
+}
+
 export async function completeStructuredViaDesktopLlm<T = Record<string, unknown>>(params: {
   systemInstruction: string;
   prompt: string;
   jsonSchema?: Record<string, unknown>;
   timeoutSec?: number;
+  maxTokens?: number;
   profileOverride?: LlmProfile;
 }): Promise<{ provider: string; model: string; data: T }> {
   const directive = params.jsonSchema ? buildJsonFormatDirective(params.jsonSchema) : '';
@@ -537,19 +576,21 @@ export async function completeStructuredViaDesktopLlm<T = Record<string, unknown
       systemInstruction,
       prompt: params.prompt,
       jsonSchema: params.jsonSchema,
-      timeoutSec: params.timeoutSec ?? 240,
+      timeoutSec: params.timeoutSec ?? 180,
+      maxTokens: Math.max(16384, params.maxTokens ?? 16384),
       profileOverride: params.profileOverride,
     },
   });
   const parsed =
     parseJsonObject<T>(res.structuredOutput) ??
     parseJsonObject<T>(res.text);
-  if (!parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     const preview = (res.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     throw new Error(
       `桌面端 LLM (${res.provider}/${res.model}) 返回内容不是有效的 JSON 对象，请重试或切换模型。${preview ? `（返回片段：${preview}）` : '（模型返回为空）'}`
     );
   }
+  validateDesktopRequiredFields(parsed as Record<string, unknown>, params.jsonSchema);
   return {
     provider: res.provider,
     model: res.model,

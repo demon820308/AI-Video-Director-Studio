@@ -4,9 +4,11 @@ import {
   buildJsonFormatDirective,
   DEFAULT_LLM_STORE,
   isLlmConfigured,
+  LLM_CONFIG_STORAGE_KEY,
   normalizeLlmStore,
   normalizeSkillProposal,
   parseJsonObject,
+  saveLlmStore,
 } from './llmClient';
 
 test('parseJsonObject handles plain JSON, fenced markdown, and prose-wrapped JSON blocks', () => {
@@ -83,4 +85,54 @@ test('buildJsonFormatDirective renders nested array item keys for desktop schema
   assert.ok(directive.includes('"title": "<string>"'));
   assert.ok(directive.includes('"dramaticGoal": "<string>"'));
   assert.ok(directive.includes('"scriptSegment": "<string>"'));
+});
+
+test('saveLlmStore does not persist plaintext apiKey to browser localStorage', async () => {
+  const storeMap = new Map<string, string>();
+  const originalLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  (globalThis as { localStorage?: Storage }).localStorage = {
+    get length() {
+      return storeMap.size;
+    },
+    clear() {
+      storeMap.clear();
+    },
+    getItem(key: string) {
+      return storeMap.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(storeMap.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      storeMap.delete(key);
+    },
+    setItem(key: string, value: string) {
+      storeMap.set(key, value);
+    },
+  };
+
+  try {
+    await saveLlmStore({
+      activeProfileId: 'p1',
+      profiles: [
+        {
+          id: 'p1',
+          name: 'MiniMax',
+          vendor: 'MiniMax',
+          protocol: 'anthropic',
+          baseUrl: 'https://api.minimaxi.com/anthropic',
+          apiKey: 'sk-ant-plaintext-must-not-touch-disk',
+          model: 'MiniMax-M2.7',
+        },
+      ],
+    });
+    const persisted = storeMap.get(LLM_CONFIG_STORAGE_KEY) ?? '';
+    assert.ok(!persisted.includes('sk-ant-plaintext-must-not-touch-disk'));
+  } finally {
+    if (originalLocalStorage) {
+      (globalThis as { localStorage?: Storage }).localStorage = originalLocalStorage;
+    } else {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
+  }
 });

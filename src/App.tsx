@@ -2477,13 +2477,11 @@ export default function App() {
       showToast('请先完成第 1 步拆场，再生成分镜。');
       return;
     }
-    const targetScenes = (
-      regenerateAll
-        ? activeEpisode.scenes
-        : activeEpisode.scenes.filter(
-            (sc) => !activeEpisode.shots.some((sh) => sh.sceneId === sc.id)
-          )
-    ).slice(0, 12);
+    const targetScenes = regenerateAll
+      ? activeEpisode.scenes
+      : activeEpisode.scenes.filter(
+          (sc) => !activeEpisode.shots.some((sh) => sh.sceneId === sc.id)
+        );
 
     if (targetScenes.length === 0) {
       showToast('当前分集全部场次均已有分镜。');
@@ -2492,11 +2490,13 @@ export default function App() {
 
     setSimplePipelineBusy(true);
     try {
+      const budgetSceneCap = activeCartridge?.budget.recommendedScenesMax ?? 0;
       const { summary } = await runEpisodeStoryboardBatch({
         project: activeProject,
         episodeId: activeEpisode.id,
         cartridge: activeCartridge,
         aiConfig: aiModelConfig,
+        maxScenes: Math.max(activeEpisode.scenes.length, budgetSceneCap),
         targetShotCount: 4,
         regenerateAll,
         onProgress: (index, total, sc) => {

@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,265 @@ use tokio::sync::Mutex as AsyncMutex;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const DPAPI_PREFIX: &str = "dpapi:v1:";
+const ENC_PREFIX: &str = "enc:v1:";
+
+#[cfg(windows)]
+mod secret_box {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+
+    pub fn seal(plaintext: &str, _key_path: &Path) -> Result<String, String> {
+        let mut bytes = plaintext.as_bytes().to_vec();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(bytes.len()).map_err(|_| "API Key 长度超限".to_string())?,
+            pb_data: bytes.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("Windows DPAPI 加密 API Key 失败".to_string());
+        }
+        let protected =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data.cast());
+        }
+        Ok(format!("{DPAPI_PREFIX}{}", BASE64.encode(protected)))
+    }
+
+    pub fn unseal(stored: &str, _key_path: &Path) -> Result<String, String> {
+        let b64 = stored
+            .strip_prefix(DPAPI_PREFIX)
+            .ok_or_else(|| "无效的 DPAPI 密钥格式".to_string())?;
+        let mut cipher = BASE64
+            .decode(b64)
+            .map_err(|e| format!("解码 DPAPI 密钥失败: {e}"))?;
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(cipher.len()).map_err(|_| "密钥密文长度无效".to_string())?,
+            pb_data: cipher.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("Windows DPAPI 解密 API Key 失败".to_string());
+        }
+        let plain =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data.cast());
+        }
+        String::from_utf8(plain).map_err(|e| format!("解密后的密钥不是有效 UTF-8: {e}"))
+    }
+}
+
+#[cfg(not(windows))]
+mod secret_box {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    fn load_or_create_master_key(key_path: &Path) -> Result<[u8; 32], String> {
+        if key_path.is_file() {
+            let raw = std::fs::read_to_string(key_path)
+                .map_err(|e| format!("读取密钥保护文件失败: {e}"))?;
+            let decoded = BASE64
+                .decode(raw.trim())
+                .map_err(|e| format!("解析密钥保护文件失败: {e}"))?;
+            if decoded.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&decoded);
+                return Ok(key);
+            }
+        }
+        let mut key = [0u8; 32];
+        getrandom::getrandom(&mut key).map_err(|e| format!("生成主密钥失败: {e}"))?;
+        let encoded = BASE64.encode(key);
+        crate::atomic_write_bytes(key_path, encoded.as_bytes())?;
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(key)
+    }
+
+    fn keystream_xor(key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut counter: u32 = 0;
+        for chunk in data.chunks(32) {
+            let mut h = Sha256::new();
+            h.update(b"avds-keystream-v1");
+            h.update(key);
+            h.update(nonce);
+            h.update(counter.to_le_bytes());
+            let block = h.finalize();
+            for (i, b) in chunk.iter().enumerate() {
+                out.push(b ^ block[i]);
+            }
+            counter = counter.wrapping_add(1);
+        }
+        out
+    }
+
+    fn compute_mac(key: &[u8; 32], nonce: &[u8; 16], cipher: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"avds-mac-v1");
+        h.update(key);
+        h.update(nonce);
+        h.update(cipher);
+        h.finalize().into()
+    }
+
+    pub fn seal(plaintext: &str, key_path: &Path) -> Result<String, String> {
+        let key = load_or_create_master_key(key_path)?;
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce).map_err(|e| format!("生成随机数失败: {e}"))?;
+        let cipher = keystream_xor(&key, &nonce, plaintext.as_bytes());
+        let mac = compute_mac(&key, &nonce, &cipher);
+        Ok(format!(
+            "{ENC_PREFIX}{}:{}:{}",
+            BASE64.encode(nonce),
+            BASE64.encode(cipher),
+            BASE64.encode(mac)
+        ))
+    }
+
+    pub fn unseal(stored: &str, key_path: &Path) -> Result<String, String> {
+        let rest = stored
+            .strip_prefix(ENC_PREFIX)
+            .ok_or_else(|| "无效的密文格式".to_string())?;
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 {
+            return Err("损坏的密钥密文".to_string());
+        }
+        let nonce_vec = BASE64.decode(parts[0]).map_err(|e| format!("解码 nonce 失败: {e}"))?;
+        let cipher = BASE64.decode(parts[1]).map_err(|e| format!("解码密文失败: {e}"))?;
+        let mac = BASE64.decode(parts[2]).map_err(|e| format!("解码校验码失败: {e}"))?;
+        if nonce_vec.len() != 16 || mac.len() != 32 {
+            return Err("密钥密文校验失败".to_string());
+        }
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&nonce_vec);
+        let key = load_or_create_master_key(key_path)?;
+        let expected_mac = compute_mac(&key, &nonce, &cipher);
+        let diff = expected_mac
+            .iter()
+            .zip(mac.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if diff != 0 {
+            return Err("API Key 完整性校验失败".to_string());
+        }
+        let plain = keystream_xor(&key, &nonce, &cipher);
+        String::from_utf8(plain).map_err(|e| format!("解密后的密钥不是有效 UTF-8: {e}"))
+    }
+}
+
+fn secret_key_file_path(config_path: &Path) -> PathBuf {
+    config_path.with_extension("key")
+}
+
+fn is_sealed_api_key(val: &str) -> bool {
+    val.starts_with(DPAPI_PREFIX) || val.starts_with(ENC_PREFIX)
+}
+
+fn seal_store_for_disk(store: &LlmConfigStore, config_path: &Path) -> Result<LlmConfigStore, String> {
+    let key_path = secret_key_file_path(config_path);
+    let mut disk_store = store.clone();
+    for profile in &mut disk_store.profiles {
+        let trimmed = profile.api_key.trim();
+        if trimmed.is_empty() {
+            profile.api_key.clear();
+        } else if !is_sealed_api_key(trimmed) {
+            profile.api_key = secret_box::seal(trimmed, &key_path)?;
+        }
+    }
+    Ok(disk_store)
+}
+
+fn unseal_store_from_disk(mut store: LlmConfigStore, config_path: &Path) -> (LlmConfigStore, bool) {
+    let key_path = secret_key_file_path(config_path);
+    let mut migrated_plaintext = false;
+    for profile in &mut store.profiles {
+        let trimmed = profile.api_key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_sealed_api_key(trimmed) {
+            match secret_box::unseal(trimmed, &key_path) {
+                Ok(plain) => profile.api_key = plain,
+                Err(_) => profile.api_key.clear(),
+            }
+        } else {
+            migrated_plaintext = true;
+        }
+    }
+    (store, migrated_plaintext)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +407,8 @@ pub struct LlmCompleteRequest {
     pub prompt: String,
     pub json_schema: Option<Value>,
     pub timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
     pub profile_override: Option<LlmProfile>,
 }
 
@@ -350,9 +612,18 @@ pub struct LlmState {
 impl LlmState {
     pub fn load(config_path: PathBuf) -> Self {
         let store = if config_path.is_file() {
-            std::fs::read_to_string(&config_path)
+            let raw_store = std::fs::read_to_string(&config_path)
                 .map(|raw| LlmConfigStore::from_json_str(&raw))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let (unsealed, needs_migration) = unseal_store_from_disk(raw_store, &config_path);
+            if needs_migration {
+                if let Ok(sealed) = seal_store_for_disk(&unsealed, &config_path) {
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&sealed) {
+                        let _ = crate::atomic_write_bytes(&config_path, &bytes);
+                    }
+                }
+            }
+            unsealed
         } else {
             LlmConfigStore::default()
         };
@@ -605,7 +876,9 @@ async fn complete_with_agy(
     cfg: &LlmProfile,
     req: &LlmCompleteRequest,
 ) -> Result<LlmCompleteResponse, String> {
-    let bin = resolve_agy_bin().ok_or_else(|| "未检测到本机 agy CLI，请先安装并登录 agy。".to_string())?;
+    let bin = resolve_agy_bin().ok_or_else(|| {
+        "未检测到本机 agy CLI（缺少可执行的 agy 程序）。请安装并登录 agy CLI，或进入左侧「专家与机器设置 → 桌面端多模型与 Antigravity CLI (agy) 推理引擎」切换为其它模型配置。".to_string()
+    })?;
     let timeout_sec = req.timeout_sec.unwrap_or(120).clamp(15, 300);
 
     let full_prompt = if req.system_instruction.trim().is_empty() {
@@ -752,11 +1025,11 @@ async fn complete_with_openai_compatible(
     let base = cfg.base_url.trim().trim_end_matches('/');
     let model = cfg.model.trim();
     if base.is_empty() || model.is_empty() {
-        return Err("请填写完整的 Base URL 与模型名称。".to_string());
+        return Err("尚未配置桌面端 OpenAI 兼容接口的 Base URL 或模型名称。请进入左侧「专家与机器设置 → 桌面端多模型与 Antigravity CLI (agy) 推理引擎」补全配置。".to_string());
     }
     let is_local = base.contains("localhost") || base.contains("127.0.0.1");
     if cfg.api_key.trim().is_empty() && !is_local {
-        return Err("请填写 API Key。".to_string());
+        return Err("尚未配置桌面端模型 API Key。请进入左侧「专家与机器设置 → 桌面端多模型与 Antigravity CLI (agy) 推理引擎」填写 API Key。".to_string());
     }
 
     let endpoint = if base.ends_with("/chat/completions") {
@@ -832,7 +1105,7 @@ async fn complete_with_gemini(
     let model = cfg.model.trim();
     let api_key = cfg.api_key.trim();
     if model.is_empty() || api_key.is_empty() {
-        return Err("请填写 Gemini 模型名称与 API Key。".to_string());
+        return Err("尚未配置桌面端 Gemini 模型名称或 API Key。请进入左侧「专家与机器设置 → 桌面端多模型与 Antigravity CLI (agy) 推理引擎」补全配置。".to_string());
     }
     let base = if cfg.base_url.trim().is_empty() {
         "https://generativelanguage.googleapis.com/v1beta"
@@ -905,7 +1178,7 @@ async fn complete_with_anthropic(
     let model = cfg.model.trim();
     let api_key = cfg.api_key.trim();
     if model.is_empty() || api_key.is_empty() {
-        return Err("请填写 Claude 模型名称与 API Key。".to_string());
+        return Err("尚未配置桌面端 Anthropic/Claude 模型名称或 API Key。请进入左侧「专家与机器设置 → 桌面端多模型与 Antigravity CLI (agy) 推理引擎」补全配置。".to_string());
     }
     let base = if cfg.base_url.trim().is_empty() {
         "https://api.anthropic.com/v1"
@@ -918,9 +1191,10 @@ async fn complete_with_anthropic(
         format!("{base}/messages")
     };
 
+    let max_tokens = req.max_tokens.unwrap_or(16384).max(16384);
     let body = json!({
         "model": model,
-        "max_tokens": 8192,
+        "max_tokens": max_tokens,
         "system": req.system_instruction,
         "messages": [
             { "role": "user", "content": req.prompt }
@@ -989,7 +1263,8 @@ pub async fn save_llm_config(
     if config.profiles.is_empty() {
         return Err("至少需要保留一个推理模型配置。".to_string());
     }
-    let bytes = serde_json::to_vec_pretty(&config)
+    let disk_store = seal_store_for_disk(&config, &state.config_path)?;
+    let bytes = serde_json::to_vec_pretty(&disk_store)
         .map_err(|e| format!("Failed to serialize LLM config: {e}"))?;
     crate::atomic_write_bytes(&state.config_path, &bytes)?;
     {
@@ -1336,5 +1611,48 @@ gemini-4-hydrogen-medium\tDuplicate Should Skip
         assert_eq!(store.profiles[0].protocol, "anthropic");
         assert_eq!(store.profiles[0].model, "MiniMax-M2.5");
         assert_eq!(store.active_profile().api_key, "sk-test");
+    }
+
+    #[test]
+    fn seals_api_keys_on_disk_and_migrates_legacy_plaintext() {
+        let dir = std::env::temp_dir().join(format!("avds-llm-seal-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("llm-config.json");
+
+        let plain_store = LlmConfigStore {
+            active_profile_id: "p1".to_string(),
+            profiles: vec![LlmProfile {
+                id: "p1".to_string(),
+                name: "MiniMax".to_string(),
+                vendor: "MiniMax".to_string(),
+                protocol: "anthropic".to_string(),
+                base_url: "https://api.minimaxi.com/anthropic".to_string(),
+                api_key: "sk-ant-secret-plaintext-123456".to_string(),
+                model: "MiniMax-M2.7".to_string(),
+            }],
+        };
+
+        // Simulate legacy plaintext file on disk -> LlmState::load should migrate and scrub disk file
+        let legacy_bytes = serde_json::to_vec_pretty(&plain_store).unwrap();
+        std::fs::write(&cfg_path, &legacy_bytes).unwrap();
+
+        let state = LlmState::load(cfg_path.clone());
+        assert_eq!(
+            state.active_profile_snapshot().unwrap().api_key,
+            "sk-ant-secret-plaintext-123456"
+        );
+
+        let disk_raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!disk_raw.contains("sk-ant-secret-plaintext-123456"));
+        assert!(disk_raw.contains(DPAPI_PREFIX) || disk_raw.contains(ENC_PREFIX));
+
+        // Reloading from sealed disk file restores plaintext in memory
+        let reloaded = LlmState::load(cfg_path.clone());
+        assert_eq!(
+            reloaded.active_profile_snapshot().unwrap().api_key,
+            "sk-ant-secret-plaintext-123456"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

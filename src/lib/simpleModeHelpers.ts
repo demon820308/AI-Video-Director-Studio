@@ -98,10 +98,9 @@ export function areAllAssetsGenerated(project: Project): boolean {
 
 export function isEpisodeStoryboardComplete(episode: Episode | undefined): boolean {
   if (!episode || episode.shots.length === 0) return false;
-  const scenesToShot = episode.scenes.slice(0, 12);
   const allScenesCovered =
-    scenesToShot.length === 0 ||
-    scenesToShot.every((sc) => episode.shots.some((sh) => sh.sceneId === sc.id));
+    episode.scenes.length === 0 ||
+    episode.scenes.every((sc) => episode.shots.some((sh) => sh.sceneId === sc.id));
   return (
     allScenesCovered &&
     episode.shots.every((sh) => Boolean(getActivePromptVersion(sh)?.masterPrompt?.trim()))

@@ -2,6 +2,84 @@ import { GoogleGenAI } from '@google/genai';
 
 export type AIProviderType = 'gemini' | 'openai' | 'anthropic';
 
+export type LlmExecutionStage =
+  | 'prep'
+  | 'scenes'
+  | 'shots'
+  | 'skills'
+  | 'qa'
+  | 'cartridges'
+  | 'translate_h3'
+  | 'test'
+  | 'default';
+
+export interface StageLlmOptionsInput {
+  maxTokens?: unknown;
+  timeoutMs?: unknown;
+}
+
+export interface ResolvedStageLlmOptions {
+  stage: LlmExecutionStage;
+  maxTokens: number;
+  timeoutMs: number;
+}
+
+export const MIN_STAGE_ANTHROPIC_MAX_TOKENS = 16384;
+export const DEFAULT_STAGE_TIMEOUT_MS = 180_000;
+const TEST_STAGE_TIMEOUT_MS = 30_000;
+
+function parsePositiveInt(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    return Math.floor(val);
+  }
+  if (typeof val === 'string' && val.trim()) {
+    const parsed = Number(val.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return undefined;
+}
+
+const STAGE_ENV_SUFFIX: Partial<Record<LlmExecutionStage, string>> = {
+  prep: 'PREP',
+  scenes: 'SCENES',
+  shots: 'SHOTS',
+  skills: 'SKILLS',
+  qa: 'QA',
+  cartridges: 'CARTRIDGES',
+  translate_h3: 'TRANSLATE_H3',
+};
+
+/**
+ * Resolves stage-specific max_tokens (>= 16384 for pipeline stages) and timeoutMs (default 180s).
+ */
+export function resolveStageLlmOptions(
+  stage: LlmExecutionStage = 'default',
+  overrides?: StageLlmOptionsInput
+): ResolvedStageLlmOptions {
+  const suffix = STAGE_ENV_SUFFIX[stage];
+  const envMaxTokens =
+    (suffix ? parsePositiveInt(process.env[`ANTHROPIC_MAX_TOKENS_${suffix}`]) : undefined) ??
+    parsePositiveInt(process.env.ANTHROPIC_MAX_TOKENS);
+  const envTimeoutMs =
+    (suffix ? parsePositiveInt(process.env[`LLM_TIMEOUT_MS_${suffix}`]) : undefined) ??
+    parsePositiveInt(process.env.LLM_TIMEOUT_MS);
+
+  const rawMaxTokens =
+    parsePositiveInt(overrides?.maxTokens) ?? envMaxTokens ?? MIN_STAGE_ANTHROPIC_MAX_TOKENS;
+  const maxTokens =
+    stage === 'test'
+      ? Math.min(Math.max(rawMaxTokens, 1024), 65536)
+      : Math.min(Math.max(rawMaxTokens, MIN_STAGE_ANTHROPIC_MAX_TOKENS), 131072);
+
+  const defaultTimeout = stage === 'test' ? TEST_STAGE_TIMEOUT_MS : DEFAULT_STAGE_TIMEOUT_MS;
+  const rawTimeoutMs = parsePositiveInt(overrides?.timeoutMs) ?? envTimeoutMs ?? defaultTimeout;
+  const timeoutMs = Math.min(Math.max(rawTimeoutMs, 5_000), 600_000);
+
+  return { stage, maxTokens, timeoutMs };
+}
+
 export interface IncomingAIConfig {
   provider?: unknown;
   model?: unknown;
@@ -229,11 +307,11 @@ function resolveEffectiveApiKey(resolved: ResolvedAIConfig, featureLabel: string
         : '内置 Gemini';
     const hint =
       resolved.provider === 'gemini'
-        ? `请在 Settings > Secrets 中配置 ${envVar}。`
-        : `请在「专家与机器设置」填写 API Key，或在服务端配置 ${envVar}。`;
+        ? `请在项目根目录 .env 中配置 ${envVar}，或进入左侧「专家与机器设置 → AI 推理模型接入」切换为已配置的 OpenAI / Anthropic 协议模型。`
+        : `请进入左侧「专家与机器设置 → AI 推理模型接入」填写 API Key，或在项目根目录 .env 中配置 ${envVar}。`;
     throw new MissingApiKeyError(
       resolved.provider,
-      `尚未配置 ${providerLabel} 密钥，无法执行${featureLabel}。${hint}`
+      `尚未配置 ${providerLabel} 密钥（缺少 ${envVar}），无法执行${featureLabel}。${hint}`
     );
   }
   return apiKey;
@@ -325,15 +403,19 @@ function buildJsonFormatDirective(responseSchema: Record<string, unknown>): stri
   ].join('\n');
 }
 
-function extractJsonObject(rawText: string): Record<string, unknown> {
-  const trimmed = rawText.trim();
-  const unfenced = trimmed
+export function extractJsonObject(rawText: string): Record<string, unknown> {
+  const withoutThink = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const unfenced = withoutThink
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
 
+  if (!unfenced) {
+    throw new Error('上游模型返回空文本，未输出 JSON 对象。');
+  }
+
   try {
-    const parsed = JSON.parse(unfenced || '{}');
+    const parsed = JSON.parse(unfenced);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
@@ -354,10 +436,44 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
   throw new Error('上游模型返回的内容不是合法的 JSON 对象。');
 }
 
+export function validateSchemaRequiredFields(
+  data: Record<string, unknown>,
+  responseSchema?: Record<string, unknown>
+): Record<string, unknown> {
+  if (Object.keys(data).length === 0) {
+    throw new Error('上游模型返回了空 JSON 对象 {}，缺少必填字段。');
+  }
+  const required = Array.isArray(responseSchema?.required)
+    ? responseSchema.required.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+    : [];
+  const props =
+    responseSchema?.properties && typeof responseSchema.properties === 'object'
+      ? (responseSchema.properties as Record<string, Record<string, unknown>>)
+      : undefined;
+
+  for (const key of required) {
+    const val = data[key];
+    if (val === undefined || val === null) {
+      throw new Error(`上游模型返回的 JSON 缺少必填字段：${key}`);
+    }
+    const propType = String(props?.[key]?.type ?? '').toUpperCase();
+    if (propType === 'ARRAY' && !Array.isArray(val)) {
+      throw new Error(`上游模型返回的 JSON 字段 ${key} 不是有效数组。`);
+    }
+    if (propType === 'OBJECT' && (typeof val !== 'object' || Array.isArray(val))) {
+      throw new Error(`上游模型返回的 JSON 字段 ${key} 不是有效对象。`);
+    }
+  }
+  return data;
+}
+
+const RETRYABLE_LLM_ERROR_REGEX =
+  /429|529|503|502|500|timeout|abort|ECONNRESET|fetch failed|空文本|空 JSON|不是合法的 JSON|缺少必填字段|Unexpected/i;
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = 55000
+  timeoutMs = DEFAULT_STAGE_TIMEOUT_MS
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -376,6 +492,8 @@ async function callOpenAIJsonOnce(params: {
   systemInstruction: string;
   contents: string;
   useResponseFormat: boolean;
+  timeoutMs: number;
+  responseSchema: Record<string, unknown>;
 }): Promise<
   { ok: true; data: Record<string, unknown> } | { ok: false; status: number; message: string }
 > {
@@ -393,14 +511,18 @@ async function callOpenAIJsonOnce(params: {
     body.response_format = { type: 'json_object' };
   }
 
-  const resp = await fetchWithTimeout(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey}`,
+  const resp = await fetchWithTimeout(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
+    params.timeoutMs
+  );
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
@@ -429,7 +551,10 @@ async function callOpenAIJsonOnce(params: {
       ? content.map((part) => part.text || '').join('\n')
       : '';
 
-  return { ok: true, data: extractJsonObject(text) };
+  return {
+    ok: true,
+    data: validateSchemaRequiredFields(extractJsonObject(text), params.responseSchema),
+  };
 }
 
 async function callOpenAIJsonWithRetry(params: {
@@ -439,6 +564,7 @@ async function callOpenAIJsonWithRetry(params: {
   systemInstruction: string;
   contents: string;
   responseSchema: Record<string, unknown>;
+  timeoutMs: number;
 }): Promise<Record<string, unknown>> {
   const baseUrl = validateSafePublicBaseUrl(
     params.baseUrlOverride || process.env.OPENAI_BASE_URL,
@@ -458,6 +584,8 @@ async function callOpenAIJsonWithRetry(params: {
         systemInstruction: fullSystem,
         contents: params.contents,
         useResponseFormat,
+        timeoutMs: params.timeoutMs,
+        responseSchema: params.responseSchema,
       });
 
       if (result.ok) {
@@ -481,9 +609,7 @@ async function callOpenAIJsonWithRetry(params: {
       await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      const retryable = /429|503|502|500|timeout|abort|ECONNRESET|fetch failed/i.test(
-        lastError.message
-      );
+      const retryable = RETRYABLE_LLM_ERROR_REGEX.test(lastError.message);
       if (!retryable || attempt === 2) {
         throw lastError;
       }
@@ -501,6 +627,8 @@ async function callAnthropicJsonWithRetry(params: {
   systemInstruction: string;
   contents: string;
   responseSchema: Record<string, unknown>;
+  maxTokens: number;
+  timeoutMs: number;
 }): Promise<Record<string, unknown>> {
   const baseUrl = validateSafePublicBaseUrl(
     params.baseUrlOverride || process.env.ANTHROPIC_BASE_URL,
@@ -513,20 +641,24 @@ async function callAnthropicJsonWithRetry(params: {
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const resp = await fetchWithTimeout(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': params.apiKey,
-          'anthropic-version': '2023-06-01',
+      const resp = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': params.apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: params.model,
+            max_tokens: params.maxTokens,
+            system: fullSystem,
+            messages: [{ role: 'user', content: params.contents }],
+          }),
         },
-        body: JSON.stringify({
-          model: params.model,
-          max_tokens: 4096,
-          system: fullSystem,
-          messages: [{ role: 'user', content: params.contents }],
-        }),
-      });
+        params.timeoutMs
+      );
 
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
@@ -558,12 +690,10 @@ async function callAnthropicJsonWithRetry(params: {
         .map((block) => block.text)
         .join('\n');
 
-      return extractJsonObject(text);
+      return validateSchemaRequiredFields(extractJsonObject(text), params.responseSchema);
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      const retryable = /429|529|503|502|500|timeout|abort|ECONNRESET|fetch failed/i.test(
-        lastError.message
-      );
+      const retryable = RETRYABLE_LLM_ERROR_REGEX.test(lastError.message);
       if (!retryable || attempt === 2) {
         throw lastError;
       }
@@ -580,10 +710,12 @@ async function callGeminiJsonWithRetry(params: {
   systemInstruction: string;
   contents: string;
   responseSchema: Record<string, unknown>;
+  timeoutMs: number;
 }): Promise<Record<string, unknown>> {
   const ai = new GoogleGenAI({
     apiKey: params.apiKey,
     httpOptions: {
+      timeout: params.timeoutMs,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -602,11 +734,12 @@ async function callGeminiJsonWithRetry(params: {
           responseSchema: params.responseSchema,
         },
       });
-      return extractJsonObject(response.text ?? '{}');
+      const rawText = typeof response.text === 'string' ? response.text : '';
+      return validateSchemaRequiredFields(extractJsonObject(rawText), params.responseSchema);
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const retryable = /429|503|502|500|timeout|ECONNRESET|fetch failed/i.test(msg);
+      const retryable = RETRYABLE_LLM_ERROR_REGEX.test(msg);
       if (!retryable || attempt === 2) {
         throw err;
       }
@@ -766,6 +899,8 @@ export async function callStructuredLlmJson(params: {
   contents: string;
   responseSchema: Record<string, unknown>;
   featureLabel: string;
+  stage?: LlmExecutionStage;
+  llmOptions?: StageLlmOptionsInput;
 }): Promise<{
   provider: AIProviderType;
   model: string;
@@ -773,6 +908,7 @@ export async function callStructuredLlmJson(params: {
 }> {
   const resolved = resolveAIConfig(params.aiConfig);
   const apiKey = resolveEffectiveApiKey(resolved, params.featureLabel);
+  const stageOptions = resolveStageLlmOptions(params.stage ?? 'default', params.llmOptions);
 
   let data: Record<string, unknown>;
   if (resolved.provider === 'openai') {
@@ -783,6 +919,7 @@ export async function callStructuredLlmJson(params: {
       systemInstruction: params.systemInstruction,
       contents: params.contents,
       responseSchema: params.responseSchema,
+      timeoutMs: stageOptions.timeoutMs,
     });
   } else if (resolved.provider === 'anthropic') {
     data = await callAnthropicJsonWithRetry({
@@ -792,6 +929,8 @@ export async function callStructuredLlmJson(params: {
       systemInstruction: params.systemInstruction,
       contents: params.contents,
       responseSchema: params.responseSchema,
+      maxTokens: stageOptions.maxTokens,
+      timeoutMs: stageOptions.timeoutMs,
     });
   } else {
     data = await callGeminiJsonWithRetry({
@@ -800,6 +939,7 @@ export async function callStructuredLlmJson(params: {
       systemInstruction: params.systemInstruction,
       contents: params.contents,
       responseSchema: params.responseSchema,
+      timeoutMs: stageOptions.timeoutMs,
     });
   }
 
@@ -827,8 +967,10 @@ export async function testProviderConnection(incoming?: IncomingAIConfig): Promi
         ok: { type: 'BOOLEAN' },
         echo: { type: 'STRING' },
       },
+      required: ['ok', 'echo'],
     },
     featureLabel: '模型连通性测试',
+    stage: 'test',
   });
 
   return {

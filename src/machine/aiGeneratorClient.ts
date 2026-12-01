@@ -88,13 +88,29 @@ function sanitizeAssetType(val: unknown): AssetType {
   return VALID_ASSET_TYPES.has(val as AssetType) ? (val as AssetType) : 'prop';
 }
 
+function getClientApiAuthHeaders(): Record<string, string> {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const token = sessionStorage.getItem('avds_api_token')?.trim();
+      if (token) return { 'x-avds-token': token };
+    }
+  } catch {
+    // Ignore storage access restrictions in test/sandbox contexts
+  }
+  return {};
+}
+
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   if (isTauri()) {
     return callDesktopLlmEndpoint<T>(url, (body ?? {}) as Record<string, unknown>);
   }
   const resp = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getClientApiAuthHeaders(),
+    },
     body: JSON.stringify(body),
   });
   const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
@@ -138,10 +154,20 @@ function formatModelLabel(provider?: string, model?: string): string {
 }
 
 export async function fetchAIProviders(): Promise<AIProviderStatusItem[]> {
-  const resp = await fetch('/api/ai/providers');
-  const data = (await resp.json().catch(() => ({}))) as { providers?: AIProviderStatusItem[] };
+  const resp = await fetch('/api/ai/providers', {
+    credentials: 'same-origin',
+    headers: getClientApiAuthHeaders(),
+  });
+  const data = (await resp.json().catch(() => ({}))) as {
+    providers?: AIProviderStatusItem[];
+    error?: string;
+  };
   if (!resp.ok || !Array.isArray(data.providers)) {
-    throw new Error(`无法读取模型服务配置（HTTP ${resp.status}）`);
+    throw new Error(
+      typeof data.error === 'string' && data.error.trim()
+        ? data.error
+        : `无法读取模型服务配置（HTTP ${resp.status}）`
+    );
   }
   return data.providers;
 }
@@ -941,7 +967,7 @@ export async function runEpisodeStoryboardBatch(params: {
     aiConfig,
     targetShotCount = 4,
     regenerateAll = false,
-    maxScenes = 12,
+    maxScenes,
     sleep = defaultSleep,
     requestShots = requestAIShotStoryboard,
     onProgress,
@@ -953,7 +979,14 @@ export async function runEpisodeStoryboardBatch(params: {
     throw new Error(`未找到分集 ${episodeId}`);
   }
 
-  const scenesToProcess = targetEpInitial.scenes.slice(0, maxScenes);
+  const effectiveMaxScenes =
+    typeof maxScenes === 'number' && maxScenes > 0
+      ? maxScenes
+      : Math.max(
+          targetEpInitial.scenes.length,
+          cartridge?.budget.recommendedScenesMax ?? 0
+        );
+  const scenesToProcess = targetEpInitial.scenes.slice(0, effectiveMaxScenes);
   let current: Project = regenerateAll
     ? {
         ...initialProject,
