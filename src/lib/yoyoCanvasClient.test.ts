@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  findReusableCanvasProject,
   matchesCanvasNodeCode,
   pickRegeneratedAssetCandidate,
   type CanvasCandidate,
+  type CanvasProjectSummary,
 } from './yoyoCanvasClient';
 
 function makeCandidate(nodeId: string, filePath: string | null, seq = 1): CanvasCandidate {
@@ -47,5 +49,47 @@ test('pickRegeneratedAssetCandidate returns newly forked node and ignores prior 
   assert.equal(
     pickRegeneratedAssetCandidate([n1], new Set())?.nodeId,
     'n1'
+  );
+});
+
+test('findReusableCanvasProject matches normalized workspaceDir and prefers non-empty newest project', () => {
+  const projects: CanvasProjectSummary[] = [
+    {
+      id: 'empty-newer',
+      name: '便利店的关东煮',
+      nodeCount: 0,
+      workspaceDir: 'G:\\coffee\\projects\\proj-mx4sbzwg\\canvas',
+      updatedAt: '2026-12-01T14:28:00.000Z',
+    },
+    {
+      id: 'older-with-nodes',
+      name: '便利店的关东煮',
+      nodeCount: 5,
+      workspaceDir: 'G:\\coffee\\projects\\proj-mx4sbzwg\\canvas',
+      updatedAt: '2026-12-01T14:26:53.510Z',
+    },
+    {
+      id: 'newest-with-nodes',
+      name: '便利店的关东煮',
+      nodeCount: 5,
+      workspaceDir: 'g:/coffee/projects/proj-mx4sbzwg/canvas/',
+      updatedAt: '2026-12-01T14:27:16.518Z',
+    },
+    {
+      id: 'other-project',
+      name: '其他项目',
+      nodeCount: 12,
+      workspaceDir: 'G:\\coffee\\projects\\proj-other\\canvas',
+      updatedAt: '2026-12-01T14:29:00.000Z',
+    },
+  ];
+
+  assert.equal(
+    findReusableCanvasProject(projects, 'G:\\coffee\\projects\\proj-mx4sbzwg\\canvas')?.id,
+    'newest-with-nodes'
+  );
+  assert.equal(
+    findReusableCanvasProject(projects, 'G:\\coffee\\projects\\proj-missing\\canvas'),
+    undefined
   );
 });

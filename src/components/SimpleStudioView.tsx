@@ -85,7 +85,8 @@ interface SimpleStudioViewProps {
   onOpenSettings: () => void;
   onSwitchToPro: () => void;
   onExportMarkdown: (providerId: string) => void;
-  onTranslateH3Prompts?: (shotIds?: string[], force?: boolean) => void;
+  translatingH3?: boolean;
+  onTranslateH3Prompts?: (shotIds?: string[], force?: boolean, silent?: boolean) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -153,6 +154,7 @@ export function SimpleStudioView({
   onOpenSettings,
   onSwitchToPro,
   onExportMarkdown,
+  translatingH3 = false,
   onTranslateH3Prompts,
   onNotify,
 }: SimpleStudioViewProps) {
@@ -209,7 +211,7 @@ export function SimpleStudioView({
   const autoTranslatedH3KeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (providerId !== 'minimax_h3' || !onTranslateH3Prompts || pipelineBusy) return;
+    if (providerId !== 'minimax_h3' || !onTranslateH3Prompts || pipelineBusy || translatingH3) return;
     const pendingIds: string[] = [];
     for (const sh of shots) {
       const pv = getActivePromptVersion(sh);
@@ -228,9 +230,9 @@ export function SimpleStudioView({
       }
     }
     if (pendingIds.length > 0) {
-      onTranslateH3Prompts(pendingIds, false);
+      onTranslateH3Prompts(pendingIds, false, true);
     }
-  }, [providerId, shots, pipelineBusy, project.id, episode?.id]);
+  }, [providerId, shots, pipelineBusy, translatingH3, project.id, episode?.id]);
   const allAssetsGenerated = areAllAssetsGenerated(project);
   const isStoryboardComplete = isEpisodeStoryboardComplete(episode);
 
@@ -1150,6 +1152,10 @@ export function SimpleStudioView({
                 : null;
               const adaptedPrompt = adaptation?.adaptedPrompt ?? '';
               const chinesePrompt = adaptation?.chinesePrompt;
+              const hasUntranslatedZh =
+                providerId === 'minimax_h3' &&
+                Boolean(adaptedPrompt) &&
+                hasUntranslatedH3Chinese(adaptedPrompt);
               const isCopied = copiedKey === `shot-${shot.id}`;
               const linkedAssets = shot.linkedAssetIds
                 .map((id) => project.assets.find((a) => a.id === id))
@@ -1235,6 +1241,21 @@ export function SimpleStudioView({
                             )}
                           </button>
                         )}
+                        {hasUntranslatedZh && onTranslateH3Prompts && (
+                          <button
+                            type="button"
+                            disabled={translatingH3}
+                            onClick={() => onTranslateH3Prompts([shot.id], true, false)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+                          >
+                            {translatingH3 ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3 w-3" />
+                            )}
+                            <span>{translatingH3 ? '编译中' : '译为纯英文'}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -1253,6 +1274,13 @@ export function SimpleStudioView({
                           <div className="text-[11px] font-semibold text-zinc-700">
                             英文交付 Prompt（复制 / 画布出片实际使用）
                           </div>
+                          {hasUntranslatedZh && (
+                            <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                              {translatingH3
+                                ? '正在自动编译纯英文 H3 Prompt…'
+                                : '当前为中文兜底预览（未命中纯英文缓存，可点上方「译为纯英文」重试）'}
+                            </div>
+                          )}
                           <p className="text-xs text-zinc-800 whitespace-pre-wrap leading-relaxed font-mono">
                             {adaptedPrompt}
                           </p>

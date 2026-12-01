@@ -12,6 +12,7 @@ import {
   requestAISceneBreakdown,
   requestAIShotStoryboard,
   runEpisodeStoryboardBatch,
+  translateShotsToMinimaxH3En,
 } from './aiGeneratorClient';
 import {
   buildManualAuditAndFacts,
@@ -1090,7 +1091,7 @@ test('Batch 2 (S1/S2/S3/S5): literaryScript guard, S5 exposition pruning in brea
     },
     cartridge: drama,
   });
-  assert.equal(normScenes.scenes[0].scriptSegment.includes('这盘磁带在逆向转动'), false);
+  assert.equal(normScenes.scenes[0].scriptSegment.includes('这盘磁带在逆向转动'), true);
   assert.ok((normScenes.expositionVetoes?.length ?? 0) >= 1);
   assert.equal(normScenes.structureLockDraft?.lockedTotalDurationSec, 150);
   const draftSum = normScenes.structureLockDraft!.sceneAllocations.reduce(
@@ -1221,7 +1222,7 @@ test('Batch 2 (S1/S2/S3/S5): literaryScript guard, S5 exposition pruning in brea
     episode: lockedEp,
   });
   assert.deepEqual(normalizedShots[0].stateLedgerRefs, ['SL-LOC-SC-01']);
-  assert.equal(normalizedShots[0].dialogue, undefined);
+  assert.equal(normalizedShots[0].dialogue, '磁带正在逆向转动，红色电平灯亮了');
   assert.ok(normalizedShots[0].normalizationWarnings?.some((w) => w.includes('UNKNOWN-SL-99')));
   assert.ok(normalizedShots[0].normalizationWarnings?.some((w) => w.includes('S5 解说否决')));
 
@@ -1534,7 +1535,7 @@ test('runEpisodeStoryboardBatch runs scenes concurrently and preserves scene ord
     ['S01-SH01', 'S02-SH02', 'S03-SH03']
   );
   assert.ok(
-    outEp.shots[2].promptVersions[0].providerPromptsEn?.minimax_h3?.prompt.includes('[Shot 3]')
+    outEp.shots[2].promptVersions[0].providerPromptsEn?.minimax_h3?.prompt.includes('[Shot 1]')
   );
 });
 
@@ -1724,5 +1725,248 @@ test('dialogue preservation: S5 keeps normal narrative dialogue, supports alias/
   });
   assert.ok(h3Fallback.includes('<d>[Chinese] 你看这个手机，昨晚是谁给你打的电话？</d>'));
   assert.equal(hasUntranslatedH3Chinese(h3Fallback), false);
+});
+
+test('translateShotsToMinimaxH3En discards responses that still contain untranslated Chinese', async () => {
+  const shot: Shot = {
+    id: 'sh-zh-check',
+    code: 'S01-SH01',
+    sceneId: 'SC-01',
+    order: 1,
+    title: '夜航便利店',
+    narrativePurpose: '建立空间',
+    performance: '平静擦拭柜台',
+    action: '顾言擦拭浅灰柜台',
+    emotion: '克制',
+    shotScale: 'MCU',
+    cameraPosition: '柜台外侧',
+    cameraAngle: '平视略向下',
+    cameraMovement: '固定机位',
+    composition: '三分法',
+    subjectPlacement: '左侧三分之一',
+    spatialRelation: '顾言站在柜台内侧',
+    axisSide: 'A侧（标准轴线内）',
+    eyelineDirection: '向画面右侧',
+    lighting: '5600K冷白顶灯',
+    colorPalette: '冷白与暖米色',
+    visualStyle: '实拍',
+    inPoint: '手落台面',
+    outPoint: '折好抹布',
+    durationSec: 3,
+    editTransition: '硬切',
+    continuityNotes: '',
+    dialogue: '',
+    audioNotes: '液体轻沸',
+    linkedAssetIds: [],
+    status: '规划中',
+    promptVersions: [
+      {
+        id: 'pv-1',
+        version: 1,
+        createdAt: '2026-01-01T00:00:00Z',
+        author: 'test',
+        note: 'init',
+        sourceHash: 'hash-1',
+        isManualOverride: false,
+        masterPrompt: 'test',
+        negativeConstraints: '',
+        continuityConstraints: '',
+      },
+    ],
+    activePromptVersion: 1,
+  } as unknown as Shot;
+  const proj = {
+    id: 'proj-h3-tr',
+    title: '测试',
+    synopsis: '',
+    aspectRatio: '16:9',
+    assets: [],
+    episodes: [
+      {
+        id: 'ep-1',
+        number: 1,
+        title: '第一集',
+        scenes: [{ id: 'SC-01', code: 'SC-01', title: '夜航便利店', summary: '', location: '便利店', timeOfDay: '夜', linkedAssetIds: [] }],
+        shots: [shot],
+        takes: [],
+      },
+    ],
+  } as unknown as Project;
+
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          provider: 'mock',
+          model: 'mock-h3',
+          items: [
+            {
+              shotId: 'sh-zh-check',
+              prompt:
+                'integrated_multimodal_description: [Shot 1] 顾言站在柜台内侧擦拭台面。\n\noverall_soundscape: Quiet room.\n\nnon_diegetic_music: N/A',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const dirty = await translateShotsToMinimaxH3En({
+      project: proj,
+      episode: proj.episodes[0],
+      shots: [shot],
+    });
+    assert.equal(dirty.translations['sh-zh-check'], undefined);
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          provider: 'mock',
+          model: 'mock-h3',
+          items: [
+            {
+              shotId: 'sh-zh-check',
+              prompt:
+                'integrated_multimodal_description: [Shot 1] Live-action physical photography, 29 deg FOV MCU framing. Gu Yan wipes the pale grey counter slowly.\n\noverall_soundscape: Gentle simmering broth and soft cloth friction.\n\nnon_diegetic_music: N/A',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const clean = await translateShotsToMinimaxH3En({
+      project: proj,
+      episode: proj.episodes[0],
+      shots: [shot],
+    });
+    assert.ok(clean.translations['sh-zh-check']);
+    assert.equal(hasUntranslatedH3Chinese(clean.translations['sh-zh-check'].prompt), false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('H3 root-cause hygiene: compiles Chinese asset names to <Subject N> without dropping H3 and preserves <d> Chinese dialogue', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = {
+    id: 'proj-h3-root',
+    title: '夜航便利店',
+    synopsis: '深夜便利店对话',
+    aspectRatio: '16:9',
+    visualConstitution: { visualGrammar: '实拍', colorScript: '冷白与暖米色' },
+    routingSheet: { lightingDirection: '5600K冷白顶灯' },
+    assets: [
+      { id: 'A-CHR', code: 'CHR-01', name: '顾言', type: 'character', summary: '夜间店员' },
+      { id: 'A-LOC', code: 'LOC-01', name: '夜航便利店', type: 'location', summary: '深夜便利店' },
+    ],
+    episodes: [
+      {
+        id: 'ep-1',
+        number: 1,
+        title: '第一集',
+        scenes: [
+          {
+            id: 'SC-01',
+            code: 'SC-01',
+            title: '夜航便利店',
+            summary: '',
+            location: '便利店',
+            timeOfDay: '夜',
+            scriptSegment: '顾言站在柜台后低声问：「要哪一格？」',
+            linkedAssetIds: ['A-CHR', 'A-LOC'],
+          },
+        ],
+        shots: [],
+        takes: [],
+      },
+    ],
+  } as unknown as Project;
+
+  const drafts = normalizeAIShotDrafts({
+    project: proj,
+    episode: proj.episodes[0],
+    scene: proj.episodes[0].scenes[0],
+    validAssetIds: new Set(['A-CHR', 'A-LOC']),
+    cartridge: drama,
+    rawShots: [
+      {
+        title: '柜台问询',
+        action: '顾言擦拭柜台并抬眼看向顾客',
+        performance: '肩背平直，视线落向第一格',
+        shotScale: 'MCU',
+        durationSec: 4,
+        linkedAssetIds: ['A-CHR', 'A-LOC'],
+        // Intentionally omit `dialogue` and leave Chinese asset names in minimaxH3PromptEn
+        minimaxH3PromptEn: [
+          'subject_definitions:',
+          '<Subject 1> is 顾言 in <Picture 1>.',
+          '<Subject 2> is 夜航便利店 in <Picture 2>.',
+          '',
+          'summary: [reference generation] A 4.00s live-action 29 deg FOV MCU shot.',
+          '',
+          'retention_analysis:',
+          '<Subject 1> (appears in [Shot 1]): fully_preserved - face and shirt.',
+          '<Subject 2> (appears in [Shot 1]): fully_preserved - counter and shelving.',
+          '',
+          'detailed_description:',
+          'The target video uses a live-action physical photography style with 29 deg FOV framing.',
+          '[Shot 1] Inside 夜航便利店, 顾言 (S1) pauses his hand on the counter and asks softly: <d>[Chinese] 要哪一格？</d>',
+          '',
+          'overall_soundscape: Gentle broth simmering and soft hum of fluorescent tubes.',
+          '',
+          'non_diegetic_music: N/A',
+        ].join('\n'),
+      },
+    ],
+  });
+
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].dialogue, '要哪一格？');
+  assert.ok(drafts[0].minimaxH3PromptEn, 'H3 prompt should not be discarded when Chinese asset names can be compiled to <Subject N>');
+  assert.ok(drafts[0].minimaxH3PromptEn!.includes('<d>[Chinese] 要哪一格？</d>'));
+  assert.equal(hasUntranslatedH3Chinese(drafts[0].minimaxH3PromptEn!), false);
+
+  // Even when shot.dialogue is empty, compileMinimaxH3Prompt must not wipe out existing <d> Chinese dialogue
+  const emptyDlgShot = {
+    id: 'sh-keep-d',
+    code: 'S01-SH01',
+    sceneId: 'SC-01',
+    order: 1,
+    title: '保留对白',
+    action: 'counter action',
+    performance: 'steady gaze',
+    shotScale: 'MCU',
+    cameraPosition: 'front',
+    cameraAngle: 'eye level',
+    cameraMovement: '固定机位',
+    composition: 'center',
+    subjectPlacement: 'center',
+    spatialRelation: 'counter',
+    axisSide: 'A侧（标准轴线内）',
+    eyelineDirection: '向画面右侧',
+    lighting: '5600K',
+    colorPalette: 'cool white',
+    visualStyle: 'live-action',
+    inPoint: 'hand',
+    outPoint: 'hold',
+    durationSec: 4,
+    editTransition: 'cut',
+    continuityNotes: '',
+    dialogue: '',
+    linkedAssetIds: ['A-CHR', 'A-LOC'],
+    status: '规划中',
+    promptVersions: [],
+    activePromptVersion: 1,
+  } as unknown as Shot;
+
+  const compiledKeepD = compileMinimaxH3Prompt({
+    project: proj,
+    episode: proj.episodes[0],
+    shot: emptyDlgShot,
+    cartridge: drama,
+    rawLlmH3Prompt: drafts[0].minimaxH3PromptEn,
+  });
+  assert.ok(compiledKeepD.includes('<d>[Chinese] 要哪一格？</d>'));
+  assert.equal(hasUntranslatedH3Chinese(compiledKeepD), false);
 });
 

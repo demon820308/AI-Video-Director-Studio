@@ -59,6 +59,7 @@ import {
   deriveNegativeConstraints,
   extractKelvinTokens,
   getProviderAdapter,
+  hasUntranslatedH3Chinese,
   isPromptStale,
 } from './machine/compileEngine';
 import {
@@ -266,6 +267,7 @@ export default function App() {
   const [simplePipelineBusy, setSimplePipelineBusy] = useState(false);
   const [simplePipelineProgress, setSimplePipelineProgress] = useState('');
   const [translatingH3, setTranslatingH3] = useState(false);
+  const h3TranslationPromiseRef = useRef<Promise<Project | null> | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string>('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
@@ -465,7 +467,41 @@ export default function App() {
     }
 
     if (res.importedAssetsCount > 0 || res.importedShotsCount > 0 || adoptedCount > 0) {
-      setProjects((prev) => prev.map((p) => (p.id === nextProj.id ? nextProj : p)));
+      const updatedAssetsById = new Map(nextProj.assets.map((a) => [a.id, a]));
+      const updatedEpisodesById = new Map(nextProj.episodes.map((ep) => [ep.id, ep]));
+      setProjects((prev) =>
+        prev.map((p) => {
+          if (p.id !== nextProj.id) return p;
+          return {
+            ...p,
+            canvasBinding: nextProj.canvasBinding ?? p.canvasBinding,
+            assets: p.assets.map((a) => {
+              const pulled = updatedAssetsById.get(a.id);
+              if (!pulled) return a;
+              const pulledChanged =
+                pulled.referenceStorageKey !== targetProject.assets.find((x) => x.id === a.id)?.referenceStorageKey ||
+                pulled.referenceImageUrl !== targetProject.assets.find((x) => x.id === a.id)?.referenceImageUrl ||
+                pulled.version !== targetProject.assets.find((x) => x.id === a.id)?.version;
+              return pulledChanged ? { ...a, ...pulled } : a;
+            }),
+            episodes: p.episodes.map((ep) => {
+              const pulledEp = updatedEpisodesById.get(ep.id);
+              if (!pulledEp || res.importedShotsCount === 0) return ep;
+              const pulledShotMap = new Map(pulledEp.shots.map((sh) => [sh.id, sh]));
+              return {
+                ...ep,
+                takes: pulledEp.takes,
+                shots: ep.shots.map((sh) => {
+                  const pulledSh = pulledShotMap.get(sh.id);
+                  return pulledSh?.selectedTakeNodeId && pulledSh.selectedTakeNodeId !== sh.selectedTakeNodeId
+                    ? { ...sh, selectedTakeNodeId: pulledSh.selectedTakeNodeId }
+                    : sh;
+                }),
+              };
+            }),
+          };
+        })
+      );
       if (adoptedCount > 0) {
         showToast(
           adoptedCount === 1
@@ -1239,7 +1275,10 @@ export default function App() {
               const prevPv =
                 sh.promptVersions.find((v) => v.version === sh.activePromptVersion) ??
                 sh.promptVersions[sh.promptVersions.length - 1];
-              const existingH3 = prevPv?.providerPromptsEn?.minimax_h3?.prompt;
+              const existingH3 =
+                prevPv?.sourceHash === compiled.sourceHash
+                  ? prevPv?.providerPromptsEn?.minimax_h3?.prompt
+                  : undefined;
               const nextH3 = existingH3
                 ? compileMinimaxH3Prompt({
                     project: p,
@@ -1306,7 +1345,10 @@ export default function App() {
               const prevPv =
                 sh.promptVersions.find((v) => v.version === sh.activePromptVersion) ??
                 sh.promptVersions[sh.promptVersions.length - 1];
-              const existingH3 = prevPv?.providerPromptsEn?.minimax_h3?.prompt;
+              const existingH3 =
+                prevPv?.sourceHash === compiled.sourceHash
+                  ? prevPv?.providerPromptsEn?.minimax_h3?.prompt
+                  : undefined;
               const nextH3 = existingH3
                 ? compileMinimaxH3Prompt({
                     project: p,
@@ -1513,6 +1555,7 @@ export default function App() {
       const proposal = await requestAIPrepProposal({
         project: activeProject,
         cartridge: activeCartridge,
+        synopsisOverride: composePrepInput(activeProject.synopsis, activeEpisode?.inputScript),
         userDirective: directive,
         aiConfig: aiModelConfig,
       });
@@ -1703,22 +1746,27 @@ export default function App() {
 
           const nextCast =
             applyCast && proposal.recommendedCastAssetIds.length > 0
-              ? Array.from(new Set([...ep.castAssetIds, ...proposal.recommendedCastAssetIds]))
+              ? mode === 'append'
+                ? Array.from(new Set([...ep.castAssetIds, ...proposal.recommendedCastAssetIds]))
+                : [...proposal.recommendedCastAssetIds]
               : ep.castAssetIds;
 
           const updatedEp: Episode = {
             ...ep,
             scenes: mode === 'append' ? [...ep.scenes, ...builtScenes] : builtScenes,
+            ...(mode === 'replace' ? { shots: [] } : {}),
             castAssetIds: nextCast,
             castConfirmed: applyCast ? false : ep.castConfirmed,
             typeExtensions: nextExt,
             ...(proposal.expositionVetoes?.length
               ? {
-                  expositionVetoes: [
-                    ...(ep.expositionVetoes ?? []),
-                    ...proposal.expositionVetoes,
-                  ],
+                  expositionVetoes:
+                    mode === 'append'
+                      ? [...(ep.expositionVetoes ?? []), ...proposal.expositionVetoes]
+                      : [...proposal.expositionVetoes],
                 }
+              : mode === 'replace'
+              ? { expositionVetoes: undefined }
               : {}),
           };
           return finalizeEpisodeStructureAndLedger(p, updatedEp, activeCartridge, now);
@@ -1842,7 +1890,7 @@ export default function App() {
           activePromptVersion: 1,
         };
         const compiled = compileShotPrompt(p, targetEp, baseShot, activeCartridge);
-        const compiledH3Prompt = draft.minimaxH3PromptEn
+        const compiledH3Candidate = draft.minimaxH3PromptEn
           ? compileMinimaxH3Prompt({
               project: p,
               episode: targetEp,
@@ -1852,6 +1900,10 @@ export default function App() {
               shotOrderOverride: order,
             })
           : undefined;
+        const compiledH3Prompt =
+          compiledH3Candidate && !hasUntranslatedH3Chinese(compiledH3Candidate)
+            ? compiledH3Candidate
+            : undefined;
         return {
           ...baseShot,
           promptVersions: [
@@ -1884,9 +1936,22 @@ export default function App() {
       return {
         ...p,
         updatedAt: now,
-        episodes: p.episodes.map((e) =>
-          e.id === episodeId ? { ...e, shots: [...e.shots, ...newShots] } : e
-        ),
+        episodes: p.episodes.map((e) => {
+          if (e.id !== episodeId) return e;
+          const sceneOrderMap = new Map(e.scenes.map((sc, sIdx) => [sc.id, sc.order ?? sIdx + 1]));
+          const combined = [...e.shots, ...newShots].sort((a, b) => {
+            const sa = sceneOrderMap.get(a.sceneId) ?? 9999;
+            const sb = sceneOrderMap.get(b.sceneId) ?? 9999;
+            if (sa !== sb) return sa - sb;
+            return a.order - b.order;
+          });
+          const reindexed = combined.map((sh, idx) => ({
+            ...sh,
+            order: idx + 1,
+            code: `SH-${String(idx + 1).padStart(2, '0')}`,
+          }));
+          return { ...e, shots: reindexed };
+        }),
         activityLog: [
           {
             id: `act-${Date.now().toString(36)}`,
@@ -2065,7 +2130,11 @@ export default function App() {
         cartridge: activeCartridge,
         providerId: activeProject.preferredProviderId,
       });
-      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === report.project.id ? { ...p, canvasBinding: report.project.canvasBinding } : p
+        )
+      );
       showToast('已将当前项目同步至 YoYo 画布。');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '同步画布失败');
@@ -2091,7 +2160,11 @@ export default function App() {
       const report = await yoyoCanvasClient.syncProjectToCanvas(activeProject, workspaceDir, {
         cartridge: activeCartridge,
       });
-      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === report.project.id ? { ...p, canvasBinding: report.project.canvasBinding } : p
+        )
+      );
       const nodeId = report.project.canvasBinding?.assetNodeMap[asset.id];
       const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
       if (!nodeId || !canvasProjectId) throw new Error('未能定位该资产在画布中的节点');
@@ -2174,18 +2247,31 @@ export default function App() {
       const report = await yoyoCanvasClient.syncProjectToCanvas(activeProject, workspaceDir, {
         cartridge: activeCartridge,
       });
-      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === report.project.id ? { ...p, canvasBinding: report.project.canvasBinding } : p
+        )
+      );
       const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
       if (!canvasProjectId) throw new Error('未能定位画布项目');
       let submitted = 0;
+      let completedSync = 0;
       for (const asset of pending) {
         const nodeId = report.project.canvasBinding?.assetNodeMap[asset.id];
         if (!nodeId) continue;
         setCanvasGeneratingAssetIds((prev) => new Set([...prev, asset.id]));
         const res = await yoyoCanvasClient.triggerNodeGeneration(canvasProjectId, nodeId, 'image');
         if (res.status !== 'failed') submitted += 1;
+        if (res.status === 'done') completedSync += 1;
       }
-      showToast(`已向画布批量提交 ${submitted} 项资产的生图任务。`);
+      if (submitted > 0) {
+        await pullAndSyncCanvas(report.project);
+      }
+      showToast(
+        completedSync > 0 && completedSync === submitted
+          ? `已完成 ${completedSync} 项资产的画布生图并同步回主控台。`
+          : `已向画布批量提交 ${submitted} 项资产的生图任务。`
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : '批量提交生图失败');
     } finally {
@@ -2208,7 +2294,13 @@ export default function App() {
         workspaceDir,
         { providerId, cartridge: activeCartridge, overwriteModifiedPrompts: true }
       );
-      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === report.project.id
+            ? { ...p, preferredProviderId: providerId, canvasBinding: report.project.canvasBinding }
+            : p
+        )
+      );
       const nodeId = report.project.canvasBinding?.shotNodeMap[shot.id];
       const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
       if (!nodeId || !canvasProjectId) throw new Error('未能定位该分镜在画布中的节点');
@@ -2257,7 +2349,13 @@ export default function App() {
         workspaceDir,
         { providerId, cartridge: activeCartridge, overwriteModifiedPrompts: true }
       );
-      setProjects((prev) => prev.map((p) => (p.id === report.project.id ? report.project : p)));
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === report.project.id
+            ? { ...p, preferredProviderId: providerId, canvasBinding: report.project.canvasBinding }
+            : p
+        )
+      );
       const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
       if (!canvasProjectId) throw new Error('未能定位画布项目');
       let submitted = 0;
@@ -2286,7 +2384,10 @@ export default function App() {
     force = false,
     silent = true
   ): Promise<Project | null> => {
-    if (!activeEpisode || translatingH3) return null;
+    if (!activeEpisode) return null;
+    if (h3TranslationPromiseRef.current) {
+      return h3TranslationPromiseRef.current;
+    }
     const candidates = activeEpisode.shots.filter((sh) => {
       if (shotIds && shotIds.length > 0 && !shotIds.includes(sh.id)) return false;
       const pv =
@@ -2295,63 +2396,72 @@ export default function App() {
       if (!pv) return false;
       if (force) return true;
       const cached = pv.providerPromptsEn?.minimax_h3;
-      return !cached?.prompt?.trim() || cached.sourceHash !== pv.sourceHash;
+      return (
+        !cached?.prompt?.trim() ||
+        cached.sourceHash !== pv.sourceHash ||
+        hasUntranslatedH3Chinese(cached.prompt)
+      );
     });
     if (candidates.length === 0) {
       return null;
     }
-    setTranslatingH3(true);
-    try {
-      const { model, translations } = await translateShotsToMinimaxH3En({
-        project: activeProject,
-        episode: activeEpisode,
-        shots: candidates,
-        cartridge: activeCartridge,
-        aiConfig: aiModelConfig,
-      });
-      const count = Object.keys(translations).length;
-      if (count === 0) {
-        if (!silent) showToast('未获取到有效英文编译结果，请检查模型配置后重试。');
+    const task = (async (): Promise<Project | null> => {
+      setTranslatingH3(true);
+      try {
+        const { model, translations } = await translateShotsToMinimaxH3En({
+          project: activeProject,
+          episode: activeEpisode,
+          shots: candidates,
+          cartridge: activeCartridge,
+          aiConfig: aiModelConfig,
+        });
+        const count = Object.keys(translations).length;
+        if (count === 0) {
+          if (!silent) showToast('未获取到有效英文编译结果，请检查模型配置后重试。');
+          return null;
+        }
+        const applyTranslations = (p: Project): Project => ({
+          ...p,
+          episodes: p.episodes.map((ep) =>
+            ep.id === activeEpisode.id
+              ? {
+                  ...ep,
+                  shots: ep.shots.map((sh) => {
+                    const tr = translations[sh.id];
+                    if (!tr) return sh;
+                    return {
+                      ...sh,
+                      promptVersions: sh.promptVersions.map((pv) =>
+                        pv.version === sh.activePromptVersion
+                          ? {
+                              ...pv,
+                              providerPromptsEn: {
+                                ...(pv.providerPromptsEn ?? {}),
+                                minimax_h3: tr,
+                              },
+                            }
+                          : pv
+                      ),
+                    };
+                  }),
+                }
+              : ep
+          ),
+        });
+        const nextProject = applyTranslations(activeProject);
+        mutateActiveProject(applyTranslations, false);
+        if (!silent) showToast(`已通过 ${model} 将 ${count} 个镜头编译为纯英文 MiniMax H3 Prompt。`);
+        return nextProject;
+      } catch (err) {
+        if (!silent) showToast(err instanceof Error ? err.message : 'MiniMax H3 纯英文编译失败');
         return null;
+      } finally {
+        setTranslatingH3(false);
+        h3TranslationPromiseRef.current = null;
       }
-      const applyTranslations = (p: Project): Project => ({
-        ...p,
-        episodes: p.episodes.map((ep) =>
-          ep.id === activeEpisode.id
-            ? {
-                ...ep,
-                shots: ep.shots.map((sh) => {
-                  const tr = translations[sh.id];
-                  if (!tr) return sh;
-                  return {
-                    ...sh,
-                    promptVersions: sh.promptVersions.map((pv) =>
-                      pv.version === sh.activePromptVersion
-                        ? {
-                            ...pv,
-                            providerPromptsEn: {
-                              ...(pv.providerPromptsEn ?? {}),
-                              minimax_h3: tr,
-                            },
-                          }
-                        : pv
-                    ),
-                  };
-                }),
-              }
-            : ep
-        ),
-      });
-      const nextProject = applyTranslations(activeProject);
-      mutateActiveProject(applyTranslations, false);
-      if (!silent) showToast(`已通过 ${model} 将 ${count} 个镜头编译为纯英文 MiniMax H3 Prompt。`);
-      return nextProject;
-    } catch (err) {
-      if (!silent) showToast(err instanceof Error ? err.message : 'MiniMax H3 纯英文编译失败');
-      return null;
-    } finally {
-      setTranslatingH3(false);
-    }
+    })();
+    h3TranslationPromiseRef.current = task;
+    return task;
   };
 
   const handleSimpleMergeFinalVideo = async (orderedNodeIds: string[], title: string) => {
@@ -2441,6 +2551,48 @@ export default function App() {
       });
 
       const now = new Date().toISOString();
+      if (prepProposal.routingRecommendation && workingCartridge && !workingProj.selectedToneLocked) {
+        const rec = prepProposal.routingRecommendation;
+        const genreValid = workingCartridge.routing.genreDim.some((d) => d.value === rec.genrePrimary);
+        const emoValid = workingCartridge.routing.emotionDim.some((d) => d.value === rec.emotionPrimary);
+        const fmtValid = workingCartridge.routing.formatDim.some((d) => d.value === rec.formatPrimary);
+        const validConstraints = new Set(workingCartridge.routing.constraintDim.map((d) => d.value));
+        const nextTags: RoutingTags = {
+          genrePrimary: genreValid ? rec.genrePrimary : workingProj.routingTags.genrePrimary,
+          emotionPrimary: emoValid ? rec.emotionPrimary : workingProj.routingTags.emotionPrimary,
+          formatPrimary: fmtValid ? rec.formatPrimary : workingProj.routingTags.formatPrimary,
+          constraintTags: rec.constraintTags.filter((c) => validConstraints.has(c)),
+          confidence: 'high',
+          userConfirmed: true,
+        };
+        const nextSheet = synthesizeRoutingSheet(nextTags, workingCartridge);
+        const nextToneOptions = buildToneProposalsFromRouting(
+          nextSheet,
+          workingCartridge,
+          workingProj.targetDurationSec
+        );
+        workingProj = {
+          ...workingProj,
+          routingTags: nextTags,
+          routingSheet: nextSheet,
+          toneOptions: nextToneOptions,
+          selectedToneId: nextToneOptions[0]?.id ?? workingProj.selectedToneId,
+        };
+      }
+      workingProj = applyWritersRoomPrepToProject(workingProj, prepProposal, {
+        applyConstitution: true,
+        applyProfiles: true,
+        now,
+      });
+      if (resolved.scriptDraft.trim()) {
+        workingProj = {
+          ...workingProj,
+          story: {
+            ...workingProj.story,
+            literaryScript: resolved.scriptDraft.trim(),
+          },
+        };
+      }
       const addedAssets = materializeAssetsFromPrepDraft(
         workingProj,
         prepProposal.assetsDraft,
@@ -2448,17 +2600,18 @@ export default function App() {
         prepProposal.characterProfiles,
         workingCartridge
       );
-      workingProj = applyWritersRoomPrepToProject(workingProj, prepProposal, {
-        applyConstitution: true,
-        applyProfiles: true,
-        now,
-      });
       workingProj = {
         ...workingProj,
         assets: [...workingProj.assets, ...addedAssets],
         updatedAt: now,
       };
-      setProjects((prev) => prev.map((p) => (p.id === workingProj.id ? workingProj : p)));
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === workingProj.id
+            ? { ...workingProj, canvasBinding: workingProj.canvasBinding ?? p.canvasBinding }
+            : p
+        )
+      );
 
       // Step B: AI Scene Breakdown
       if (workingEp) {
@@ -2490,19 +2643,42 @@ export default function App() {
             const epWithScenes: Episode = {
               ...ep,
               scenes: builtScenes,
+              shots: [],
               castAssetIds: Array.from(
                 new Set([...ep.castAssetIds, ...sceneProposal.recommendedCastAssetIds])
               ),
               ...(sceneProposal.expositionVetoes?.length
                 ? { expositionVetoes: sceneProposal.expositionVetoes }
-                : {}),
+                : { expositionVetoes: undefined }),
             };
             return finalizeEpisodeStructureAndLedger(workingProj, epWithScenes, workingCartridge);
           }),
           updatedAt: new Date().toISOString(),
         };
         workingProj.qaIssues = runGovernanceQA(workingProj, workingCartridge);
-        setProjects((prev) => prev.map((p) => (p.id === workingProj.id ? workingProj : p)));
+        setProjects((prev) =>
+          prev.map((p) => {
+            if (p.id !== workingProj.id) return p;
+            const prevAssetsById = new Map(p.assets.map((a) => [a.id, a]));
+            return {
+              ...workingProj,
+              canvasBinding: p.canvasBinding ?? workingProj.canvasBinding,
+              assets: workingProj.assets.map((a) => {
+                const live = prevAssetsById.get(a.id);
+                return live && (live.referenceStorageKey || live.referenceImageUrl)
+                  ? {
+                      ...a,
+                      referenceImageUrl: live.referenceImageUrl,
+                      referenceStorageKey: live.referenceStorageKey,
+                      attachments: live.attachments,
+                      version: live.version,
+                      status: live.status,
+                    }
+                  : a;
+              }),
+            };
+          })
+        );
         showToast(
           `已完成极简立项：提取 ${addedAssets.length} 项资产、拆出 ${builtScenes.length} 个场次。`
         );
@@ -2592,11 +2768,22 @@ export default function App() {
           );
         },
         onSceneSettled: (updated) => {
-          const withQa = {
-            ...updated,
-            qaIssues: runGovernanceQA(updated, activeCartridge),
-          };
-          setProjects((prev) => prev.map((p) => (p.id === withQa.id ? withQa : p)));
+          setProjects((prev) =>
+            prev.map((p) => {
+              if (p.id !== updated.id) return p;
+              const merged: Project = {
+                ...p,
+                episodes: updated.episodes,
+                checkpoints: updated.checkpoints,
+                activityLog: updated.activityLog,
+                updatedAt: updated.updatedAt,
+              };
+              return {
+                ...merged,
+                qaIssues: runGovernanceQA(merged, activeCartridge),
+              };
+            })
+          );
         },
       });
       const totalShots = summary.succeededScenes.reduce((sum, s) => sum + s.shotCount, 0);
@@ -2698,7 +2885,11 @@ export default function App() {
                         { cartridge: activeCartridge }
                       );
                       setProjects((prev) =>
-                        prev.map((p) => (p.id === report.project.id ? report.project : p))
+                        prev.map((p) =>
+                          p.id === report.project.id
+                            ? { ...p, canvasBinding: report.project.canvasBinding }
+                            : p
+                        )
                       );
                     }
                     setCanvasOpen(true);
@@ -2803,7 +2994,10 @@ export default function App() {
                 setActiveView('prep');
               }}
               onExportMarkdown={handleExportMarkdown}
-              onTranslateH3Prompts={(shotIds, force) => void handleTranslateH3Prompts(shotIds, force, true)}
+              translatingH3={translatingH3}
+              onTranslateH3Prompts={(shotIds, force, silent = false) =>
+                void handleTranslateH3Prompts(shotIds, force, silent)
+              }
               onNotify={showToast}
             />
           )}
@@ -3220,7 +3414,11 @@ export default function App() {
                           { cartridge: activeCartridge }
                         );
                         setProjects((prev) =>
-                          prev.map((p) => (p.id === report.project.id ? report.project : p))
+                          prev.map((p) =>
+                            p.id === report.project.id
+                              ? { ...p, canvasBinding: report.project.canvasBinding }
+                              : p
+                          )
                         );
                         const nodeId = report.project.canvasBinding?.shotNodeMap[shot.id];
                         const canvasProjectId = report.project.canvasBinding?.canvasProjectId;
@@ -3306,7 +3504,10 @@ export default function App() {
               }
               onRunMockJob={handleRunMockJob}
               onExportMarkdown={handleExportMarkdown}
-              onTranslateH3Prompts={(shotIds, force) => void handleTranslateH3Prompts(shotIds, force, true)}
+              translatingH3={translatingH3}
+              onTranslateH3Prompts={(shotIds, force, silent = false) =>
+                void handleTranslateH3Prompts(shotIds, force, silent)
+              }
               onChangeProviderId={(nextProviderId) =>
                 mutateActiveProject((p) => ({ ...p, preferredProviderId: nextProviderId }), false)
               }
@@ -3328,7 +3529,15 @@ export default function App() {
                           }
                         );
                         setProjects((prev) =>
-                          prev.map((p) => (p.id === report.project.id ? report.project : p))
+                          prev.map((p) =>
+                            p.id === report.project.id
+                              ? {
+                                  ...p,
+                                  preferredProviderId: providerId,
+                                  canvasBinding: report.project.canvasBinding,
+                                }
+                              : p
+                          )
                         );
                         const nodeId = report.project.canvasBinding?.shotNodeMap[shot.id];
                         const canvasProjectId = report.project.canvasBinding?.canvasProjectId;

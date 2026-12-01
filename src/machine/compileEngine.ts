@@ -857,6 +857,7 @@ export function compileShotPrompt(
     shotOrder,
     fovDeg,
     globalLocks: locks,
+    activeVetoes: project.routingSheet.activeVetoes,
     cartridgeSoul: {
       stylePrefix: soul.promptRecipe.stylePrefix,
       mediumStyle: soul.aestheticDna.mediumStyle,
@@ -865,6 +866,7 @@ export function compileShotPrompt(
     vc: {
       lightingRatio: project.visualConstitution.lightingRatio,
       colorTempSpec: project.visualConstitution.colorTempSpec,
+      colorScript: project.visualConstitution.colorScript,
       focalLengthSpec: project.visualConstitution.focalLengthSpec,
       continuityRules: project.visualConstitution.continuityRules,
     },
@@ -874,9 +876,15 @@ export function compileShotPrompt(
           intExt: scene.intExt,
           timeOfDay: scene.timeOfDay,
           weather: scene.weather,
+          spatialLayout: scene.spatialLayout ?? '',
+          lightingNote: scene.lightingNote ?? '',
         }
       : null,
     shot: {
+      durationSec: shot.durationSec,
+      visualStyle: shot.visualStyle,
+      inPoint: shot.inPoint ?? '',
+      outPoint: shot.outPoint ?? '',
       shotScale: shot.shotScale,
       fovDeg,
       lensDistanceNote: shot.lensDistanceNote ?? '',
@@ -906,6 +914,7 @@ export function compileShotPrompt(
       id: a.id,
       code: a.code,
       name: a.name,
+      summary: a.summary,
       type: a.type,
       status: a.status,
       attributes: a.attributes,
@@ -947,10 +956,17 @@ export function isPromptStale(
  */
 export function computeClipDeliveryGroups(
   shots: Shot[],
-  maxClipSec: number
+  maxClipSec: number,
+  episode?: Episode
 ): ClipDeliveryGroup[] {
+  const sceneOrder = new Map((episode?.scenes ?? []).map((sc, idx) => [sc.id, sc.order ?? idx + 1]));
   const sorted = [...shots].sort((a, b) => {
-    if (a.sceneId !== b.sceneId) return a.sceneId.localeCompare(b.sceneId);
+    if (a.sceneId !== b.sceneId) {
+      const oa = sceneOrder.get(a.sceneId);
+      const ob = sceneOrder.get(b.sceneId);
+      if (oa !== undefined && ob !== undefined && oa !== ob) return oa - ob;
+      return a.sceneId.localeCompare(b.sceneId);
+    }
     return a.order - b.order;
   });
 
@@ -1034,27 +1050,35 @@ function mapCameraMovementToEn(movement: Shot['cameraMovement']): string {
 
 export function hasUntranslatedH3Chinese(text: string): boolean {
   const stripped = text
-    .replace(/<d>[\s\S]*?<\/d>/g, '')
+    .replace(/<d\b[^>]*>[\s\S]*?<\/d>/gi, '')
     .replace(/["“「『][^"”」』]*["”」』]/g, '');
   return /[\u4e00-\u9fa5]/.test(stripped);
 }
 
 export const MINIMAX_H3_TRANSLATE_SYSTEM_PROMPT = [
-  'You are an expert MiniMax H3 (Hailuo / FreeVideo) multimodal video prompt compiler.',
-  'Convert each input shot into a 100% pure, idiomatic English MiniMax H3 prompt strictly matching the deterministic compiler contract:',
+  'You are an expert MiniMax H3 (Hailuo / FreeVideo) multimodal video prompt compiler following the official H3 Ref2VA and Base (I2VA/T2VA) prompt writing guides.',
+  'Convert each input shot into a 100% pure, idiomatic English MiniMax H3 prompt:',
   '1. For mode "Ref2VA", output EXACTLY these 6 headings on their own lines separated by one blank line, in order: subject_definitions:, summary:, retention_analysis:, detailed_description:, overall_soundscape:, non_diegetic_music:.',
   '2. For mode "I2VA" or "T2VA", output EXACTLY these 3 headings on their own lines separated by one blank line, in order: integrated_multimodal_description:, overall_soundscape:, non_diegetic_music:.',
   '3. ZERO Chinese/CJK characters are allowed anywhere in the output except inside <d>[Chinese] ...</d> spoken dialogue or "..." visible on-screen text. Transliterate Chinese person names (e.g., 林晚 -> Lin Wan) and translate ALL location names, prop names, scene titles, camera positions, discrete FOV specs (84°/63°/47°/29°/18°/12°), physical performance beats (muscle + breath + gaze), lighting, colors, and soundscape into concrete English.',
-  '4. Keep ONLY spoken dialogue verbatim in its original language inside <d>[Chinese] ...</d> (with speaker IDs like (S1), (S2)) and visible on-screen text verbatim inside double quotes "...".',
-  '5. In Ref2VA, preserve <Subject N> and <Picture N> numbering matching input order, include turnaround-sheet extraction notes inside subject_definitions:, and actively refer to subjects as <Subject 1>, <Subject 2>, etc. inside detailed_description: instead of raw names.',
-  '6. Start detailed_description (or integrated_multimodal_description) with [Shot N] matching the shotNumber provided for that shot. NEVER emit raw abstract emotion labels (sad/tense/restrained/calm/angry); translate all performance into physical muscle, breath, and eye tasks. NEVER emit vague gear buzzwords (cinematic/ARRI/RED/8K); use the exact discrete FOV degree provided. Copy non_diegetic_music strictly from lockedMusicCue (default N/A).',
-  '7. Return strictly a JSON object { "items": [{ "shotId": "...", "prompt": "..." }] } with no markdown fences.',
+  '4. Keep ONLY spoken dialogue verbatim in its original language inside <d>[Chinese] ...</d>, NEVER emit an empty <d>[Chinese] </d> tag, and keep visible on-screen text verbatim inside double quotes "...".',
+  '5. In Ref2VA subject_definitions:, write pure descriptive English sentences tailored STRICTLY to each asset type: "<Subject N> is the ... in <Picture N>, with/featuring ...". For character assets, state a COMPLETE identity checklist from visualFacts/attributes/summary: face shape, skin tone, eyes (size, shape, iris color, eyelids), eyebrows, nose, lips, hairstyle/hair color, and specific clothing pieces — NEVER omit eyes, eyebrows, or skin tone — without the studio backdrop. For location assets, describe spatial layout and fixtures (NEVER mention facial features/hair/outfit or "natural lighting reference only"). For prop assets, describe physical form, material, color, and key details (NEVER mention facial features/hair/outfit/studio backdrop). NEVER include internal asset codes like (PRP-01)/(LOC-01) or imperative instructions ("Use the ...").',
+  '6. In Ref2VA summary:, start with "[reference generation]", explicitly state the clip duration (matching durationSec, 4-15s), reference EVERY active <Subject N>, and ensure the summary matches the exact actions and character relationships in detailed_description (never contradict the body, e.g., never call an arriving character "waiting"). In retention_analysis:, write "<Subject N> (appears in [Shot 1]): fully_preserved - <concrete retained features>" listing the actual visual features preserved.',
+  '7. In Ref2VA detailed_description:, write 1-2 English sentences establishing the overall visual style (medium, discrete FOV, lighting/color feel) BEFORE [Shot 1], then start the next line with [Shot 1] (ALWAYS [Shot 1] with NO timestamp for a standalone single-shot prompt). Explicitly state camera behavior inside [Shot 1] (even for a locked frame: "The camera holds a static shot..."). Actively insert EVERY defined <Subject N> tag (INCLUDING location/entrance/counter subjects — never replace a location tag with plain text!) at its first clear appearance AND explicitly restate each subject\'s key visual anchors (face/eyes/hair/clothing, architectural landmarks, or prop materials/colors) inside the shot frame.',
+  '8. Dialogue & speaker IDs (STRICT FORMAT): Every spoken line MUST be embedded inline at the exact chronological action beat where it occurs — NEVER dump dialogue turns in a batch at the end of the shot, and NEVER place "After the final line..." before the dialogue. Use the exact H3 syntax "<Subject N> (Sx) <action/delivery> says, <d>[Chinese] exact line</d>" with (S1), (S2), ... assigned from speakerMap in order of first vocal event and placed OUTSIDE <d>. Match the exact number of spoken turns in shot.dialogue with zero empty <d> tags.',
+  '9. Length, factual fidelity & prose quality: target 350-500 English words for detailed_description even for a single shot (150-250 words is TOO SHORT; expand spatial depth, foreground/midground/background layout, visual anchor restatements, materials, lighting direction/kelvin/falloff, camera motion type+amplitude+speed, and inline synchronized sound). NEVER invent unscripted clock times, numbers, props, or causal actions not present in the input shot. Ensure every physical state change has a visibly distinct start state and end state. NEVER add an orphan trailing paragraph after [Shot 1] summarizing ambience (all single-shot text belongs inside [Shot 1]). NEVER emit storyboard-table field syntax ("Axis: A-side", "Eyeline: gazing downward"), and omit eyeline or mouth-at-rest descriptions when no person appears (hasCharacters is false).',
+  '10. Strict 3-way audio separation: dialogue, singing, and diegetic music (e.g., in-shop radio/broadcast/speaker audible inside the scene) belong INSIDE detailed_description with their physical source clearly named; overall_soundscape: summarizes ONLY ambient sound, physical foley, and non-verbal human sounds (1-4 sentences, no dialogue or diegetic music); non_diegetic_music: is audience-only score (instrumentation, tempo, dynamics) or N/A copied strictly from lockedMusicCue.',
+  '11. NEVER emit raw abstract emotion labels (sad/tense/restrained/calm/angry); translate performance into physical muscle, breath, and eye tasks. NEVER emit vague gear buzzwords (cinematic/ARRI/RED/8K); use the exact discrete FOV degree provided. H3 single-clip duration is 4-15 seconds.',
+  '12. Return strictly a JSON object { "items": [{ "shotId": "...", "prompt": "..." }] } with no markdown fences.',
 ].join('\n');
 
 export const MINIMAX_H3_SHOT_FIELD_RULE = [
-  '铁律 5（同步直出纯英文 MiniMax H3 Prompt 字段 minimaxH3PromptEn）：每个镜头在确定表演节拍与景别运镜后，同步生成 minimaxH3PromptEn 字符串（编译器将对其结构、subject_definitions、镜号 [Shot N] 与音乐锁定做确定性注入校对）：',
-  '- 若 linkedAssetIds.length >= 2（Ref2VA），严格按顺序输出 6 段（空行分隔）：subject_definitions:、summary:、retention_analysis:、detailed_description:、overall_soundscape:、non_diegetic_music:（严格遵守全球锁定表，无配乐填 N/A）；若 linkedAssetIds.length <= 1，输出 3 段：integrated_multimodal_description:、overall_soundscape:、non_diegetic_music:。',
-  '- 除 <d>[Chinese] ...</d> 对白和 "..." 画面文字外，其余内容必须 100% 为地道英文；禁止抽象情绪词直达成词（须为肌肉/呼吸/视线三件套英文描述），禁止空泛器材词（须写离散 FOV 如 47 deg FOV），正文以 [Shot N] 开头并采用正向视觉描述。',
+  '铁律 5（同步直出纯英文 MiniMax H3 Prompt 字段 minimaxH3PromptEn，严格遵循 H3 Ref2VA/Base 官方指南）：每个镜头在确定表演节拍与景别运镜后，同步生成 minimaxH3PromptEn 字符串（编译器将对其结构、subject_definitions、独立单镜镜号 [Shot 1] 与音乐锁定做确定性校对）：',
+  '- 若 linkedAssetIds.length >= 2（Ref2VA），严格按顺序输出 6 段（空行分隔）：subject_definitions:、summary:（以 [reference generation] 开头并写明时长秒数）、retention_analysis:（单镜独立生成一律写 appears in [Shot 1]，并列出具体保留特征，禁写 appearance and key features 套话）、detailed_description:、overall_soundscape:、non_diegetic_music:（严格遵守全球锁定表，无配乐填 N/A）；若 linkedAssetIds.length <= 1，输出 3 段：integrated_multimodal_description:（以 [Shot 1] 开头）、overall_soundscape:、non_diegetic_music:。',
+  '- Ref2VA 硬规范：① subject_definitions 按主体类型分流写纯描述句（人物必须落完整五官清单：脸型、肤色、眼睛大小形状瞳色眼睑、眉毛、鼻、唇、发型发色与服装单品，绝不可漏眼睛/眉毛/肤色；场景只写空间布局与陈设；道具只写形态/材质/色彩，绝不可给场景或道具套人物脸发服装/棚拍背景尾句），禁混入 (PRP-01)/(LOC-01) 内部编号与 Use the... 指令句；② summary 必须引用已定义 <Subject N> 标签且与正文动作关系严格一致，不得自创剧本未写的时间数字或因果动作；③ detailed_description 必须在 [Shot 1] 之前先写 1–2 句英文风格总起，再另起一行以 [Shot 1] 开头（独立单镜必为 [Shot 1] 且无时间戳，不得在 [Shot 1] 后另起孤立声景段），镜头内必须写明摄影机行为（静止机位也须明写 holds a static shot）；④ 正文必须在首次清晰出现处回引每一个 <Subject N>（尤其不可漏掉场景环境标签）并复述其核心外观/材质特征；⑤ 生成类 detailed_description 目标篇幅 350–500 英文词（单镜头不自动构成写短的理由），单条时长 4–15 秒，物理状态变化须首尾状态明确拉开；⑥ 禁写 Axis: A-side / Eyeline: ... 等分镜表字段式写法，无人物镜头不写视线与嘴唇闭合。',
+  '- 声音三层严格分离：对白、歌唱与画内音乐（如店内广播/收音机/电视声）写在 detailed_description 中并标明发声源；overall_soundscape 仅写环境音与物理拟音（1–4 句，不重复对白与画内音乐）；non_diegetic_music 仅写观众独享配乐（写明乐器/速度/动态）或 N/A。',
+  '- 除 <d>[Chinese] ...</d> 对白和 "..." 画面文字外，其余内容必须 100% 为地道英文；禁止抽象情绪词直达成词（须为肌肉/呼吸/视线三件套英文描述），禁止空泛器材词（须写离散 FOV 如 47 deg FOV）。',
+  '- 对白嵌入、时序与说话人编号（硬性）：每轮对白必须按实际播放顺序嵌入对应动作节拍处（严禁把全部对白堆在镜头末尾，严禁输出空 <d>[Chinese] </d>），按官方句形写为「<Subject N> (Sx)＋动作/语气＋says, <d>[Chinese] 该轮台词</d>」：说话人识别短语、(Sx) 编号、动作与语气一律放在 <d> 之外，<d> 内只放该轮台词本身（与同响应 dialogue 字段对应行逐字一致，绝不带人名前缀）；Sx 必须取自上下文 speakerMap（按全片首次开口顺序钉死，跨场跨镜不变，未开口者无号）；dialogue 字段本身仍按剧本格式逐行写「人名：台词」。',
 ].join('\n');
 
 function mapAxisSideToEn(axisSide: Shot['axisSide']): string {
@@ -1090,6 +1114,7 @@ function resolveShotEpisode(project: Project, shot: Shot): Episode | undefined {
 
 interface ParsedH3Sections {
   subjectDescriptions: Map<number, string>;
+  retentionNotes: Map<number, string>;
   summary?: string;
   body?: string;
   overallSoundscape?: string;
@@ -1111,9 +1136,12 @@ const H3_SIMPLE_HEADINGS = [
 ] as const;
 
 function parseH3RawSections(raw: string): ParsedH3Sections {
-  const result: ParsedH3Sections = { subjectDescriptions: new Map() };
+  const result: ParsedH3Sections = {
+    subjectDescriptions: new Map(),
+    retentionNotes: new Map(),
+  };
   const headingRegex =
-    /^(subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music):[ \t]*(.*)$/i;
+    /^[#*\s]*(subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music)\*{0,2}:[*\s]*(.*)$/i;
   let currentKey = '';
   const buffers: Record<string, string[]> = {};
 
@@ -1141,14 +1169,38 @@ function parseH3RawSections(raw: string): ParsedH3Sections {
       const idx = Number(m[1]);
       let desc = m[2].trim();
       desc = desc
+        .replace(/^(?:use\s+the\s+|use\s+)/i, '')
         .replace(/Extract only facial features[\s\S]*$/i, '')
+        .replace(/,?\s*providing facial features, hair, and outfit appearance[\s\S]*$/i, '')
+        .replace(/,?\s*providing the garment silhouette[\s\S]*$/i, '')
         .replace(/Spatial layout and natural lighting reference only\.?/i, '')
+        .replace(/,?\s*providing the spatial layout and architectural environment\.?/i, '')
         .replace(/\s*\([A-Z]+-\d+\)\s*/g, ' ')
-        .replace(/\s*from\s+<Picture\s+\d+>\.?/gi, '')
+        .replace(/\s*(?:from|in)\s+<Picture\s+\d+>\.?/gi, '')
         .replace(/[.。,\s]+$/, '')
         .trim();
       if (idx >= 1 && desc && !/[\u4e00-\u9fa5]/.test(desc)) {
         result.subjectDescriptions.set(idx, desc);
+      }
+    }
+  }
+
+  const retText = cleanBlock('retention_analysis');
+  if (retText) {
+    for (const line of retText.split(/\r?\n/)) {
+      const m = line.match(
+        /<Subject\s+(\d+)>\s*(?:\([^)]*\))?\s*:\s*(?:fully_preserved|partially_preserved|attribute_transfer|weak_reference)\s*-\s*(.+)$/i
+      );
+      if (!m) continue;
+      const idx = Number(m[1]);
+      const note = m[2].trim();
+      if (
+        idx >= 1 &&
+        note &&
+        !/[\u4e00-\u9fa5]/.test(note) &&
+        !/^appearance and key features from <Picture \d+>\.?$/i.test(note)
+      ) {
+        result.retentionNotes.set(idx, note.endsWith('.') ? note : `${note}.`);
       }
     }
   }
@@ -1165,6 +1217,71 @@ function parseH3RawSections(raw: string): ParsedH3Sections {
  * 6-section / 3-section structure, discrete FOV, and D2 non_diegetic_music lock.
  * LLM only supplies pure-English narrative content.
  */
+export interface DialogueTurn {
+  speaker: string | null;
+  text: string;
+}
+
+// D1: shot.dialogue is stored in script format ("Name: line" per turn).
+// The <d> payload must contain ONLY the spoken words (H3 guide: speaker
+// identity, ID, action and delivery live OUTSIDE <d>), so turns are parsed
+// here and the speaker label is stripped from the injected text. The label
+// is kept on the turn for speaker-map and leak-check use.
+export function parseDialogueTurns(dialogue: string): DialogueTurn[] {
+  const turns: DialogueTurn[] = [];
+  for (const rawLine of (dialogue ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = line.match(
+      /^([A-Za-z][A-Za-z0-9 ._-]{0,20}|[^\s：:，。！？；、…—「」『』（）()]{1,12})(?:[（(][^）)]{1,16}[）)])?[：:]\s*(.*)$/
+    );
+    if (m) {
+      const spoken = m[2].trim();
+      if (spoken) turns.push({ speaker: m[1].trim(), text: spoken });
+      continue;
+    }
+    if (turns.length > 0) {
+      const cur = turns[turns.length - 1];
+      cur.text = cur.text ? `${cur.text}\n${line}` : line;
+    } else {
+      turns.push({ speaker: null, text: line });
+    }
+  }
+  return turns.filter((t) => t.text.trim().length > 0);
+}
+
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// D1: project-level speaker IDs per the H3 guide — every vocal source gets a
+// stable (S1), (S2), ... in order of its FIRST vocal event in the locked
+// literary script, reused across all scenes and shots. A qualified label
+// found in the script (e.g. a recorded voice of a character) is a distinct
+// vocal source and gets its own ID.
+export function buildSpeakerMapFromScript(
+  scriptText: string,
+  characterNames: string[]
+): { speaker: string; speakerId: string }[] {
+  const found: { speaker: string; index: number }[] = [];
+  const seen = new Set<string>();
+  for (const name of characterNames) {
+    if (!name?.trim()) continue;
+    const re = new RegExp(
+      `(?:^|[\n。；！？])\\s*([^\\s：:，。！？；、]{0,6}${escapeRegExp(name.trim())})[：:]`,
+      'gm'
+    );
+    let mm: RegExpExecArray | null;
+    while ((mm = re.exec(scriptText ?? '')) !== null) {
+      const label = mm[1].trim();
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        found.push({ speaker: label, index: mm.index });
+      }
+    }
+  }
+  found.sort((a, b) => a.index - b.index);
+  return found.map((f, i) => ({ speaker: f.speaker, speakerId: `S${i + 1}` }));
+}
+
 export function compileMinimaxH3Prompt(params: {
   project: Project;
   episode?: Episode;
@@ -1173,28 +1290,62 @@ export function compileMinimaxH3Prompt(params: {
   rawLlmH3Prompt?: string;
   shotOrderOverride?: number;
 }): string {
-  const { project, shot, cartridge, rawLlmH3Prompt, shotOrderOverride } = params;
+  const { project, shot, cartridge, rawLlmH3Prompt } = params;
   const episode = params.episode ?? resolveShotEpisode(project, shot);
   const scene = resolveShotScene(project, shot);
   const assets = getLinkedAssets(project, shot);
+  const singleAsset = assets.length === 1 ? assets[0] : undefined;
+  const isTurnaroundOnly = Boolean(
+    singleAsset &&
+      (isCharacterTurnaroundAssetType(singleAsset.type) ||
+        singleAsset.referenceAuthority === 'character_sheet_ignore_studio_bg')
+  );
   const mode = assets.length >= 2 ? 'Ref2VA' : assets.length === 1 ? 'I2VA' : 'T2VA';
-  const shotOrder = shotOrderOverride ?? resolveShotOrderIndex(project, episode, shot);
+  // H3 Ref2VA/Base spec 5.1: every standalone single-shot prompt opens with [Shot 1] (no timestamp).
+  const h3ShotNum = 1;
   const fovDeg = resolveShotFovDeg(shot);
   const durationFormatted = shot.durationSec.toFixed(2);
   const locks = resolveGlobalCraftLocks(project, episode, cartridge);
   const nonDiegeticMusic = resolveShotMusicCue(locks, shot.sceneId);
   const parsed = rawLlmH3Prompt?.trim() ? parseH3RawSections(rawLlmH3Prompt.trim()) : null;
+  const hasCharacters =
+    isCharacterShot(project, shot) ||
+    assets.some((a) => a.type === 'character') ||
+    Boolean(shot.dialogue?.trim());
 
   const replaceAssetNamesWithSubjects = (text: string): string => {
     if (!text) return text;
     const pairs = assets
-      .map((a, idx) => ({ name: a.name?.trim(), tag: `<Subject ${idx + 1}>` }))
-      .filter((p): p is { name: string; tag: string } => Boolean(p.name))
-      .sort((a, b) => b.name.length - a.name.length);
+      .flatMap((a, idx) => {
+        const tag = `<Subject ${idx + 1}>`;
+        const entries: { token: string; tag: string; isCode?: boolean }[] = [];
+        const fullName = a.name?.trim();
+        if (fullName) {
+          entries.push({ token: fullName, tag });
+          const coreName = fullName.replace(/[（(][^）)]*[）)]/g, '').trim();
+          if (coreName.length >= 2 && coreName !== fullName) {
+            entries.push({ token: coreName, tag });
+          }
+        }
+        if (a.code?.trim()) {
+          entries.push({ token: `(${a.code.trim()})`, tag, isCode: true });
+          entries.push({ token: a.code.trim(), tag, isCode: true });
+        }
+        return entries;
+      })
+      .sort((a, b) => b.token.length - a.token.length);
     let out = text;
-    for (const { name, tag } of pairs) {
-      if (out.includes(name)) {
-        out = out.split(name).join(tag);
+    for (const { token, tag, isCode } of pairs) {
+      if (!out.includes(token)) continue;
+      if (isCode) {
+        // Strip redundant "(PRP-01)" when right next to its <Subject N>, otherwise replace with <Subject N>
+        out = out.replace(new RegExp(`${escapeRegExp(tag)}\\s*${escapeRegExp(token)}`, 'g'), tag);
+        out = out.replace(new RegExp(`\\b${escapeRegExp(token)}\\b`, 'g'), tag);
+        out = out.split(token).join(tag);
+      } else if (/^[A-Za-z0-9 _-]+$/.test(token)) {
+        out = out.replace(new RegExp(`\\b${escapeRegExp(token)}\\b`, 'g'), tag);
+      } else {
+        out = out.split(token).join(tag);
       }
     }
     return out;
@@ -1206,8 +1357,9 @@ export function compileMinimaxH3Prompt(params: {
   const perfText = shot.performanceBeat
     ? `${shot.performanceBeat.actionChain}; ${shot.performanceBeat.eyeTask}; ${shot.performanceBeat.breath}`
     : shot.performance;
-  const dialogueEn = shot.dialogue?.trim()
-    ? ` Spoken dialogue: <d>[Chinese] ${shot.dialogue.trim()}</d>.`
+  const dialogueTurns = parseDialogueTurns(shot.dialogue ?? '');
+  const dialogueEn = dialogueTurns.length
+    ? ` Spoken dialogue: ${dialogueTurns.map((t) => `<d>[Chinese] ${t.text}</d>`).join(' ')}.`
     : '';
   const soundscape =
     parsed?.overallSoundscape ||
@@ -1215,6 +1367,23 @@ export function compileMinimaxH3Prompt(params: {
 
   const stripLeadingShotTag = (body: string): string =>
     body.replace(/^(?:\[Shot\s+\d+\]\s*)+/i, '').trim();
+
+  const splitRef2vaStyleAndShotBody = (
+    rawBody: string,
+    defaultStyle: string
+  ): { styleLead: string; shotBody: string } => {
+    const trimmed = rawBody.trim();
+    const shotTagMatch = trimmed.match(/\[Shot\s+\d+\]\s*/i);
+    if (!shotTagMatch || shotTagMatch.index === undefined) {
+      return { styleLead: defaultStyle, shotBody: trimmed };
+    }
+    const beforeTag = trimmed.slice(0, shotTagMatch.index).trim();
+    const afterTag = trimmed.slice(shotTagMatch.index + shotTagMatch[0].length).trim();
+    return {
+      styleLead: beforeTag.length >= 12 ? beforeTag : defaultStyle,
+      shotBody: afterTag,
+    };
+  };
 
   const stripInlineDialogue = (body: string): string =>
     body
@@ -1224,19 +1393,66 @@ export function compileMinimaxH3Prompt(params: {
       .replace(/\s+([.,;!?])/g, '$1')
       .trim();
 
+  const stripEmptyDialogueTags = (body: string): string =>
+    body
+      .replace(/\s*(?:<Subject\s+\d+>\s*(?:\(S\d+\)\s*)?)?(?:says|asks|replies|whispers|speaks)[:,]?\s*<d>\s*(?:\[[^\]]+\])?\s*<\/d>\.?/gi, '')
+      .replace(/\s*<d>\s*(?:\[[^\]]+\])?\s*<\/d>\.?/gi, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\s+([.,;!?])/g, '$1')
+      .trim();
+
+  // D1 dialogue placement, per turn: content always comes from shot.dialogue
+  // (speaker labels stripped); each turn takes the position of the model's
+  // own <d> anchor, matched in order. Turns beyond the available anchors are
+  // inserted right after the last anchor; surplus anchors are removed; with
+  // no anchors at all the turns are appended at the end (flagged by
+  // validateH3PromptCompliance as dialogue_position_fallback).
+  const injectDialogueTurns = (body: string): string => {
+    const cleanedBody = stripEmptyDialogueTags(body);
+    // Preserve non-empty inline <d> dialogue already present in body when shot.dialogue is empty.
+    if (!dialogueTurns.length) return cleanedBody;
+    const segments = dialogueTurns.map((t) => `<d>[Chinese] ${t.text}</d>`);
+    const anchorRe =
+      /(?:<Subject\s+\d+>\s*(?:\(S\d+\)\s*)?(?:says|asks|replies|whispers|speaks)[:,]?\s*)?(?:\bspoken\s+dialogue\s*:\s*)?<d>[\s\S]*?<\/d>\.?/gi;
+    const matches = [...cleanedBody.matchAll(anchorRe)];
+    if (!matches.length) {
+      return `${stripInlineDialogue(cleanedBody)}${dialogueEn}`.trim();
+    }
+    let out = '';
+    let cursor = 0;
+    matches.forEach((m, i) => {
+      out += cleanedBody.slice(cursor, m.index);
+      if (i < segments.length) {
+        const leadInMatch = m[0].match(
+          /^((?:<Subject\s+\d+>\s*(?:\(S\d+\)\s*)?(?:says|asks|replies|whispers|speaks)[:,]?\s*)?(?:\bspoken\s+dialogue\s*:\s*)?)<d>/i
+        );
+        const prefix = leadInMatch?.[1] ?? '';
+        out += `${prefix}${segments[i]}`;
+        if (i === matches.length - 1 && segments.length > matches.length) {
+          out += ` ${segments.slice(matches.length).join(' ')}`;
+        }
+      }
+      cursor = (m.index ?? 0) + m[0].length;
+    });
+    out += cleanedBody.slice(cursor);
+    return out.replace(/[ \t]{2,}/g, ' ').replace(/\s+([.,;!?])/g, '$1').trim();
+  };
+
   if (mode === 'Ref2VA') {
     const subjectDefs = assets.map((a, idx) => {
       const slotNum = idx + 1;
+      // Route role note strictly by asset type so location/prop assets NEVER inherit character turnaround boilerplate.
       const roleNote =
-        isCharacterTurnaroundAssetType(a.type) ||
-        a.referenceAuthority === 'character_sheet_ignore_studio_bg'
-          ? ' Extract only facial features, hair, and full outfit from this multi-view turnaround sheet; ignore the neutral grey studio backdrop and panel layout.'
-          : a.type === 'location'
-            ? ' Spatial layout and natural lighting reference only.'
-            : '';
+        a.type === 'character'
+          ? ', providing facial features, hair, and outfit appearance without the neutral studio backdrop'
+          : a.type === 'wardrobe'
+            ? ', providing the garment silhouette, fabric texture, and color without the neutral studio backdrop'
+            : a.type === 'location'
+              ? ', providing the spatial layout and architectural environment'
+              : '';
       const llmDesc = parsed?.subjectDescriptions.get(slotNum);
       if (llmDesc) {
-        return `<Subject ${slotNum}> is ${llmDesc} (${a.code}) from <Picture ${slotNum}>.${roleNote}`;
+        return `<Subject ${slotNum}> is ${llmDesc} in <Picture ${slotNum}>${roleNote}.`;
       }
       const enRoleMap: Record<Asset['type'], string> = {
         character: 'the character subject',
@@ -1249,27 +1465,132 @@ export function compileMinimaxH3Prompt(params: {
       const cleanSummary = a.summary?.trim();
       const safeSummary = cleanSummary && !/[\u4e00-\u9fa5]/.test(cleanSummary) ? `, ${cleanSummary}` : '';
       if (parsed && hasCjkName) {
-        return `<Subject ${slotNum}> is ${enRoleMap[a.type] ?? 'the subject'} (${a.code}) from <Picture ${slotNum}>${safeSummary}.${roleNote}`;
+        return `<Subject ${slotNum}> is ${enRoleMap[a.type] ?? 'the subject'} in <Picture ${slotNum}>${safeSummary}${roleNote}.`;
       }
       const desc = cleanSummary ? `, ${cleanSummary}` : '';
-      return `<Subject ${slotNum}> is ${a.name} (${a.code}) from <Picture ${slotNum}>${desc}.${roleNote}`;
+      return `<Subject ${slotNum}> is ${a.name} in <Picture ${slotNum}>${desc}${roleNote}.`;
     });
 
-    const retentionLines = assets.map(
-      (_a, idx) =>
-        `<Subject ${idx + 1}> (appears in [Shot ${shotOrder}]): fully_preserved - appearance and key features from <Picture ${idx + 1}>.`
-    );
+    const retentionLines = assets.map((a, idx) => {
+      const slotNum = idx + 1;
+      const llmRetention = parsed?.retentionNotes.get(slotNum);
+      if (llmRetention) {
+        return `<Subject ${slotNum}> (appears in [Shot ${h3ShotNum}]): fully_preserved - ${llmRetention}`;
+      }
+      const llmDesc = parsed?.subjectDescriptions.get(slotNum);
+      if (llmDesc) {
+        return `<Subject ${slotNum}> (appears in [Shot ${h3ShotNum}]): fully_preserved - retains ${llmDesc} from <Picture ${slotNum}>.`;
+      }
+      const roleFallback =
+        a.type === 'character'
+          ? 'facial features, hairstyle, and wardrobe'
+          : a.type === 'location'
+            ? 'spatial layout, fixtures, and environmental surfaces'
+            : a.type === 'wardrobe'
+              ? 'garment cut, color, and fabric texture'
+              : 'physical form, materials, and surface details';
+      return `<Subject ${slotNum}> (appears in [Shot ${h3ShotNum}]): fully_preserved - retains ${roleFallback} from <Picture ${slotNum}>.`;
+    });
 
     const sceneLabelEn =
       scene?.title && !/[\u4e00-\u9fa5]/.test(scene.title) ? ` in ${scene.title}` : '';
-    const summaryText =
-      parsed?.summary?.replace(/\bcinematic\b/gi, `${fovDeg} deg FOV`).replace(/\s+/g, ' ').trim() ||
-      `[reference generation] A ${durationFormatted}s live-action ${fovDeg} deg FOV ${shot.shotScale} shot${sceneLabelEn} preserving all referenced subjects and spatial continuity.`;
+    const rawSummary = parsed?.summary
+      ?.replace(/^\[Ref2VA\]/i, '[reference generation]')
+      .replace(/\bcinematic\b/gi, `${fovDeg} deg FOV`)
+      .replace(/\s+/g, ' ')
+      .trim();
+    const baseSummary = rawSummary
+      ? rawSummary.startsWith('[')
+        ? rawSummary
+        : `[reference generation] ${rawSummary}`
+      : `[reference generation] A ${durationFormatted}s live-action ${fovDeg} deg FOV ${shot.shotScale} shot${sceneLabelEn} featuring ${assets.map((_a, i) => `<Subject ${i + 1}>`).join(' and ')} with continuous spatial alignment.`;
+    // Ref2VA spec 3: summary must use the defined <Subject N> labels.
+    const summaryText = /<Subject\s+\d+>/i.test(baseSummary)
+      ? baseSummary
+      : `${baseSummary.replace(/\.?\s*$/, '')}, featuring ${assets.map((_a, i) => `<Subject ${i + 1}>`).join(', ')}.`;
 
-    const fallbackBody = `Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} framing (${shot.cameraAngle}, ${shot.cameraPosition}). ${motionEn}. Spatial layout: ${replaceAssetNamesWithSubjects(shot.spatialRelation)}; axis: ${axisEn}; eyeline: ${eyelineEn}. Action and performance: ${replaceAssetNamesWithSubjects(shot.action)}; ${replaceAssetNamesWithSubjects(perfText)}.${dialogueEn} Everyone else listens with lips closed and at rest. Lighting and grade: ${shot.lighting}; ${shot.colorPalette}.`;
-    const bodyCore = parsed?.body
-      ? `${stripInlineDialogue(stripLeadingShotTag(replaceAssetNamesWithSubjects(parsed.body)))}${dialogueEn}`.trim()
-      : fallbackBody;
+    const defaultStyleLead = `The target video uses a live-action physical photography style captured with ${fovDeg} deg FOV optical framing and grounded natural color rendition.`;
+
+    // Deterministically ensure EVERY defined <Subject N> (especially location subjects
+    // that LLMs often translate to plain English like "the shopping mall entrance")
+    // is explicitly referenced inside [Shot 1].
+    const anchorMissingSubjectsInShotBody = (rawShotBody: string): string => {
+      let body = rawShotBody.trim();
+      // For standalone single-shot prompts, collapse orphan trailing paragraphs into [Shot 1]
+      // so no unowned soundscape block dangles outside [Shot 1].
+      if (!/\[Shot\s+2\]/i.test(body)) {
+        body = body.replace(/\r?\n+/g, ' ').replace(/[ \t]{2,}/g, ' ').trim();
+      }
+
+      // First pass: for any missing location subject whose head noun phrase appears in body,
+      // attach its <Subject N> tag directly in place (e.g. "<Subject 3>, the shopping mall entrance").
+      for (let idx = 0; idx < assets.length; idx += 1) {
+        const tag = `<Subject ${idx + 1}>`;
+        if (body.includes(tag) || assets[idx].type !== 'location') continue;
+        const llmDesc = parsed?.subjectDescriptions.get(idx + 1);
+        if (!llmDesc) continue;
+        const headPhrase = llmDesc
+          .split(/[,.;]|\s+(?:with|featuring|showing|where|including)\s+/i)[0]
+          ?.trim();
+        if (headPhrase && headPhrase.length >= 6) {
+          const phraseRe = new RegExp(`\\b${escapeRegExp(headPhrase)}\\b`, 'i');
+          if (phraseRe.test(body)) {
+            body = body.replace(phraseRe, (matched) => `${tag}, ${matched}`);
+          }
+        }
+      }
+
+      // Second pass: prepend any still-missing <Subject N> cleanly to the opening of [Shot 1].
+      const missingTags = assets
+        .map((a, idx) => ({ tag: `<Subject ${idx + 1}>`, type: a.type }))
+        .filter(({ tag }) => !body.includes(tag));
+      if (missingTags.length > 0) {
+        const locTags = missingTags.filter((m) => m.type === 'location').map((m) => m.tag);
+        const otherTags = missingTags.filter((m) => m.type !== 'location').map((m) => m.tag);
+        const leadParts: string[] = [];
+        if (locTags.length > 0) leadParts.push(`Set within ${locTags.join(' and ')}`);
+        if (otherTags.length > 0) leadParts.push(`featuring ${otherTags.join(' and ')}`);
+        if (leadParts.length > 0) {
+          const lowerStart = /^(?:A|An|The|In|At|From|Inside|Outside)\s/.test(body)
+            ? `${body.charAt(0).toLowerCase()}${body.slice(1)}`
+            : body;
+          body = `${leadParts.join(', ')}, ${lowerStart}`;
+        }
+      }
+      return body;
+    };
+
+    const buildFallbackBody = (): string => {
+      const spatialText = replaceAssetNamesWithSubjects(shot.spatialRelation);
+      const actionText = replaceAssetNamesWithSubjects(shot.action);
+      const perfReplaced = replaceAssetNamesWithSubjects(perfText);
+      const baseParts = [
+        `A ${shot.shotScale} frame (${shot.cameraAngle}, ${shot.cameraPosition}) captures the scene with the camera executing a ${motionEn} while remaining on the ${axisEn}.`,
+        spatialText ? `${spatialText}.` : '',
+        actionText ? `${actionText}.` : '',
+        perfReplaced ? `${perfReplaced}.` : '',
+        hasCharacters ? `The on-screen gaze is directed ${eyelineEn}.` : '',
+        dialogueEn.trim(),
+        hasCharacters ? 'All non-speaking figures keep their lips closed and at rest.' : '',
+        shot.lighting || shot.colorPalette
+          ? `The frame is lit with ${[shot.lighting, shot.colorPalette].filter(Boolean).join(' and ')}.`
+          : '',
+      ].filter(Boolean);
+      return anchorMissingSubjectsInShotBody(baseParts.join(' '));
+    };
+
+    const { styleLead, shotBody } = parsed?.body
+      ? (() => {
+          const split = splitRef2vaStyleAndShotBody(
+            replaceAssetNamesWithSubjects(parsed.body),
+            defaultStyleLead
+          );
+          return {
+            styleLead: split.styleLead,
+            shotBody: anchorMissingSubjectsInShotBody(injectDialogueTurns(split.shotBody)),
+          };
+        })()
+      : { styleLead: defaultStyleLead, shotBody: buildFallbackBody() };
 
     return [
       'subject_definitions:',
@@ -1280,7 +1601,9 @@ export function compileMinimaxH3Prompt(params: {
       'retention_analysis:',
       ...retentionLines,
       '',
-      `detailed_description: [Shot ${shotOrder}] ${bodyCore}`,
+      'detailed_description:',
+      styleLead,
+      `[Shot ${h3ShotNum}] ${shotBody}`,
       '',
       `overall_soundscape: ${soundscape}`,
       '',
@@ -1288,15 +1611,21 @@ export function compileMinimaxH3Prompt(params: {
     ].join('\n');
   }
 
-  const leadRef = mode === 'I2VA' ? 'Starting from <Picture 1>, ' : '';
+  const leadRef =
+    mode === 'I2VA' && !isTurnaroundOnly
+      ? 'Starting from <Picture 1>, '
+      : mode === 'I2VA'
+      ? 'Using the character appearance from <Picture 1> (ignoring the neutral studio backdrop), '
+      : '';
   const activePv = getActivePromptVersion(shot);
-  const fallbackBody = `${leadRef}Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} shot (${shot.cameraPosition}, ${shot.cameraAngle}). ${motionEn}. Framing: ${shot.composition}, ${shot.subjectPlacement}. Action & performance: ${shot.action}; ${perfText}.${dialogueEn} Everyone else listens with lips closed and at rest. Lighting: ${shot.lighting}; palette: ${shot.colorPalette}. Continuity: ${activePv?.continuityConstraints || 'Maintain consistent wardrobe, hands, and eyeline'}.`;
+  const restClause = hasCharacters ? ' All non-speaking figures keep their lips closed and at rest.' : '';
+  const fallbackBody = `${leadRef}Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} shot (${shot.cameraPosition}, ${shot.cameraAngle}). ${motionEn}. Framing: ${shot.composition}, ${shot.subjectPlacement}. Action & performance: ${shot.action}; ${perfText}.${dialogueEn}${restClause} Lighting: ${shot.lighting}; palette: ${shot.colorPalette}. Continuity: ${activePv?.continuityConstraints || 'Maintain consistent wardrobe, hands, and eyeline'}.`;
   const bodyCore = parsed?.body
-    ? `${stripInlineDialogue(stripLeadingShotTag(parsed.body))}${dialogueEn}`.trim()
+    ? injectDialogueTurns(stripLeadingShotTag(replaceAssetNamesWithSubjects(parsed.body)))
     : fallbackBody;
 
   return [
-    `integrated_multimodal_description: [Shot ${shotOrder}] ${bodyCore}`,
+    `integrated_multimodal_description: [Shot ${h3ShotNum}] ${bodyCore}`,
     '',
     `overall_soundscape: ${soundscape}`,
     '',
@@ -1308,13 +1637,32 @@ export interface H3ComplianceIssue {
   kind:
     | 'structure_drift'
     | 'shot_number_mismatch'
+    | 'style_opening_missing'
+    | 'summary_missing_subjects'
+    | 'orphan_paragraph_in_description'
+    | 'subject_not_referenced_in_body'
+    | 'subject_role_mismatch'
+    | 'duration_out_of_range'
+    | 'description_word_count'
     | 'dialogue_missing'
+    | 'empty_dialogue_tag'
+    | 'speaker_id_missing'
+    | 'dialogue_clumped'
+    | 'dialogue_position_fallback'
+    | 'dialogue_speaker_label_leak'
     | 'subject_template_mismatch'
     | 'music_lock_mismatch'
     | 'untranslated_chinese'
     | 'abstract_emotion_leak'
     | 'vague_equipment';
+  severity?: 'error' | 'warning';
   message: string;
+}
+
+function countEnglishWords(text: string): number {
+  const withoutDialogue = text.replace(/<d>[\s\S]*?<\/d>/gi, ' ');
+  const tokens = withoutDialogue.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g);
+  return tokens ? tokens.length : 0;
 }
 
 export function validateH3PromptCompliance(
@@ -1327,7 +1675,6 @@ export function validateH3PromptCompliance(
   const issues: H3ComplianceIssue[] = [];
   const assets = getLinkedAssets(project, shot);
   const mode = assets.length >= 2 ? 'Ref2VA' : assets.length === 1 ? 'I2VA' : 'T2VA';
-  const expectedOrder = resolveShotOrderIndex(project, episode, shot);
   const locks = resolveGlobalCraftLocks(project, episode, cartridge);
   const expectedMusic = resolveShotMusicCue(locks, shot.sceneId);
 
@@ -1345,37 +1692,134 @@ export function validateH3PromptCompliance(
   if (!headingsMatch) {
     issues.push({
       kind: 'structure_drift',
+      severity: 'error',
       message: `D1 拦截：镜头 ${shot.code} H3 段落结构不符合 ${mode} 规范（应严格为 ${expectedHeadings.join(' → ')}）。`,
     });
   }
 
-  const bodyLeadMatch = promptText.match(
-    /(?:detailed_description|integrated_multimodal_description):\s*\[Shot\s+(\d+)\]/i
-  );
-  if (!bodyLeadMatch || Number(bodyLeadMatch[1]) !== expectedOrder) {
+  const descBlock =
+    promptText.match(
+      /(?:detailed_description|integrated_multimodal_description):([\s\S]*?)\n\noverall_soundscape:/i
+    )?.[1] ?? '';
+  const trimmedDesc = descBlock.trim();
+
+  // H3 spec 5.1: standalone single-shot prompt must open with [Shot 1] (no timestamp).
+  const firstShotMatch = trimmedDesc.match(/\[Shot\s+(\d+)\]/i);
+  if (!firstShotMatch || Number(firstShotMatch[1]) !== 1) {
     issues.push({
       kind: 'shot_number_mismatch',
-      message: `D1 拦截：镜头 ${shot.code} H3 词内镜号应为 [Shot ${expectedOrder}]，实际为 ${bodyLeadMatch ? `[Shot ${bodyLeadMatch[1]}]` : '缺失'}。`,
+      severity: 'error',
+      message: `D1 拦截：镜头 ${shot.code} 独立 H3 提示词首镜必须为 [Shot 1]，实际为 ${firstShotMatch ? `[Shot ${firstShotMatch[1]}]` : '缺失'}。`,
     });
   }
 
   if (mode === 'Ref2VA') {
+    // H3 Ref2VA spec 5.2: 1-2 English sentences of style opening must appear BEFORE [Shot 1].
+    if (firstShotMatch && firstShotMatch.index !== undefined) {
+      const beforeFirstShot = trimmedDesc.slice(0, firstShotMatch.index).trim();
+      if (countEnglishWords(beforeFirstShot) < 4) {
+        issues.push({
+          kind: 'style_opening_missing',
+          severity: 'error',
+          message: `D1 拦截：镜头 ${shot.code} Ref2VA detailed_description 缺少位于 [Shot 1] 之前的风格总起句（须在第一镜前写 1–2 句英文风格说明）。`,
+        });
+      }
+    }
+
+    const subjDefBlock =
+      promptText.match(/subject_definitions:([\s\S]*?)\n\nsummary:/i)?.[1] ?? '';
     for (let i = 1; i <= assets.length; i += 1) {
-      if (!promptText.includes(`<Subject ${i}>`) || !promptText.includes(`<Picture ${i}>`)) {
+      if (!subjDefBlock.includes(`<Subject ${i}>`) || !subjDefBlock.includes(`<Picture ${i}>`)) {
         issues.push({
           kind: 'subject_template_mismatch',
+          severity: 'error',
           message: `D1 拦截：镜头 ${shot.code} subject_definitions 缺失确定性编号 <Subject ${i}> / <Picture ${i}>。`,
         });
         break;
       }
     }
-    const retMatch = promptText.match(/retention_analysis:([\s\S]*?)\n\ndetailed_description:/i);
-    if (retMatch && !retMatch[1].includes(`[Shot ${expectedOrder}]`)) {
+
+    // H3 Ref2VA: non-character assets (location/prop) must never receive character facial/hair/outfit template text.
+    const subjLines = subjDefBlock.split(/\r?\n/);
+    assets.forEach((asset, idx) => {
+      if (asset.type === 'character' || asset.type === 'wardrobe') return;
+      const line = subjLines.find((l) => l.includes(`<Subject ${idx + 1}>`)) ?? '';
+      if (/\b(?:facial features|hair|outfit appearance|neutral studio backdrop)\b/i.test(line)) {
+        issues.push({
+          kind: 'subject_role_mismatch',
+          severity: 'error',
+          message: `D1 拦截：镜头 ${shot.code} <Subject ${idx + 1}>（${asset.type}）定义误套了人物脸发服装/棚拍背景模板。`,
+        });
+      }
+    });
+
+    // H3 Ref2VA spec 5.2/5.3: every defined <Subject N> must be referenced inside detailed_description.
+    const missingBodySubjects: string[] = [];
+    for (let i = 1; i <= assets.length; i += 1) {
+      if (!trimmedDesc.includes(`<Subject ${i}>`)) {
+        missingBodySubjects.push(`<Subject ${i}>`);
+      }
+    }
+    if (missingBodySubjects.length > 0) {
       issues.push({
-        kind: 'shot_number_mismatch',
-        message: `D1 拦截：镜头 ${shot.code} retention_analysis 未对齐镜号 [Shot ${expectedOrder}]。`,
+        kind: 'subject_not_referenced_in_body',
+        severity: 'error',
+        message: `D1 拦截：镜头 ${shot.code} detailed_description 未回引主体标签 ${missingBodySubjects.join('、')}（Ref2VA 要求在正文首次出现和作用处插入对应 <Subject N>）。`,
       });
     }
+
+    const retMatch = promptText.match(/retention_analysis:([\s\S]*?)\n\ndetailed_description:/i);
+    if (retMatch && (!retMatch[1].includes('[Shot 1]') || /\[Shot\s+(?!1\b)\d+\]/i.test(retMatch[1]))) {
+      issues.push({
+        kind: 'shot_number_mismatch',
+        severity: 'error',
+        message: `D1 拦截：镜头 ${shot.code} retention_analysis 未对齐独立首镜编号 [Shot 1]。`,
+      });
+    }
+
+    // H3 Ref2VA spec 3: summary must reference defined <Subject N> labels.
+    const summaryBlock =
+      promptText.match(/summary:([\s\S]*?)\n\nretention_analysis:/i)?.[1] ?? '';
+    if (!/<Subject\s+\d+>/i.test(summaryBlock)) {
+      issues.push({
+        kind: 'summary_missing_subjects',
+        severity: 'error',
+        message: `D1 拦截：镜头 ${shot.code} Ref2VA summary 未引用任何 <Subject N> 主体标签。`,
+      });
+    }
+
+    // H3 Ref2VA: detect orphan paragraph after [Shot 1] that does not belong to any [Shot N].
+    if (firstShotMatch && firstShotMatch.index !== undefined) {
+      const afterFirstShot = trimmedDesc.slice(firstShotMatch.index);
+      const extraParagraphs = afterFirstShot.split(/\r?\n\s*\r?\n+/).slice(1);
+      if (extraParagraphs.some((p) => p.trim().length > 0 && !/^\[Shot\s+\d+\]/i.test(p.trim()))) {
+        issues.push({
+          kind: 'orphan_paragraph_in_description',
+          severity: 'warning',
+          message: `H3 结构提示：镜头 ${shot.code} detailed_description 在 [Shot 1] 后存在无归属的孤立段落（同步声应写入镜头内，勿与 overall_soundscape 重复）。`,
+        });
+      }
+    }
+
+    // H3 Ref2VA spec 5.2: generation tasks target 350-500 English words in detailed_description.
+    const dialogueTurnCount = parseDialogueTurns(shot.dialogue ?? '').length;
+    const descWords = countEnglishWords(trimmedDesc);
+    if (dialogueTurnCount < 3 && descWords < 350) {
+      issues.push({
+        kind: 'description_word_count',
+        severity: 'warning',
+        message: `H3 篇幅提示：镜头 ${shot.code} detailed_description 仅约 ${descWords} 词，低于 Ref2VA 生成类 350–500 英文词建议区间（单镜头不自动构成写短的理由）。`,
+      });
+    }
+  }
+
+  // H3 single-clip duration range: 4-15 seconds.
+  if (shot.durationSec < 4 || shot.durationSec > 15) {
+    issues.push({
+      kind: 'duration_out_of_range',
+      severity: 'error',
+      message: `D1 拦截：镜头 ${shot.code} 时长 ${shot.durationSec.toFixed(2)}s 超出 H3 单条生成 4–15 秒规范区间。`,
+    });
   }
 
   const musicMatch = promptText.match(/^non_diegetic_music:\s*(.+)$/im);
@@ -1383,6 +1827,7 @@ export function validateH3PromptCompliance(
   if (actualMusic.toLowerCase() !== expectedMusic.toLowerCase()) {
     issues.push({
       kind: 'music_lock_mismatch',
+      severity: 'error',
       message: `D2/D1 拦截：镜头 ${shot.code} non_diegetic_music 为「${actualMusic || '空'}」，应锁定为「${expectedMusic}」。`,
     });
   }
@@ -1390,23 +1835,87 @@ export function validateH3PromptCompliance(
   if (hasUntranslatedH3Chinese(promptText)) {
     issues.push({
       kind: 'untranslated_chinese',
+      severity: 'error',
       message: `D1 拦截：镜头 ${shot.code} H3 英文词存在未翻译中文残留。`,
     });
   }
 
-  const descBlock = promptText.match(
-    /(?:detailed_description|integrated_multimodal_description):([\s\S]*?)\n\noverall_soundscape:/i
-  )?.[1] ?? '';
-  if (shot.dialogue?.trim() && !/<d>[\s\S]*?<\/d>/i.test(descBlock)) {
+  // Empty <d>[Chinese] </d> tag check
+  if (/<d>\s*(?:\[[^\]]+\])?\s*<\/d>/i.test(descBlock)) {
+    issues.push({
+      kind: 'empty_dialogue_tag',
+      severity: 'error',
+      message: `D1 拦截：镜头 ${shot.code} H3 词正文存在空的 <d> 对白标签。`,
+    });
+  }
+
+  const dBlocks = descBlock.match(/<d>[\s\S]*?<\/d>/gi) ?? [];
+  if (shot.dialogue?.trim() && dBlocks.length === 0) {
     issues.push({
       kind: 'dialogue_missing',
+      severity: 'error',
       message: `D1 拦截：镜头 ${shot.code} 存在对白字段但 H3 词正文缺失 <d> 对白注入。`,
     });
+  }
+
+  // H3 spec 5.4 / 4.4: spoken dialogue requires stable (S1)/(S2) speaker IDs OUTSIDE <d>.
+  if (dBlocks.length > 0) {
+    const descOutsideDialogue = descBlock.replace(/<d>[\s\S]*?<\/d>/gi, ' ');
+    if (!/\(S\d+(?:,\s*S\d+)*\)/.test(descOutsideDialogue)) {
+      issues.push({
+        kind: 'speaker_id_missing',
+        severity: 'error',
+        message: `D1 拦截：镜头 ${shot.code} 正文含 <d> 对白但缺失说话人编号 (S1)/(S2)（须写在 <d> 之外，如 <Subject N> (S1) says, <d>...</d>）。`,
+      });
+    }
+    if (/<\/d>\s*[.,;!?]?\s*<d>/i.test(descBlock)) {
+      issues.push({
+        kind: 'dialogue_clumped',
+        severity: 'warning',
+        message: `H3 对白时序提示：镜头 ${shot.code} 多条 <d> 对白连续堆叠，应按播放顺序分别嵌入对应动作与说话人节拍处。`,
+      });
+    }
+  }
+
+  const dlgAnchor = descBlock.match(/<d>[\s\S]*?<\/d>/i);
+  if (shot.dialogue?.trim() && dlgAnchor && dlgAnchor.index !== undefined) {
+    const afterDlg = descBlock
+      .slice(dlgAnchor.index + dlgAnchor[0].length)
+      .replace(/[\s.。]+$/u, '')
+      .trim();
+    const speakerNames = new Set<string>();
+    (project.characterProfiles ?? []).forEach((cp) => {
+      if (cp.name?.trim()) speakerNames.add(cp.name.trim());
+    });
+    parseDialogueTurns(shot.dialogue ?? '').forEach((t) => {
+      if (t.speaker) speakerNames.add(t.speaker);
+    });
+    const labelLeaked = dBlocks.some((b) => {
+      const inner = b.replace(/^<d>\[[^\]]*\]\s*/i, '');
+      return [...speakerNames].some((n) =>
+        new RegExp(`(^|[\n])\\s*${escapeRegExp(n)}[：:]`).test(inner)
+      );
+    });
+    if (labelLeaked) {
+      issues.push({
+        kind: 'dialogue_speaker_label_leak',
+        severity: 'error',
+        message: `D1 拦截：镜头 ${shot.code} 的 <d> 对白内残留说话人名前缀（人名只许出现在 <d> 外的说话人短语中，进 <d> 会被视频模型念出来）。`,
+      });
+    }
+    if (afterDlg.length === 0 && (shot.durationSec ?? 0) >= 12) {
+      issues.push({
+        kind: 'dialogue_position_fallback',
+        severity: 'warning',
+        message: `D1 提示：镜头 ${shot.code} 对白位于正文尾部（无锚点兜底放置，或对白本身即收尾拍），开口时序请人工确认。`,
+      });
+    }
   }
   const leak = detectUnexpandedAbstractEmotionInText(descBlock);
   if (leak) {
     issues.push({
       kind: 'abstract_emotion_leak',
+      severity: 'error',
       message: `P3 拦截：镜头 ${shot.code} H3 词正文含未展开抽象情绪词「${leak}」，禁止抽象情绪直达 H3 词。`,
     });
   }
@@ -1415,6 +1924,7 @@ export function validateH3PromptCompliance(
   if (buzz) {
     issues.push({
       kind: 'vague_equipment',
+      severity: 'error',
       message: `D4 拦截：镜头 ${shot.code} H3 词含空泛器材词「${buzz[0]}」。`,
     });
   }
@@ -1540,8 +2050,12 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
         : shot.performance;
       const hasCharacterAsset = assets.some((a) => a.type === 'character');
       const hasExplicitMouthRest = /嘴唇|闭合|lips at rest/i.test(shotBodyText);
-      const dialogueLine = shot.dialogue?.trim()
-        ? `对白与口型同步：角色自然开口说出「${shot.dialogue.trim()}」，情绪与面部肌肉同步（仅开口者发声，其余人物嘴唇自然闭合静止）。`
+      const seedanceDialogueTurns = parseDialogueTurns(shot.dialogue ?? '');
+      const seedanceDialogueFormatted = seedanceDialogueTurns
+        .map((t) => (t.speaker ? `${t.speaker}说「${t.text}」` : `「${t.text}」`))
+        .join('；');
+      const dialogueLine = seedanceDialogueFormatted
+        ? `对白与口型同步：${seedanceDialogueFormatted}，情绪与面部肌肉同步（仅开口者发声，其余人物嘴唇自然闭合静止）。`
         : hasCharacterAsset && !hasExplicitMouthRest
         ? '静息口型锁定：未开口角色嘴唇自然闭合静止。'
         : '';
@@ -1550,7 +2064,7 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
         shot.audioNotes?.trim()
           ? `关键音效层：${shot.audioNotes.trim()}`
           : '关键音效层：仅在物理接触完成瞬间触发对应写实音效',
-        shot.dialogue?.trim() ? `人声对白层：「${shot.dialogue.trim()}」清晰贴耳` : '',
+        seedanceDialogueFormatted ? `人声对白层：${seedanceDialogueFormatted}，清晰贴耳` : '',
         `非写实配乐锁定（D2）：${lockedMusicCue}`,
         `声音规范：${soul.aestheticDna.defaultAudioRule}`,
       ].filter(Boolean);
@@ -1661,18 +2175,38 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
           ? cachedEn.prompt.trim()
           : undefined;
 
-      // D1: Compiler always injects deterministic subject_definitions template, [Shot N], 6/3 structure & D2 music lock
+      // D1: Compiler always injects deterministic subject_definitions template, [Shot 1], 6/3 structure & D2 music lock
       const adaptedPrompt = compileMinimaxH3Prompt({
         project,
         episode,
         shot,
         cartridge: cartridge ?? project.pinnedCartridgeSnapshot,
         rawLlmH3Prompt: rawCached,
-        shotOrderOverride: shotOrder,
       });
 
       if (hasUntranslatedH3Chinese(adaptedPrompt)) {
         warnings.push('正文仍含中文分镜字段，重新拆镜或提交出片时将自动补全纯英文 H3 提示词。');
+      }
+      for (const issue of validateH3PromptCompliance(
+        project,
+        episode,
+        shot,
+        adaptedPrompt,
+        cartridge ?? project.pinnedCartridgeSnapshot
+      )) {
+        if (
+          issue.kind === 'subject_not_referenced_in_body' ||
+          issue.kind === 'subject_role_mismatch' ||
+          issue.kind === 'summary_missing_subjects' ||
+          issue.kind === 'orphan_paragraph_in_description' ||
+          issue.kind === 'speaker_id_missing' ||
+          issue.kind === 'empty_dialogue_tag' ||
+          issue.kind === 'dialogue_clumped' ||
+          issue.kind === 'description_word_count' ||
+          issue.kind === 'style_opening_missing'
+        ) {
+          warnings.push(issue.message);
+        }
       }
 
       return {
@@ -1921,10 +2455,14 @@ export function compileClipGroupPrompt(
 
   let cursor = 0;
   const timelineBlocks = groupShots.map((sh, idx) => {
-    const start = cursor;
-    const end = cursor + sh.durationSec;
-    cursor = end;
-    const dialoguePart = sh.dialogue?.trim() ? ` 对白：「${sh.dialogue.trim()}」` : '';
+    const start = Math.round(cursor);
+    cursor += sh.durationSec;
+    const end = Math.max(start + 1, Math.round(cursor));
+    const turns = parseDialogueTurns(sh.dialogue ?? '');
+    const dialogueStr = turns
+      .map((t) => (t.speaker ? `${t.speaker}说「${t.text}」` : `「${t.text}」`))
+      .join('；');
+    const dialoguePart = dialogueStr ? ` 对白：${dialogueStr}` : '';
     const audioPart = sh.audioNotes?.trim() ? ` 音效：${sh.audioNotes.trim()}` : '';
     const bodyCore = `${sh.composition}，${sh.subjectPlacement}。${sh.action}；${sh.performance}。${dialoguePart}${audioPart}`;
     if (mode === 'state_chain') {

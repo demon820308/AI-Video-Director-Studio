@@ -557,14 +557,17 @@ function buildJsonFormatDirective(responseSchema: Record<string, unknown>): stri
   const blueprint = JSON.stringify(describeSchemaNode(responseSchema), null, 2);
   return [
     '【严格输出格式要求】',
-    '你必须只输出一个合法的 JSON 对象（UTF-8 中文内容），不要输出任何解释文字或 Markdown 代码块围栏。',
+    '你必须只输出一个合法的 UTF-8 JSON 对象，字段语言严格遵循上方指令，不要输出任何解释文字或 Markdown 代码块围栏。',
     'JSON 字段结构必须严格匹配以下模板：',
     blueprint,
   ].join('\n');
 }
 
 export function extractJsonObject(rawText: string): Record<string, unknown> {
-  const withoutThink = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const withoutThink = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
   const unfenced = withoutThink
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
@@ -653,6 +656,8 @@ async function callOpenAIJsonOnce(params: {
   contents: string;
   images?: LlmImageInput[];
   useResponseFormat: boolean;
+  useMaxCompletionTokens?: boolean;
+  maxTokens: number;
   timeoutMs: number;
   responseSchema: Record<string, unknown>;
 }): Promise<
@@ -681,6 +686,11 @@ async function callOpenAIJsonOnce(params: {
       { role: 'system', content: params.systemInstruction },
       { role: 'user', content: userContent },
     ],
+    ...(params.maxTokens > 0
+      ? params.useMaxCompletionTokens
+        ? { max_completion_tokens: params.maxTokens }
+        : { max_tokens: params.maxTokens }
+      : {}),
   };
   if (params.useResponseFormat) {
     body.response_format = { type: 'json_object' };
@@ -716,9 +726,16 @@ async function callOpenAIJsonOnce(params: {
   }
 
   const json = (await resp.json()) as {
-    choices?: { message?: { content?: string | Array<{ type?: string; text?: string }> } }[];
+    choices?: {
+      finish_reason?: string;
+      message?: { content?: string | Array<{ type?: string; text?: string }> };
+    }[];
   };
-  const content = json.choices?.[0]?.message?.content;
+  const choice = json.choices?.[0];
+  if (choice?.finish_reason === 'length') {
+    throw new Error('OpenAI 模型输出因达到 max_tokens 上限被截断，无法完整解析 JSON。');
+  }
+  const content = choice?.message?.content;
   const text =
     typeof content === 'string'
       ? content
@@ -740,6 +757,7 @@ async function callOpenAIJsonWithRetry(params: {
   contents: string;
   images?: LlmImageInput[];
   responseSchema: Record<string, unknown>;
+  maxTokens: number;
   timeoutMs: number;
 }): Promise<Record<string, unknown>> {
   const baseUrl = validateSafePublicBaseUrl(
@@ -749,6 +767,7 @@ async function callOpenAIJsonWithRetry(params: {
   const fullSystem = `${params.systemInstruction}\n\n${buildJsonFormatDirective(params.responseSchema)}`;
 
   let useResponseFormat = true;
+  let useMaxCompletionTokens = false;
   let lastError: Error = new Error('OpenAI 模型调用失败');
 
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -761,12 +780,23 @@ async function callOpenAIJsonWithRetry(params: {
         contents: params.contents,
         images: params.images,
         useResponseFormat,
+        useMaxCompletionTokens,
+        maxTokens: params.maxTokens,
         timeoutMs: params.timeoutMs,
         responseSchema: params.responseSchema,
       });
 
       if (result.ok) {
         return result.data;
+      }
+
+      if (
+        result.status === 400 &&
+        !useMaxCompletionTokens &&
+        /max_tokens|max_completion_tokens/i.test(result.message)
+      ) {
+        useMaxCompletionTokens = true;
+        continue;
       }
 
       if (
@@ -907,6 +937,7 @@ async function callGeminiJsonWithRetry(params: {
   contents: string;
   images?: LlmImageInput[];
   responseSchema: Record<string, unknown>;
+  maxTokens: number;
   timeoutMs: number;
 }): Promise<Record<string, unknown>> {
   const ai = new GoogleGenAI({
@@ -940,6 +971,7 @@ async function callGeminiJsonWithRetry(params: {
           systemInstruction: params.systemInstruction,
           responseMimeType: 'application/json',
           responseSchema: params.responseSchema,
+          ...(params.maxTokens > 0 ? { maxOutputTokens: params.maxTokens } : {}),
         },
       });
       const rawText = typeof response.text === 'string' ? response.text : '';
@@ -1352,6 +1384,7 @@ export async function callStructuredLlmJson(params: {
         contents: params.contents,
         images,
         responseSchema: params.responseSchema,
+        maxTokens: stageOptions.maxTokens,
         timeoutMs: stageOptions.timeoutMs,
       });
     }
@@ -1375,6 +1408,7 @@ export async function callStructuredLlmJson(params: {
       contents: params.contents,
       images,
       responseSchema: params.responseSchema,
+      maxTokens: stageOptions.maxTokens,
       timeoutMs: stageOptions.timeoutMs,
     });
   };

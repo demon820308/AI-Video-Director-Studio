@@ -132,6 +132,35 @@ export function pickRegeneratedAssetCandidate(
   return [...withFile].reverse().find((c) => !knownFileNodeIdsBefore.has(c.nodeId));
 }
 
+function normalizeWorkspacePath(p: string): string {
+  return p.trim().replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Reuses an existing Canvas project bound to the same Studio project canvas directory,
+ * preferring non-empty projects and the most recently updated one.
+ */
+export function findReusableCanvasProject(
+  projects: CanvasProjectSummary[],
+  targetDir?: string
+): CanvasProjectSummary | undefined {
+  if (!targetDir?.trim()) return undefined;
+  const normTarget = normalizeWorkspacePath(targetDir);
+  const matches = projects.filter(
+    (p) => p.workspaceDir && normalizeWorkspacePath(p.workspaceDir) === normTarget
+  );
+  if (matches.length === 0) return undefined;
+  return [...matches].sort((a, b) => {
+    const aHasNodes = a.nodeCount > 0 ? 1 : 0;
+    const bHasNodes = b.nodeCount > 0 ? 1 : 0;
+    if (aHasNodes !== bHasNodes) return bHasNodes - aHasNodes;
+    return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+  })[0];
+}
+
+const syncInFlightByProjectId = new Map<string, Promise<CanvasSyncReport>>();
+const lastKnownBindingByProjectId = new Map<string, CanvasBinding>();
+
 export interface CanvasSyncReport {
   project: Project;
   canvasProjectId: string;
@@ -250,17 +279,45 @@ export const yoyoCanvasClient = {
       cartridge?: SkillCartridge | null;
     } = {}
   ): Promise<CanvasSyncReport> {
+    // Serialize concurrent syncs for the same Studio project so two callers never create duplicate Canvas projects.
+    const prevSync = syncInFlightByProjectId.get(project.id);
+    const run = (async (): Promise<CanvasSyncReport> => {
+      if (prevSync) {
+        await prevSync.catch(() => undefined);
+      }
+      return this._syncProjectToCanvasInner(project, workspaceDir, options);
+    })();
+    syncInFlightByProjectId.set(project.id, run);
+    try {
+      return await run;
+    } finally {
+      if (syncInFlightByProjectId.get(project.id) === run) {
+        syncInFlightByProjectId.delete(project.id);
+      }
+    }
+  },
+
+  async _syncProjectToCanvasInner(
+    project: Project,
+    workspaceDir: string | null,
+    options: {
+      overwriteModifiedPrompts?: boolean;
+      providerId?: string;
+      cartridge?: SkillCartridge | null;
+    } = {}
+  ): Promise<CanvasSyncReport> {
     await this.ensureRunning();
 
-    let binding: CanvasBinding = project.canvasBinding
+    const sourceBinding = project.canvasBinding ?? lastKnownBindingByProjectId.get(project.id);
+    let binding: CanvasBinding = sourceBinding
       ? {
-          canvasProjectId: project.canvasBinding.canvasProjectId,
-          canvasWorkspaceDir: project.canvasBinding.canvasWorkspaceDir,
-          assetNodeMap: { ...project.canvasBinding.assetNodeMap },
-          shotNodeMap: { ...project.canvasBinding.shotNodeMap },
-          lastSyncedPromptHash: { ...(project.canvasBinding.lastSyncedPromptHash ?? {}) },
-          lastSyncedAssetMediaKey: { ...(project.canvasBinding.lastSyncedAssetMediaKey ?? {}) },
-          lastSyncedAt: project.canvasBinding.lastSyncedAt,
+          canvasProjectId: sourceBinding.canvasProjectId,
+          canvasWorkspaceDir: sourceBinding.canvasWorkspaceDir,
+          assetNodeMap: { ...sourceBinding.assetNodeMap },
+          shotNodeMap: { ...sourceBinding.shotNodeMap },
+          lastSyncedPromptHash: { ...(sourceBinding.lastSyncedPromptHash ?? {}) },
+          lastSyncedAssetMediaKey: { ...(sourceBinding.lastSyncedAssetMediaKey ?? {}) },
+          lastSyncedAt: sourceBinding.lastSyncedAt,
         }
       : {
           canvasProjectId: '',
@@ -277,18 +334,32 @@ export const yoyoCanvasClient = {
       const targetDir = workspaceDir
         ? joinWinPath(workspaceDir, 'projects', project.id, 'canvas')
         : undefined;
-      const created = await this.action<{ id: string; workspaceDir: string }>('createProject', {
-        name: project.title,
-        ...(targetDir ? { workspaceDir: targetDir } : {}),
-      });
-      binding = {
-        canvasProjectId: created.id,
-        canvasWorkspaceDir: created.workspaceDir,
-        assetNodeMap: {},
-        shotNodeMap: {},
-        lastSyncedPromptHash: {},
-      };
-      existingGraph = await this.getProject(created.id);
+      const existingList = targetDir ? await this.listProjects().catch(() => []) : [];
+      const reusable = findReusableCanvasProject(existingList, targetDir);
+      if (reusable) {
+        binding = {
+          canvasProjectId: reusable.id,
+          canvasWorkspaceDir: reusable.workspaceDir,
+          assetNodeMap: {},
+          shotNodeMap: {},
+          lastSyncedPromptHash: {},
+        };
+        existingGraph = await this.getProject(reusable.id).catch(() => null);
+      }
+      if (!existingGraph?.project) {
+        const created = await this.action<{ id: string; workspaceDir: string }>('createProject', {
+          name: project.title,
+          ...(targetDir ? { workspaceDir: targetDir } : {}),
+        });
+        binding = {
+          canvasProjectId: created.id,
+          canvasWorkspaceDir: created.workspaceDir,
+          assetNodeMap: {},
+          shotNodeMap: {},
+          lastSyncedPromptHash: {},
+        };
+        existingGraph = await this.getProject(created.id);
+      }
     }
 
     const existingNodes = existingGraph?.nodes ?? [];
@@ -344,7 +415,20 @@ export const yoyoCanvasClient = {
         : normalizeCanvasRatio(project.aspectRatio);
 
       const mappedId = binding.assetNodeMap[asset.id];
-      const existing = mappedId ? nodeById.get(mappedId) : undefined;
+      let existing = mappedId ? nodeById.get(mappedId) : undefined;
+      if (!existing) {
+        const claimedIds = new Set(Object.values(binding.assetNodeMap));
+        const matched = Array.from(nodeById.values()).filter(
+          (n) =>
+            n.type === 'image' &&
+            !claimedIds.has(n.id) &&
+            matchesCanvasNodeCode(n.title, asset.code)
+        );
+        existing = [...matched].reverse().find((n) => Boolean(n.filePath)) ?? matched[0];
+        if (existing) {
+          binding.assetNodeMap[asset.id] = existing.id;
+        }
+      }
 
       if (existing) {
         const prevHash = nextHashes[existing.id];
@@ -484,16 +568,36 @@ export const yoyoCanvasClient = {
         }
         return `${refLabel}：提供道具外观与材质参考`;
       });
-      const desiredPrompt =
+      const promptWithRefs =
         adapted.providerId === 'minimax_h3' || refBindingLines.length === 0
           ? adapted.adaptedPrompt
           : `${adapted.adaptedPrompt}\n\n[参考图映射]\n${refBindingLines.join('\n')}`;
+      const desiredPrompt =
+        adapted.adaptedNegative?.trim() &&
+        adapted.providerId !== 'seedance_2_5' &&
+        adapted.providerId !== 'minimax_h3'
+          ? `${promptWithRefs}\n\n[NEGATIVE]\n${adapted.adaptedNegative.trim()}`
+          : promptWithRefs;
       const desiredHash = hashText(desiredPrompt);
       const ratio = normalizeCanvasRatio(project.aspectRatio);
-      const duration = Math.max(1, Math.min(30, Math.round(shot.durationSec || 5)));
+      const maxProviderDur = adapter.config.maxDurationSec || 30;
+      const duration = Math.max(1, Math.min(maxProviderDur, Math.round(shot.durationSec || 5)));
 
       const mappedId = binding.shotNodeMap[shot.id];
-      const existing = mappedId ? nodeById.get(mappedId) : undefined;
+      let existing = mappedId ? nodeById.get(mappedId) : undefined;
+      if (!existing) {
+        const claimedIds = new Set(Object.values(binding.shotNodeMap));
+        const matched = Array.from(nodeById.values()).filter(
+          (n) =>
+            n.type === 'video' &&
+            !claimedIds.has(n.id) &&
+            matchesCanvasNodeCode(n.title, shot.code)
+        );
+        existing = [...matched].reverse().find((n) => Boolean(n.filePath)) ?? matched[0];
+        if (existing) {
+          binding.shotNodeMap[shot.id] = existing.id;
+        }
+      }
 
       if (existing) {
         const prevHash = nextHashes[existing.id];
@@ -653,6 +757,7 @@ export const yoyoCanvasClient = {
       lastSyncedAssetMediaKey: nextAssetMediaKeys,
       lastSyncedAt: new Date().toISOString(),
     };
+    lastKnownBindingByProjectId.set(project.id, nextBinding);
 
     return {
       project: { ...project, canvasBinding: nextBinding },

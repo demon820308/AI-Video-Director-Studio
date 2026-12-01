@@ -1610,6 +1610,7 @@ export function buildShotsPromptContract(input: {
   visualConstitution?: unknown;
   stylePlaybook?: unknown;
   characterProfiles?: unknown[];
+  speakerMap?: { speaker: string; speakerId: string }[];
   routingSheet?: unknown;
   continuitySheet?: unknown;
   assets?: unknown[];
@@ -1643,6 +1644,7 @@ export function buildShotsPromptContract(input: {
     visualConstitution,
     stylePlaybook,
     characterProfiles,
+    speakerMap,
     routingSheet,
     continuitySheet,
     assets,
@@ -1709,6 +1711,9 @@ export function buildShotsPromptContract(input: {
     Array.isArray(characterProfiles) && characterProfiles.length > 0
       ? `人物档案（Want/Need/弧光/表演基线，表演须溯源）：${JSON.stringify(characterProfiles)}`
       : '',
+    speakerMap?.length
+      ? `【D1 说话人编号表（(Sx) 按全片首次开口顺序钉死，跨场跨镜不变，minimaxH3PromptEn 的说话人编号必须取自此表）】：${JSON.stringify(speakerMap)}`
+      : '',
     `路由单裁决与否决约束：${JSON.stringify(routingSheet ?? {})}`,
     `本集《场记单》连续性事实：${JSON.stringify(continuitySheet ?? [])}`,
     `可用定版资产（含 A2 visualFacts 视觉事实表、A4 stateVariants 合法状态集、A6 subParts；linkedAssetIds 务必使用准确 id）：${JSON.stringify(assets ?? [])}`,
@@ -1769,7 +1774,18 @@ export function buildShotsPromptContract(input: {
             audioNotes: { type: 'STRING' },
             linkedAssetIds: { type: 'ARRAY', items: { type: 'STRING' } },
             minimaxH3PromptEn: { type: 'STRING' },
-            assetStates: { type: 'OBJECT' },
+            assetStates: {
+              type: 'ARRAY',
+              description: 'A4 状态变体绑定列表（仅当镜头使用某资产的登记状态变体时填写）',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  assetId: { type: 'STRING' },
+                  stateName: { type: 'STRING' },
+                },
+                required: ['assetId', 'stateName'],
+              },
+            },
             stateLedgerRefs: { type: 'ARRAY', items: { type: 'STRING' } },
             blocking: {
               type: 'OBJECT',
@@ -1874,6 +1890,7 @@ export function prepareShotsGenerationContract(
     visualConstitution,
     stylePlaybook,
     characterProfiles,
+    speakerMap,
     routingSheet,
     continuitySheet,
     assets,
@@ -1903,6 +1920,7 @@ export function prepareShotsGenerationContract(
       visualConstitution,
       stylePlaybook,
       characterProfiles,
+      speakerMap: Array.isArray(speakerMap) ? speakerMap : undefined,
       routingSheet,
       continuitySheet,
       assets,

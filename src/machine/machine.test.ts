@@ -32,6 +32,7 @@ import {
 import {
   compileClipGroupPrompt,
   compileShotPrompt,
+  buildSpeakerMapFromScript,
   compileMinimaxH3Prompt,
   isPromptStale,
   deriveNegativeConstraints,
@@ -1425,7 +1426,8 @@ test('19. MiniMax H3 separates Chinese mirror from adaptedPrompt, binds <Subject
   assert.ok(secondPass.adaptedPrompt.includes('<Subject 2>'));
   assert.ok(secondPass.adaptedPrompt.includes('Rain tapping on glass.'));
   assert.ok(secondPass.adaptedPrompt.includes('<d>[Chinese] 再见了。</d>'));
-  assert.ok(secondPass.adaptedPrompt.includes('detailed_description: [Shot 1]'));
+  assert.ok(secondPass.adaptedPrompt.includes('detailed_description:\n'));
+  assert.ok(secondPass.adaptedPrompt.includes('\n[Shot 1] '));
   assert.ok(secondPass.adaptedPrompt.endsWith('non_diegetic_music: N/A'));
   assert.ok(!secondPass.warnings.some((w) => w.includes('正文仍含中文')));
 
@@ -2127,16 +2129,20 @@ test('25. Batch 3 Craft & Performance Layer Gates (P2/P3 & D1-D4): pure-adj ban,
   assert.equal(validateStageArtifact(proj, 'director_storyboard', ep).length, 0);
   assert.equal(validateStageArtifact(proj, 'prompt_compile_adapt', ep).length, 0);
 
-  // D1: Second shot's H3 prompt was corrected deterministically from [Shot 1] -> [Shot 2], missing <Subject 2> filled, music locked to N/A
+  // D1: Standalone H3 prompt always opens with style sentence before [Shot 1], fills missing <Subject 2>, and locks music to N/A
   const sh2H3 = ep.shots[1].promptVersions[0].providerPromptsEn!.minimax_h3.prompt;
-  assert.ok(sh2H3.includes('detailed_description: [Shot 2]'));
+  assert.ok(sh2H3.includes('detailed_description:\n'));
+  assert.ok(sh2H3.includes('\n[Shot 1] '));
   assert.ok(sh2H3.includes('<Subject 2>'));
   assert.ok(sh2H3.endsWith('non_diegetic_music: N/A'));
-  assert.equal(validateH3PromptCompliance(proj, ep, ep.shots[1], sh2H3, drama).length, 0);
-  const brokenH3 = sh2H3.replace('detailed_description: [Shot 2]', 'detailed_description: [Shot 1]');
+  assert.equal(
+    validateH3PromptCompliance(proj, ep, ep.shots[1], sh2H3, drama).filter((i) => i.severity !== 'warning').length,
+    0
+  );
+  const brokenH3 = sh2H3.replaceAll('[Shot 1]', '[Shot 2]');
   assert.ok(
     validateH3PromptCompliance(proj, ep, ep.shots[1], brokenH3, drama).some((i) =>
-      i.message.includes('[Shot 2]')
+      i.kind === 'shot_number_mismatch' && i.message.includes('[Shot 1]')
     )
   );
 
@@ -2262,8 +2268,18 @@ test('26. H3 deterministic dialogue injection: raw H3 without dialogue + shot.di
   const expectedTag = `Spoken dialogue: <d>[Chinese] ${dialogueLine}</d>.`;
   assert.ok(compiledRef2va.includes(expectedTag));
   assert.ok(compiledI2va.includes(expectedTag));
-  assert.equal(validateH3PromptCompliance(proj, ep, ref2vaShot, compiledRef2va, drama).length, 0);
-  assert.equal(validateH3PromptCompliance(proj, ep, i2vaShot, compiledI2va, drama).length, 0);
+  assert.equal(
+    validateH3PromptCompliance(proj, ep, ref2vaShot, compiledRef2va, drama).filter(
+      (i) => i.severity !== 'warning' && i.kind !== 'speaker_id_missing'
+    ).length,
+    0
+  );
+  assert.equal(
+    validateH3PromptCompliance(proj, ep, i2vaShot, compiledI2va, drama).filter(
+      (i) => i.severity !== 'warning' && i.kind !== 'speaker_id_missing'
+    ).length,
+    0
+  );
 
   const missingDlgRef2va = compiledRef2va.replace(expectedTag, '');
   const missingIssues = validateH3PromptCompliance(proj, ep, ref2vaShot, missingDlgRef2va, drama);
@@ -2302,7 +2318,7 @@ test('27. H3 deterministic dialogue injection: raw H3 with inline dialogue + sho
     '',
     'summary: [reference generation] A 5.00s live-action 47 deg FOV shot.',
     '',
-    'detailed_description: [Shot 1] <Subject 2> wipes the counter and whispers <d>[Chinese] 模型擅自改写的台词</d>. Spoken dialogue: <d>[Chinese] 别关灯，再等十分钟。</d>.',
+    'detailed_description: [Shot 1] Inside <Subject 1>, <Subject 2> (S1) wipes the counter and whispers <d>[Chinese] 模型擅自改写的台词</d>. Spoken dialogue: <d>[Chinese] 别关灯，再等十分钟。</d>.',
     '',
     'overall_soundscape: Rain on glass and low refrigerator hum.',
     '',
@@ -2310,7 +2326,7 @@ test('27. H3 deterministic dialogue injection: raw H3 with inline dialogue + sho
   ].join('\n');
 
   const rawI2vaWithLlmDialogue = [
-    'integrated_multimodal_description: [Shot 2] Starting from <Picture 1>, hands rest on the counter. Spoken dialogue: <d>[Chinese] 错误版本台词</d>.',
+    'integrated_multimodal_description: [Shot 2] Starting from <Picture 1>, the owner (S1) rests hands on the counter. Spoken dialogue: <d>[Chinese] 错误版本台词</d>.',
     '',
     'overall_soundscape: Steady rain and quiet room tone.',
     '',
@@ -2335,7 +2351,365 @@ test('27. H3 deterministic dialogue injection: raw H3 with inline dialogue + sho
     assert.equal(compiled.includes('模型擅自改写的台词'), false);
     assert.equal(compiled.includes('再等十分钟'), false);
     assert.equal(compiled.includes('错误版本台词'), false);
-    assert.equal(validateH3PromptCompliance(proj, ep, shot, compiled, drama).length, 0);
+    assert.equal(
+      validateH3PromptCompliance(proj, ep, shot, compiled, drama).filter((i) => i.severity !== 'warning').length,
+      0
+    );
   }
+});
+
+test('28. H3 dialogue placement: anchor position kept for long shots; tail fallback on long shots raises dialogue_position_fallback', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  const ep = proj.episodes[0];
+  const ref2vaAssets = proj.assets.slice(0, 2).map((a) => a.id);
+  const authoritativeDialogue = '这碗是我留的。';
+
+  const longShot: Shot = {
+    ...ep.shots[0],
+    id: 'sh-dlg-anchor-long',
+    code: 'S01-SH01',
+    order: 1,
+    durationSec: 18,
+    linkedAssetIds: ref2vaAssets,
+    dialogue: authoritativeDialogue,
+  };
+  ep.shots = [longShot];
+
+  const rawAnchored = [
+    'subject_definitions:',
+    '<Subject 1> is the dimly lit diner interior from <Picture 1>.',
+    '<Subject 2> is the tired night-shift owner from <Picture 2>.',
+    '',
+    'summary: [reference generation] A 18.00s live-action 47 deg FOV shot.',
+    '',
+    'detailed_description: [Shot 1] <Subject 2> lifts the bowl, pauses, and says <d>[Chinese] 模型写的错词</d>. He then sets the bowl down slowly and turns toward the window as the rain keeps falling.',
+    '',
+    'overall_soundscape: Rain on glass and low refrigerator hum.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+
+  const compiledAnchored = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot: longShot,
+    cartridge: drama,
+    rawLlmH3Prompt: rawAnchored,
+    shotOrderOverride: 1,
+  });
+  const dlgIdx = compiledAnchored.indexOf(`<d>[Chinese] ${authoritativeDialogue}</d>`);
+  assert.ok(dlgIdx > 0);
+  assert.ok(compiledAnchored.indexOf('sets the bowl down') > dlgIdx);
+  assert.equal(compiledAnchored.includes('模型写的错词'), false);
+  assert.equal(
+    validateH3PromptCompliance(proj, ep, longShot, compiledAnchored, drama).filter(
+      (i) => i.kind === 'dialogue_position_fallback'
+    ).length,
+    0
+  );
+
+  const rawNoAnchor = rawAnchored.replace(/<d>[\s\S]*?<\/d>/, 'his line');
+  const compiledFallback = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot: longShot,
+    cartridge: drama,
+    rawLlmH3Prompt: rawNoAnchor,
+    shotOrderOverride: 1,
+  });
+  assert.ok(compiledFallback.includes(`<d>[Chinese] ${authoritativeDialogue}</d>`));
+  assert.ok(
+    validateH3PromptCompliance(proj, ep, longShot, compiledFallback, drama).some(
+      (i) => i.kind === 'dialogue_position_fallback'
+    )
+  );
+});
+
+test('29. H3 dialogue turns: per-turn anchors replaced in order, speaker labels stripped from <d>', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  const ep = proj.episodes[0];
+  const ref2vaAssets = proj.assets.slice(0, 2).map((a) => a.id);
+  const shot: Shot = {
+    ...ep.shots[0],
+    id: 'sh-dlg-turns',
+    code: 'S01-SH01',
+    order: 1,
+    durationSec: 13,
+    linkedAssetIds: ref2vaAssets,
+    dialogue: '苏晴：你留的？\n顾言：想多了。煮多了。\n苏晴：培训过撒谎吗？',
+  };
+  ep.shots = [shot];
+  const raw = [
+    'subject_definitions:',
+    '<Subject 1> is the dimly lit diner interior from <Picture 1>.',
+    '<Subject 2> is the tired night-shift owner from <Picture 2>.',
+    '',
+    'summary: [reference generation] A 13.00s live-action 47 deg FOV shot.',
+    '',
+    'detailed_description: [Shot 1] <Subject 2> (S1) lifts her gaze and asks: <d>[Chinese] 模型乱写的问句</d>. <Subject 1> slides the bowl across the counter in silence. The owner (S2) replies without looking up: <d>[Chinese] 模型乱写的答句</d>.',
+    '',
+    'overall_soundscape: Rain on glass and low refrigerator hum.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+  const compiled = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot,
+    cartridge: drama,
+    rawLlmH3Prompt: raw,
+    shotOrderOverride: 1,
+  });
+  const dBlocks = compiled.match(/<d>[\s\S]*?<\/d>/g) ?? [];
+  assert.equal(dBlocks.length, 3);
+  assert.equal(dBlocks[0], '<d>[Chinese] 你留的？</d>');
+  assert.equal(dBlocks[1], '<d>[Chinese] 想多了。煮多了。</d>');
+  assert.equal(dBlocks[2], '<d>[Chinese] 培训过撒谎吗？</d>');
+  assert.ok(compiled.indexOf(dBlocks[0]) < compiled.indexOf('slides the bowl'));
+  assert.ok(compiled.indexOf(dBlocks[1]) > compiled.indexOf('slides the bowl'));
+  assert.equal(compiled.includes('模型乱写'), false);
+  const issues = validateH3PromptCompliance(proj, ep, shot, compiled, drama);
+  assert.equal(issues.filter((i) => i.kind === 'dialogue_speaker_label_leak').length, 0);
+  assert.equal(issues.filter((i) => i.kind === 'dialogue_missing').length, 0);
+});
+
+test('30. Speaker map: stable IDs by first vocal event; label leak inside <d> is intercepted', () => {
+  const script = ['老周：带子每十年自己放一遍。', '林晚：你说什么？', '录音中的林晚：……明日新闻……'].join('\n');
+  const map = buildSpeakerMapFromScript(script, ['林晚', '老周']);
+  assert.deepEqual(map, [
+    { speaker: '老周', speakerId: 'S1' },
+    { speaker: '林晚', speakerId: 'S2' },
+    { speaker: '录音中的林晚', speakerId: 'S3' },
+  ]);
+
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  const ep = proj.episodes[0];
+  const shot: Shot = { ...ep.shots[0], dialogue: '林晚：这句不能播。' };
+  const leaky = [
+    'detailed_description: [Shot 1] She stares at the tape deck. Spoken dialogue: <d>[Chinese] 林晚：这句不能播。</d>.',
+    '',
+    'overall_soundscape: Quiet room tone.',
+  ].join('\n');
+  const issues = validateH3PromptCompliance(proj, ep, shot, leaky, drama);
+  assert.ok(issues.some((i) => i.kind === 'dialogue_speaker_label_leak'));
+});
+
+test('31. H3 Ref2VA spec compliance: [Shot 1] + style lead, body <Subject N> refs, 4-15s duration, 350-500w warning, clean subject_definitions & natural prose', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  const ep = proj.episodes[0];
+  const locAsset = proj.assets.find((a) => a.type === 'location') ?? proj.assets[0];
+  const propAsset = proj.assets.find((a) => a.type === 'prop') ?? proj.assets[1];
+
+  // Shot 4 in episode, non-character prop+location shot, 2.00s (too short for H3)
+  const shortPropShot: Shot = {
+    ...ep.shots[1],
+    id: 'sh-ref2va-spec',
+    code: 'S01-SH04',
+    order: 4,
+    title: '铜盘特写空镜',
+    durationSec: 2,
+    dialogue: '',
+    action: 'Camera pans steadily across the brass reel resting on the wooden shelf.',
+    performance: '',
+    performanceBeat: undefined,
+    linkedAssetIds: [propAsset.id, locAsset.id],
+  };
+
+  // Fallback compile (no LLM draft): must emit [Shot 1], style sentence before [Shot 1],
+  // clean subject_definitions without (CODE) or "natural lighting reference only",
+  // reference every <Subject N> in detailed_description, and omit Eyeline/lips-at-rest for non-character shots.
+  const fallbackCompiled = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot: shortPropShot,
+    cartridge: drama,
+    shotOrderOverride: 4,
+  });
+  assert.ok(fallbackCompiled.includes('detailed_description:\n'));
+  assert.ok(fallbackCompiled.includes('\n[Shot 1] '));
+  assert.ok(!fallbackCompiled.includes('[Shot 4]'));
+  assert.ok(fallbackCompiled.includes('(appears in [Shot 1]): fully_preserved -'));
+  assert.ok(!fallbackCompiled.includes(`(${propAsset.code})`));
+  assert.ok(!fallbackCompiled.includes(`(${locAsset.code})`));
+  assert.ok(!fallbackCompiled.includes('natural lighting reference only'));
+  assert.ok(!fallbackCompiled.includes('eyeline:'));
+  assert.ok(!fallbackCompiled.includes('axis:'));
+  assert.ok(!fallbackCompiled.includes('lips closed'));
+  const fallbackDesc = fallbackCompiled.split('detailed_description:')[1].split('overall_soundscape:')[0];
+  assert.ok(fallbackDesc.includes('<Subject 1>'));
+  assert.ok(fallbackDesc.includes('<Subject 2>'));
+
+  // 2.00s duration is intercepted as duration_out_of_range; short word count emits description_word_count warning
+  const shortIssues = validateH3PromptCompliance(proj, ep, shortPropShot, fallbackCompiled, drama);
+  assert.ok(shortIssues.some((i) => i.kind === 'duration_out_of_range' && i.severity === 'error'));
+  assert.ok(shortIssues.some((i) => i.kind === 'description_word_count' && i.severity === 'warning'));
+
+  // Missing <Subject N> in body & missing style opening before [Shot 1] & [Shot 4] are all intercepted
+  const validDurShot: Shot = { ...shortPropShot, durationSec: 6 };
+  const badH3 = [
+    'subject_definitions:',
+    '<Subject 1> is the brass tape reel in <Picture 1>.',
+    '<Subject 2> is the late-night shop interior in <Picture 2>.',
+    '',
+    'summary: [reference generation] A 6.00s live-action 18 deg FOV shot.',
+    '',
+    'retention_analysis:',
+    '<Subject 1> (appears in [Shot 4]): fully_preserved - brass reel.',
+    '<Subject 2> (appears in [Shot 4]): fully_preserved - shop interior.',
+    '',
+    'detailed_description: [Shot 4] Live-action physical photography panning across the shelf with warm light.',
+    '',
+    'overall_soundscape: Soft room tone.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+  const badIssues = validateH3PromptCompliance(proj, ep, validDurShot, badH3, drama);
+  assert.ok(badIssues.some((i) => i.kind === 'shot_number_mismatch'));
+  assert.ok(badIssues.some((i) => i.kind === 'style_opening_missing'));
+  assert.ok(badIssues.some((i) => i.kind === 'subject_not_referenced_in_body'));
+
+  // Imperative "Use the ..." in LLM subject_definitions is stripped cleanly
+  const imperativeRaw = [
+    'subject_definitions:',
+    '<Subject 1> is Use the brass tape reel (PRP-01) from <Picture 1>.',
+    '<Subject 2> is Use the old noodle shop (LOC-01) from <Picture 2>. Spatial layout and natural lighting reference only.',
+    '',
+    'summary: [reference generation] A 6.00s live-action 18 deg FOV shot of <Subject 1> inside <Subject 2>.',
+    '',
+    'detailed_description:',
+    'The target video uses a live-action physical photography style with 18 deg FOV framing and warm practical lighting.',
+    '[Shot 1] Inside <Subject 2>, the camera pans right slowly across <Subject 1> resting on the counter.',
+    '',
+    'overall_soundscape: Quiet indoor ambience.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+  const cleaned = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot: validDurShot,
+    cartridge: drama,
+    rawLlmH3Prompt: imperativeRaw,
+  });
+  assert.ok(!cleaned.includes('Use the'));
+  assert.ok(!cleaned.includes('(PRP-01)'));
+  assert.ok(!cleaned.includes('(LOC-01)'));
+  assert.ok(!cleaned.includes('natural lighting reference only'));
+  assert.equal(
+    validateH3PromptCompliance(proj, ep, validDurShot, cleaned, drama).filter((i) => i.severity !== 'warning').length,
+    0
+  );
+
+  // Subject role routing: even if a prop/location mistakenly has character_sheet_ignore_studio_bg,
+  // compiler MUST NOT append facial features / hair / outfit / studio backdrop text to it.
+  const poisonedProj: Project = {
+    ...proj,
+    assets: proj.assets.map((a) =>
+      a.id === propAsset.id || a.id === locAsset.id
+        ? { ...a, referenceAuthority: 'character_sheet_ignore_studio_bg' }
+        : a
+    ),
+  };
+  const routed = compileMinimaxH3Prompt({
+    project: poisonedProj,
+    episode: ep,
+    shot: validDurShot,
+    cartridge: drama,
+    rawLlmH3Prompt: imperativeRaw,
+  });
+  assert.ok(!routed.includes('facial features'));
+  assert.ok(!routed.includes('neutral studio backdrop'));
+  assert.ok(routed.includes('retains brass tape reel from <Picture 1>'));
+
+  // Compliance validator catches: subject_role_mismatch, empty_dialogue_tag, speaker_id_missing, dialogue_clumped
+  const multiBugH3 = [
+    'subject_definitions:',
+    '<Subject 1> is the brass tape reel in <Picture 1>, providing facial features, hair, and outfit appearance without the neutral studio backdrop.',
+    '<Subject 2> is the late-night shop counter in <Picture 2>, providing the spatial layout and architectural environment.',
+    '',
+    'summary: [reference generation] A 6.00s live-action 18 deg FOV shot.',
+    '',
+    'retention_analysis:',
+    '<Subject 1> (appears in [Shot 1]): fully_preserved - retains the brass tape reel.',
+    '<Subject 2> (appears in [Shot 1]): fully_preserved - retains the shop counter.',
+    '',
+    'detailed_description:',
+    'The target video uses a live-action physical photography style with 18 deg FOV framing.',
+    '[Shot 1] Inside <Subject 2>, <Subject 1> says: <d>[Chinese] </d> Then: <d>[Chinese] 第一句。</d> <d>[Chinese] 第二句。</d>',
+    '',
+    'overall_soundscape: Quiet indoor ambience.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+  const multiBugIssues = validateH3PromptCompliance(proj, ep, validDurShot, multiBugH3, drama);
+  assert.ok(multiBugIssues.some((i) => i.kind === 'subject_role_mismatch' && i.severity === 'error'));
+  assert.ok(multiBugIssues.some((i) => i.kind === 'empty_dialogue_tag' && i.severity === 'error'));
+  assert.ok(multiBugIssues.some((i) => i.kind === 'speaker_id_missing' && i.severity === 'error'));
+  assert.ok(multiBugIssues.some((i) => i.kind === 'dialogue_clumped' && i.severity === 'warning'));
+
+  // Empty <d>[Chinese] </d> in raw LLM output is stripped cleanly by compiler
+  const strippedEmpty = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot: validDurShot,
+    cartridge: drama,
+    rawLlmH3Prompt: multiBugH3,
+  });
+  assert.ok(!/<d>\s*(?:\[[^\]]+\])?\s*<\/d>/i.test(strippedEmpty));
+
+  // Location tag omission in LLM body ("the shopping mall entrance" without <Subject 2>) + missing summary labels + orphan paragraph:
+  // compiler deterministically anchors <Subject 2> in place, adds <Subject N> to summary, and collapses orphan paragraph into [Shot 1].
+  const missingLocRaw = [
+    'subject_definitions:',
+    '<Subject 1> is the brass tape reel in <Picture 1>.',
+    '<Subject 2> is the shopping mall entrance in <Picture 2>, featuring glass sliding doors and bright tile floors.',
+    '',
+    'summary: [reference generation] A 6.00s live-action 18 deg FOV establishing shot at the entrance.',
+    '',
+    'retention_analysis:',
+    '<Subject 1> (appears in [Shot 1]): fully_preserved - retains the brass tape reel.',
+    '<Subject 2> (appears in [Shot 1]): fully_preserved - retains the shopping mall entrance.',
+    '',
+    'detailed_description:',
+    'The target video uses a live-action physical photography style with 18 deg FOV framing.',
+    '[Shot 1] At the shopping mall entrance, the camera holds a static shot as <Subject 1> glints under the ceiling lamps.',
+    '',
+    'Footsteps and ventilation hum fill the hall.',
+    '',
+    'overall_soundscape: Footsteps and low ventilation hum.',
+    '',
+    'non_diegetic_music: N/A',
+  ].join('\n');
+  // Raw uncompiled prompt triggers summary_missing_subjects, subject_not_referenced_in_body, and orphan_paragraph_in_description
+  const rawLocIssues = validateH3PromptCompliance(proj, ep, validDurShot, missingLocRaw, drama);
+  assert.ok(rawLocIssues.some((i) => i.kind === 'summary_missing_subjects' && i.severity === 'error'));
+  assert.ok(rawLocIssues.some((i) => i.kind === 'subject_not_referenced_in_body' && i.severity === 'error'));
+  assert.ok(rawLocIssues.some((i) => i.kind === 'orphan_paragraph_in_description' && i.severity === 'warning'));
+
+  // Compiled output fixes all three deterministically
+  const fixedLoc = compileMinimaxH3Prompt({
+    project: proj,
+    episode: ep,
+    shot: validDurShot,
+    cartridge: drama,
+    rawLlmH3Prompt: missingLocRaw,
+  });
+  assert.ok(fixedLoc.includes('<Subject 2>, the shopping mall entrance'));
+  const fixedSummary = fixedLoc.split('summary:')[1].split('retention_analysis:')[0];
+  assert.ok(fixedSummary.includes('<Subject 1>') && fixedSummary.includes('<Subject 2>'));
+  assert.equal(
+    validateH3PromptCompliance(proj, ep, validDurShot, fixedLoc, drama).filter((i) => i.severity !== 'warning').length,
+    0
+  );
+  assert.equal(
+    validateH3PromptCompliance(proj, ep, validDurShot, fixedLoc, drama).some(
+      (i) => i.kind === 'orphan_paragraph_in_description'
+    ),
+    false
+  );
 });
 

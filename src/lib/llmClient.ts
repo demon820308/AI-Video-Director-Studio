@@ -555,7 +555,7 @@ export function buildJsonFormatDirective(schema: Record<string, unknown>): strin
   const blueprint = JSON.stringify(describeSchemaNode(schema), null, 2);
   return [
     '【严格输出格式要求】',
-    '你必须只输出一个合法的 JSON 对象（UTF-8 中文内容），不要输出任何解释文字或 Markdown 代码块围栏。',
+    '你必须只输出一个合法的 UTF-8 JSON 对象，字段语言严格遵循上方指令，不要输出任何解释文字或 Markdown 代码块围栏。',
     'JSON 字段名与嵌套结构必须严格匹配以下模板（不要改名或省略必填字段）：',
     blueprint,
   ].join('\n');

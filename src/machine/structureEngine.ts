@@ -216,26 +216,42 @@ const EXPOSITION_MARKER_REGEX =
  * S1: Resolves the authoritative faithful script strictly from `project.story.literaryScript`.
  * Multi-episode scripts split by `## 第 N 集` / `## EP-0N` headings select the active episode block.
  */
+const CN_NUM_MAP: Record<string, number> = {
+  一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+};
+
+function parseEpisodeHeadingNum(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) return String(Number(trimmed));
+  if (CN_NUM_MAP[trimmed]) return String(CN_NUM_MAP[trimmed]);
+  if (trimmed.startsWith('十')) {
+    const rest = trimmed.slice(1);
+    return String(10 + (CN_NUM_MAP[rest] ?? 0));
+  }
+  return undefined;
+}
+
 export function resolveEpisodeLiterarySource(project: Project, episode?: Episode): string {
   const full = project.story?.literaryScript?.trim() ?? '';
   if (!full) return '';
   if (!episode) return full;
 
-  const epHeadingRegex = /^#{1,4}\s*(?:第\s*(\d+)\s*集|EP-?0?(\d+))[^\n]*$/gim;
+  const epHeadingRegex = /^#{0,4}\s*(?:第\s*([0-9一二三四五六七八九十]+)\s*集|EP-?0?(\d+))[^\n]*$/gim;
   const matches = Array.from(full.matchAll(epHeadingRegex));
   if (matches.length === 0) return full;
 
   const targetNum = String(episode.order || Number(episode.id.replace(/\D/g, '')) || 1);
   for (let i = 0; i < matches.length; i += 1) {
     const m = matches[i];
-    const epNum = m[1] || m[2];
+    const epNum = parseEpisodeHeadingNum(m[1]) || (m[2] ? String(Number(m[2])) : undefined);
     if (epNum === targetNum) {
       const start = m.index ?? 0;
       const end = i + 1 < matches.length ? matches[i + 1].index ?? full.length : full.length;
       return full.slice(start, end).trim();
     }
   }
-  return full;
+  return episode.inputScript?.trim() || full;
 }
 
 /**
@@ -1243,11 +1259,14 @@ function extractContentTokens(text: string): string[] {
     if (chunk.length <= 4) {
       if (!DIALOGUE_STOPWORDS.has(chunk)) tokens.push(chunk);
     } else {
-      // Extract sliding 2-char and 3-char Chinese stems for robust phrase matching
       if (/^[\u4e00-\u9fa5]+$/.test(chunk)) {
-        for (let i = 0; i <= chunk.length - 2; i += 1) {
+        for (let i = 0; i <= chunk.length - 2; i += 2) {
           const bi = chunk.slice(i, i + 2);
           if (!DIALOGUE_STOPWORDS.has(bi)) tokens.push(bi);
+        }
+        if (chunk.length % 2 === 1) {
+          const tail = chunk.slice(-2);
+          if (!DIALOGUE_STOPWORDS.has(tail)) tokens.push(tail);
         }
       } else {
         tokens.push(chunk);
@@ -1362,17 +1381,11 @@ export function findShotExpositionOverlap(
   dialogue: string,
   action: string,
   audioNotes?: string,
-  sceneScriptSegment?: string
+  _sceneScriptSegment?: string
 ): string[] {
   const cleanDialogue = dialogue.trim();
   if (!cleanDialogue) return [];
-  const avEvidence = [
-    action,
-    audioNotes,
-    sceneScriptSegment?.replace(/[「“『][^」”』]{3,}[」”』]/g, ' '),
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const avEvidence = [action, audioNotes].filter(Boolean).join(' ');
   return findSpokenOverlapWithEvidence(cleanDialogue, avEvidence);
 }
 

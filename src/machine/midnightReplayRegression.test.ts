@@ -476,7 +476,7 @@ function buildMidnightReplayBaseline(): {
         '<Subject 2> is Lin Wan, a 32-year-old woman in a dark heather-grey knit sweater and copper hairpin (CHR-01) from <Picture 2>. Extract only facial features, hair, and full outfit from this multi-view turnaround sheet; ignore the neutral grey studio backdrop and panel layout.',
         '<Subject 3> is the analog physical audio mixer with walnut trim and 2800K amber VU meters (PRP-03) from <Picture 3>.',
       ],
-      enNarrative: 'Live-action physical photography in 63 deg FOV wide framing. <Subject 2> sits at <Subject 3> inside <Subject 1>, touches the copper hairpin briefly with fingertips, then pushes fader two upward with steady shoulders, eyes resting on the amber VU needle before exhaling to speak: <d>[Chinese] (S1) 各位听众晚上好，这里是……</d> Under 2800K warm lamp and 5600K cool rain light.',
+      enNarrative: 'Live-action physical photography in 63 deg FOV wide framing. <Subject 2> (S1) sits at <Subject 3> inside <Subject 1>, touches the copper hairpin briefly with fingertips, then pushes fader two upward with steady shoulders, eyes resting on the amber VU needle before exhaling to speak: <d>[Chinese] 各位听众晚上好，这里是……</d> Under 2800K warm lamp and 5600K cool rain light.',
       enSound: 'Rain drumming softly on frame-left window and steady analog console hum.',
     },
     {
@@ -554,7 +554,7 @@ function buildMidnightReplayBaseline(): {
         '<Subject 2> is the red phone handset pressed against ear (PRP-01) from <Picture 2>.',
         '<Subject 3> is the radio booth background window with rain (LOC-01) from <Picture 3>. Spatial layout and natural lighting reference only.',
       ],
-      enNarrative: 'Live-action 29 deg FOV MCU push-in. <Subject 1> freezes with fingers gripping <Subject 2> firmly against her left ear and right fingertips resting still at her copper hairpin, lips closed, holding gaze unblinking toward frame left as breath halts half a beat.',
+      enNarrative: 'Live-action 29 deg FOV MCU push-in inside <Subject 3>. <Subject 1> freezes with fingers gripping <Subject 2> firmly against her left ear and right fingertips resting still at her copper hairpin, lips closed, holding gaze unblinking toward frame left as breath halts half a beat.',
       enSound: 'Tinny bandpass-filtered voice from the phone earpiece matching her earlier radio opening.',
       states: { 'prp-phone': '摘机贴耳通话' },
     },
@@ -638,7 +638,7 @@ function buildMidnightReplayBaseline(): {
         '<Subject 3> is Old Zhou, a 58-year-old male technician with grey buzzcut in a faded dark blue work jacket (CHR-02) from <Picture 3>. Extract only facial features, hair, and full outfit from this multi-view turnaround sheet; ignore the neutral grey studio backdrop and panel layout.',
         '<Subject 4> is the large open-reel delay tape rack (PRP-02) from <Picture 4>.',
       ],
-      enNarrative: 'Live-action 63 deg FOV wide static framing inside <Subject 1>. <Subject 2> halts inside the open door holding the frame with left palm, chest rising to inhale before asking <Subject 3>: <d>[Chinese] (S1) 老周，谁在偷接备播轨？</d> <Subject 3> stays turned toward <Subject 4>, thumb fidgeting lightly on his left cuff button while keeping gaze fixed down on the rack meters.',
+      enNarrative: 'Live-action 63 deg FOV wide static framing inside <Subject 1>. <Subject 2> (S1) halts inside the open door holding the frame with left palm, chest rising to inhale before asking <Subject 3>: <d>[Chinese] 老周，谁在偷接备播轨？</d> <Subject 3> stays turned toward <Subject 4>, thumb fidgeting lightly on his left cuff button while keeping gaze fixed down on the rack meters.',
       enSound: 'Heavy acoustic door thud and steady control-room ventilation hiss.',
     },
     {
@@ -689,7 +689,7 @@ function buildMidnightReplayBaseline(): {
         '<Subject 1> is the large 10-minute delay tape transport assembly labeled "10MIN DELAY" (PRP-02) from <Picture 1>.',
         '<Subject 2> is the control room machine rack (LOC-02) from <Picture 2>. Spatial layout and natural lighting reference only.',
       ],
-      enNarrative: 'Live-action 18 deg FOV close-up static shot in <Subject 2>. Two polished aluminum reels of <Subject 1> labeled "10MIN DELAY" feed tape across three aluminum guide rollers as control-room monitor speakers replay her broadcast opening line from ten minutes earlier: <d>[Chinese] (S2) 各位听众晚上好，这里是……</d>',
+      enNarrative: 'Live-action 18 deg FOV close-up static shot in <Subject 2>. Two polished aluminum reels of <Subject 1> labeled "10MIN DELAY" feed tape across three aluminum guide rollers as control-room monitor speakers (S2) replay her broadcast opening line from ten minutes earlier: <d>[Chinese] 各位听众晚上好，这里是……</d>',
       enSound: 'Monitor speaker replaying earlier SC-01 radio voice softly over reel friction.',
       states: { 'prp-tape': '十分钟延迟运转' },
     },
@@ -1083,13 +1083,16 @@ test('Midnight Replay Reference Regression: Full W1-W5/P1 -> A1-A6 -> S1-S5 -> D
   assert.deepEqual(validateStageArtifact(project, 'prompt_compile_adapt', episode), []);
   assert.equal(runGovernanceQA(project, cartridge).filter((q) => q.severity === 'critical').length, 0);
 
-  // Check D1 isomorphism & monotonic [Shot 1]..[Shot 16] across ALL 16 shots
-  episode.shots.forEach((sh, idx) => {
+  // Check D1 isomorphism & standalone [Shot 1] + style lead across ALL 16 shots
+  episode.shots.forEach((sh) => {
     const pv = getActivePromptVersion(sh);
     assert.ok(pv);
     const h3 = pv!.providerPromptsEn?.minimax_h3?.prompt ?? '';
-    assert.equal(validateH3PromptCompliance(project, episode, sh, h3, cartridge).length, 0);
-    assert.ok(h3.includes(`[Shot ${idx + 1}]`), `Shot ${sh.code} missing [Shot ${idx + 1}]`);
+    assert.equal(
+      validateH3PromptCompliance(project, episode, sh, h3, cartridge).filter((i) => i.severity !== 'warning').length,
+      0
+    );
+    assert.ok(h3.includes('[Shot 1]'), `Shot ${sh.code} missing [Shot 1]`);
     assert.ok(h3.endsWith('non_diegetic_music: N/A'));
     assert.equal(hasUntranslatedH3Chinese(h3), false);
     assert.equal(detectClicheImageryHits(project, sh, cartridge).length, 0);
@@ -1156,13 +1159,13 @@ test('Midnight Replay Reference Regression: Full W1-W5/P1 -> A1-A6 -> S1-S5 -> D
     )
   );
 
-  // D1: Wrong [Shot N] on Shot 7 or broken heading count MUST block prompt_compile_adapt
+  // D1: Wrong [Shot N] (e.g. [Shot 7] instead of standalone [Shot 1]) MUST block prompt_compile_adapt
   const driftedH3Ep: Episode = {
     ...episode,
     shots: episode.shots.map((sh, i) => {
       if (i !== 6) return sh;
       const pv = getActivePromptVersion(sh)!;
-      const broken = pv.providerPromptsEn!.minimax_h3.prompt.replaceAll('[Shot 7]', '[Shot 1]');
+      const broken = pv.providerPromptsEn!.minimax_h3.prompt.replaceAll('[Shot 1]', '[Shot 7]');
       return {
         ...sh,
         promptVersions: [
@@ -1176,7 +1179,7 @@ test('Midnight Replay Reference Regression: Full W1-W5/P1 -> A1-A6 -> S1-S5 -> D
   };
   assert.ok(
     validateStageArtifact({ ...project, episodes: [driftedH3Ep] }, 'prompt_compile_adapt', driftedH3Ep).some(
-      (e) => e.message.includes('[Shot 7]')
+      (e) => e.message.includes('[Shot 1]')
     )
   );
 

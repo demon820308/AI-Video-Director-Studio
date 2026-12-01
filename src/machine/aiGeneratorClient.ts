@@ -57,6 +57,7 @@ import {
   SHOT_SCALE_TO_FOV,
   VAGUE_CAMERA_BUZZWORD_REGEX,
   compileMinimaxH3Prompt,
+  buildSpeakerMapFromScript,
   compileShotPrompt,
   detectClicheImageryHits,
   formatPerformanceFromBeat,
@@ -108,23 +109,74 @@ const VALID_EYELINES = new Set<EyelineDirection>([
 const VALID_ASSET_TYPES = new Set<AssetType>(['character', 'wardrobe', 'location', 'prop']);
 
 function sanitizeScale(val: unknown): ShotScale {
-  return VALID_SCALES.has(val as ShotScale) ? (val as ShotScale) : 'MS';
+  const s = String(val ?? '').trim().toUpperCase();
+  if (VALID_SCALES.has(s as ShotScale)) return s as ShotScale;
+  const prefix = s.match(/^(ECU|CU|MCU|MS|MLS|LS|ELS)\b/);
+  if (prefix && VALID_SCALES.has(prefix[1] as ShotScale)) return prefix[1] as ShotScale;
+  return 'MS';
 }
 
 function sanitizeMovement(val: unknown): CameraMovement {
-  return VALID_MOVEMENTS.has(val as CameraMovement) ? (val as CameraMovement) : '固定机位';
+  const s = String(val ?? '').trim();
+  if (VALID_MOVEMENTS.has(s as CameraMovement)) return s as CameraMovement;
+  const lower = s.toLowerCase();
+  if (/推|push|dolly\s*in/.test(lower)) return '缓慢推轨';
+  if (/拉|pull|dolly\s*out/.test(lower)) return '缓慢拉轨';
+  if (/纵摇|俯仰|tilt/.test(lower)) return '纵摇';
+  if (/摇|pan/.test(lower)) return '横摇';
+  if (/侧移|横移|truck|crab/.test(lower)) return '侧移跟拍';
+  if (/手持|晃|跟|handheld|follow|track/.test(lower)) return '手持跟拍';
+  if (/升降|俯拍|crane|boom|pedestal/.test(lower)) return '升降俯拍';
+  return '固定机位';
 }
 
 function sanitizeAxis(val: unknown): AxisSide {
-  return VALID_AXES.has(val as AxisSide) ? (val as AxisSide) : 'A侧（标准轴线内）';
+  const s = String(val ?? '').trim().replace(/\(/g, '（').replace(/\)/g, '）');
+  if (VALID_AXES.has(s as AxisSide)) return s as AxisSide;
+  if (/b侧|跨轴|反转/i.test(s)) return 'B侧（跨轴反转）';
+  return 'A侧（标准轴线内）';
 }
 
 function sanitizeEyeline(val: unknown): EyelineDirection {
-  return VALID_EYELINES.has(val as EyelineDirection) ? (val as EyelineDirection) : '向画面左侧';
+  const s = String(val ?? '').trim();
+  return VALID_EYELINES.has(s as EyelineDirection) ? (s as EyelineDirection) : '向画面左侧';
 }
 
 function sanitizeAssetType(val: unknown): AssetType {
   return VALID_ASSET_TYPES.has(val as AssetType) ? (val as AssetType) : 'prop';
+}
+
+function normalizeAssetMatchName(name: string): string {
+  return name.replace(/[（(][^）)]*[）)]/g, '').trim().toLowerCase();
+}
+
+function resolveAssetRefToId(
+  rawRef: unknown,
+  projectAssets: Asset[],
+  validAssetIds?: Set<string>
+): string | undefined {
+  const ref = String(rawRef ?? '').trim();
+  if (!ref) return undefined;
+  if (validAssetIds?.has(ref)) return ref;
+  const byId = projectAssets.find((a) => a.id === ref);
+  if (byId) return byId.id;
+  const lower = ref.toLowerCase();
+  const byCode = projectAssets.find((a) => a.code?.trim().toLowerCase() === lower);
+  if (byCode) return byCode.id;
+  const normRef = normalizeAssetMatchName(ref);
+  if (normRef) {
+    const byName = projectAssets.find(
+      (a) => a.name.trim().toLowerCase() === lower || normalizeAssetMatchName(a.name) === normRef
+    );
+    if (byName) return byName.id;
+  }
+  const codeMatch = ref.match(/\b([A-Z]{2,5}-\d{1,3})\b/i);
+  if (codeMatch) {
+    const codeLower = codeMatch[1].toLowerCase();
+    const byToken = projectAssets.find((a) => a.code?.trim().toLowerCase() === codeLower);
+    if (byToken) return byToken.id;
+  }
+  return undefined;
 }
 
 function getClientApiAuthHeaders(): Record<string, string> {
@@ -271,6 +323,7 @@ export async function requestAIPrepProposal(params: {
             routing: cartridge.routing,
             schemaFields: cartridge.schema.fields.filter((f) => f.level === 'project'),
             budget: cartridge.budget,
+            ...(cartridge.assetGranularity ? { assetGranularity: cartridge.assetGranularity } : {}),
             soul: {
               directorPrompt: soul.directorPrompts.prep,
               expertsBrief: buildCartridgeStageExpertsBrief(cartridge, 'prep'),
@@ -482,9 +535,12 @@ export function normalizePrepAssetsDraft(rawAssets: unknown[]): AIPrepAssetDraft
           : assetType === 'location'
           ? 'LOC'
           : 'PRP';
+      const rawAuthority = String(rec.referenceAuthority || '').trim();
       const referenceAuthority = isCharacterTurnaroundAssetType(assetType)
         ? 'character_sheet_ignore_studio_bg'
-        : String(rec.referenceAuthority || '').trim();
+        : rawAuthority === 'character_sheet_ignore_studio_bg'
+          ? ''
+          : rawAuthority;
       const rawSummary = String(
         rec.summary || rec.description || rec.visualAnchor || rec.appearance || ''
       ).trim();
@@ -1026,13 +1082,13 @@ export function normalizeAISceneBreakdownProposal(params: {
       'action',
     ]);
 
-    // A5 zero-unbound fallback: resolve by valid ID, name match, or single available location asset
-    let resolvedLocId = validAssetIds.has(rawLocId) ? rawLocId : '';
+    // A5 zero-unbound fallback: resolve by valid ID/code/name, name match, or single available location asset
+    let resolvedLocId = resolveAssetRefToId(rawLocId, locationAssets, validAssetIds) ?? '';
     if (!resolvedLocId && locationAssets.length > 0) {
       const byName = locationAssets.find(
         (loc) =>
           titleText.includes(loc.name) ||
-          loc.name.includes(titleText) ||
+          (titleText.length >= 2 && loc.name.includes(titleText)) ||
           rawScriptText.includes(loc.name)
       );
       resolvedLocId = byName?.id ?? (locationAssets.length === 1 ? locationAssets[0].id : '');
@@ -1056,8 +1112,7 @@ export function normalizeAISceneBreakdownProposal(params: {
     const lightingNote =
       pickSceneText(r, ['lightingNote', 'lighting_note', 'lighting']) || defaultLightingDirection;
 
-    // S5 Exposition Veto enforcement during scene breakdown normalization:
-    // Strip any spoken dialogue quote that restates audiovisual facts already present in the scene.
+    // S5 Exposition Veto (QA warning only): collect redundant-dialogue advisories without deleting user/script lines.
     const pruned = pruneExpositionDialogueInSceneSegment(
       sceneId,
       rawScriptText,
@@ -1068,9 +1123,13 @@ export function normalizeAISceneBreakdownProposal(params: {
     }
 
     const refRaw = r.referencedAssetIds ?? r.referenced_asset_ids ?? r.assetIds ?? r.asset_ids;
-    const refIds = Array.isArray(refRaw)
-      ? refRaw.map(String).filter((id) => validAssetIds.has(id))
-      : [];
+    const refIds: string[] = [];
+    if (Array.isArray(refRaw)) {
+      for (const item of refRaw) {
+        const resolved = resolveAssetRefToId(item, projectAssets, validAssetIds);
+        if (resolved && !refIds.includes(resolved)) refIds.push(resolved);
+      }
+    }
     if (resolvedLocId && !refIds.includes(resolvedLocId)) {
       refIds.unshift(resolvedLocId);
     }
@@ -1084,7 +1143,7 @@ export function normalizeAISceneBreakdownProposal(params: {
     ]);
     const intExt: '内景' | '外景' | '内外景' = intExtRaw.includes('内外')
       ? '内外景'
-      : intExtRaw === '外' || intExtRaw.includes('外景')
+      : /外|室外|户外|\bext/i.test(intExtRaw)
       ? '外景'
       : '内景';
 
@@ -1107,7 +1166,7 @@ export function normalizeAISceneBreakdownProposal(params: {
         'purpose',
       ]),
       spatialLayout,
-      scriptSegment: pruned.cleanedScriptSegment,
+      scriptSegment: rawScriptText,
       referencedAssetIds: refIds,
       ...(Number.isFinite(rawAllocatedSec) && rawAllocatedSec > 0
         ? { allocatedDurationSec: Math.round(rawAllocatedSec) }
@@ -1159,7 +1218,13 @@ export function normalizeAISceneBreakdownProposal(params: {
     summary: String(raw.summary || `已从 ${episodeId} 编剧定版稿拆解出物理场次提案，请确认后落盘。`),
     model: modelLabel,
     createdAt: createdAt || new Date().toISOString(),
-    recommendedCastAssetIds: rawCast.map(String).filter((id) => validAssetIds.has(id)),
+    recommendedCastAssetIds: Array.from(
+      new Set(
+        rawCast
+          .map((item) => resolveAssetRefToId(item, projectAssets, validAssetIds))
+          .filter((id): id is string => Boolean(id))
+      )
+    ),
     episodeExtensionsDraft: rawExt
       .map((item) => ({
         key: String((item as Record<string, unknown>).key || '').trim(),
@@ -1330,10 +1395,17 @@ export function normalizeAIShotDrafts(params: {
       const rawDur = Number(r.durationSec);
       const durationSec = Number.isFinite(rawDur) ? Math.min(12, Math.max(2, Math.round(rawDur))) : 5;
       const axisSide = sanitizeAxis(r.axisSide);
-      const linked = Array.isArray(r.linkedAssetIds)
-        ? r.linkedAssetIds.map(String).filter((id) => validAssetIds.has(id))
-        : [];
-      if (linked.length === 0 && scene.locationAssetId && validAssetIds.has(scene.locationAssetId)) {
+      const rawLinked = r.linkedAssetIds ?? r.linked_asset_ids;
+      const linked: string[] = [];
+      if (Array.isArray(rawLinked)) {
+        for (const item of rawLinked) {
+          const resolved = resolveAssetRefToId(item, project.assets ?? [], validAssetIds);
+          if (resolved && !linked.includes(resolved)) {
+            linked.push(resolved);
+          }
+        }
+      }
+      if (scene.locationAssetId && validAssetIds.has(scene.locationAssetId) && !linked.includes(scene.locationAssetId)) {
         linked.push(scene.locationAssetId);
       }
 
@@ -1345,16 +1417,24 @@ export function normalizeAIShotDrafts(params: {
           : undefined;
 
       const assetStates: Record<string, string> = {};
-      if (r.assetStates && typeof r.assetStates === 'object' && !Array.isArray(r.assetStates)) {
+      const stateEntries: Array<[string, unknown]> = Array.isArray(r.assetStates)
+        ? r.assetStates
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => [String(item.assetId ?? item.asset_id ?? item.id ?? '').trim(), item.stateName ?? item.state_name ?? item.state])
+        : r.assetStates && typeof r.assetStates === 'object'
+        ? Object.entries(r.assetStates as Record<string, unknown>)
+        : [];
+      if (stateEntries.length > 0) {
         const hasProjectAssets = (project.assets?.length ?? 0) > 0;
-        for (const [k, v] of Object.entries(r.assetStates as Record<string, unknown>)) {
-          if (typeof v !== 'string' || !v.trim()) continue;
+        for (const [k, v] of stateEntries) {
+          if (!k || typeof v !== 'string' || !v.trim()) continue;
           const cleanState = v.trim();
           if (!hasProjectAssets) {
             assetStates[k] = cleanState;
             continue;
           }
-          const matchedAsset = project.assets.find((a) => a.id === k || a.name === k);
+          const resolvedId = resolveAssetRefToId(k, project.assets, validAssetIds);
+          const matchedAsset = resolvedId ? project.assets.find((a) => a.id === resolvedId) : undefined;
           if (!matchedAsset) {
             warnings.push(`assetStates 引用未知资产「${k}」已移除（A4）`);
             continue;
@@ -1410,18 +1490,22 @@ export function normalizeAIShotDrafts(params: {
           .join(' / ');
         if (joined) dialogueText = joined;
       }
+      if (!dialogueText && typeof r.minimaxH3PromptEn === 'string') {
+        const inlineLines = [...r.minimaxH3PromptEn.matchAll(/<d\b[^>]*>(?:\s*\[[^\]]*\]\s*)?([\s\S]*?)<\/d>/gi)]
+          .map((m) => m[1].trim())
+          .filter(Boolean);
+        if (inlineLines.length > 0) dialogueText = inlineLines.join('\n');
+      }
       if (dialogueText) {
         const expOverlap = findShotExpositionOverlap(
           dialogueText,
           actionText,
-          audioNotesText,
-          scene.scriptSegment
+          audioNotesText
         );
         if (expOverlap.length > 0) {
           warnings.push(
-            `S5 解说否决：已删除复述声画实证信息（${expOverlap.slice(0, 3).join('、')}）的对白「${dialogueText}」`
+            `S5 解说否决告警（已保留原台词）：对白「${dialogueText}」与画面/声效实证信息（${expOverlap.slice(0, 3).join('、')}）存在复述`
           );
-          dialogueText = undefined;
         }
       }
 
@@ -1502,10 +1586,8 @@ export function normalizeAIShotDrafts(params: {
         warnings.push(`D4 拦截：含复合多运镜描述「${compMoveMatch[0]}」`);
       }
 
-      const rawH3 =
-        typeof r.minimaxH3PromptEn === 'string' &&
-        r.minimaxH3PromptEn.trim() &&
-        !hasUntranslatedH3Chinese(r.minimaxH3PromptEn)
+      const rawH3Candidate =
+        typeof r.minimaxH3PromptEn === 'string' && r.minimaxH3PromptEn.trim()
           ? compileMinimaxH3Prompt({
               project,
               episode,
@@ -1515,6 +1597,8 @@ export function normalizeAIShotDrafts(params: {
               shotOrderOverride: baseOrder + idx + 1,
             })
           : undefined;
+      const rawH3 =
+        rawH3Candidate && !hasUntranslatedH3Chinese(rawH3Candidate) ? rawH3Candidate : undefined;
 
       return {
         title: candidateShot.title,
@@ -1658,6 +1742,7 @@ export async function requestAIShotStoryboard(params: {
     episodeId: episode.id,
     scene,
     literaryScript: literarySource || undefined,
+    speakerMap: buildSpeakerMapFromScript(literarySource ?? '', project.characterProfiles.map((cp) => cp.name)),
     sceneAllocation,
     lockedTwistAnchor,
     lockedCraftLocks,
@@ -1759,7 +1844,7 @@ export async function executeSceneWithRetry<T>(
     ) {
       return true;
     }
-    return /\b(400|401|403|404|405|410|413|415|422)\b/.test(msg);
+    return /(?:http|status(?:\s+code)?)\s*[:=]?\s*(400|401|403|404|405|410|413|415|422)\b/i.test(msg);
   };
 
   let lastErr: unknown;
@@ -1964,16 +2049,19 @@ export async function runEpisodeStoryboardBatch(params: {
         activePromptVersion: 1,
       };
       const compiled = compileShotPrompt(proj, ep, baseShot, cartridge);
+      const compiledH3Candidate = draft.minimaxH3PromptEn
+        ? compileMinimaxH3Prompt({
+            project: proj,
+            episode: ep,
+            shot: baseShot,
+            cartridge,
+            rawLlmH3Prompt: draft.minimaxH3PromptEn,
+            shotOrderOverride: order,
+          })
+        : undefined;
       const compiledH3 =
-        draft.minimaxH3PromptEn && !hasUntranslatedH3Chinese(draft.minimaxH3PromptEn)
-          ? compileMinimaxH3Prompt({
-              project: proj,
-              episode: ep,
-              shot: baseShot,
-              cartridge,
-              rawLlmH3Prompt: draft.minimaxH3PromptEn,
-              shotOrderOverride: order,
-            })
+        compiledH3Candidate && !hasUntranslatedH3Chinese(compiledH3Candidate)
+          ? compiledH3Candidate
           : undefined;
       return {
         ...baseShot,
@@ -2008,20 +2096,44 @@ export async function runEpisodeStoryboardBatch(params: {
   const rebuildOrderedShots = (proj: Project): Shot[] => {
     const ep = proj.episodes.find((e) => e.id === episodeId);
     if (!ep) return baseEpisodeShots;
-    const merged: Shot[] = [...baseEpisodeShots];
-    for (let i = 0; i < scenesToProcess.length; i++) {
-      const entry = generatedBySceneId.get(scenesToProcess[i].id);
-      if (!entry) continue;
-      const built = buildSceneShots(
-        proj,
-        ep,
-        entry.index,
-        entry.scene,
-        entry.drafts,
-        merged.length,
-        entry.settledAt
-      );
-      merged.push(...built);
+    const merged: Shot[] = [];
+    const orderedScenes = [...ep.scenes].sort((a, b) => a.order - b.order);
+    const seenSceneIds = new Set<string>();
+    for (const sc of orderedScenes) {
+      seenSceneIds.add(sc.id);
+      const entry = generatedBySceneId.get(sc.id);
+      if (entry) {
+        const built = buildSceneShots(
+          proj,
+          ep,
+          entry.index,
+          entry.scene,
+          entry.drafts,
+          merged.length,
+          entry.settledAt
+        );
+        merged.push(...built);
+      } else {
+        const existing = baseEpisodeShots.filter((sh) => sh.sceneId === sc.id);
+        for (const sh of existing) {
+          const nextOrder = merged.length + 1;
+          merged.push({
+            ...sh,
+            order: nextOrder,
+            code: `SH-${String(nextOrder).padStart(2, '0')}`,
+          });
+        }
+      }
+    }
+    for (const sh of baseEpisodeShots) {
+      if (!seenSceneIds.has(sh.sceneId)) {
+        const nextOrder = merged.length + 1;
+        merged.push({
+          ...sh,
+          order: nextOrder,
+          code: `SH-${String(nextOrder).padStart(2, '0')}`,
+        });
+      }
     }
     return merged;
   };
@@ -2330,6 +2442,20 @@ export async function translateShotsToMinimaxH3En(params: {
 }): Promise<{ model: string; translations: Record<string, { prompt: string; sourceHash: string }> }> {
   const h3Adapter = getProviderAdapter('minimax_h3');
   const locks = resolveGlobalCraftLocks(params.project, params.episode, params.cartridge);
+  const speakerMap = buildSpeakerMapFromScript(
+    params.project.story?.literaryScript ?? '',
+    (params.project.characterProfiles ?? []).map((cp) => cp.name)
+  );
+  const seenSpeakers = new Set(speakerMap.map((s) => s.speaker));
+  for (const sh of params.episode.shots ?? []) {
+    for (const line of (sh.dialogue ?? '').split(/\r?\n/)) {
+      const m = line.trim().match(/^([^\s：:，。！？；、…—「」『』（）()]{1,12})[：:]\s*\S/);
+      if (m && !seenSpeakers.has(m[1])) {
+        seenSpeakers.add(m[1]);
+        speakerMap.push({ speaker: m[1], speakerId: `S${speakerMap.length + 1}` });
+      }
+    }
+  }
   const shotById = new Map(params.shots.map((s) => [s.id, s]));
   const payloadShots = params.shots
     .map((shot) => {
@@ -2356,6 +2482,7 @@ export async function translateShotsToMinimaxH3En(params: {
         durationSec: Number(adapted.parameters.durationSec || shot.durationSec),
         sceneTitle: scene?.title ?? '',
         dialogue: shot.dialogue ?? '',
+        ...(speakerMap.length > 0 ? { speakerMap } : {}),
         audioNotes: shot.audioNotes ?? '',
         assets: assets.map((a, idx) => ({
           subjectTag: `<Subject ${idx + 1}>`,
@@ -2364,12 +2491,15 @@ export async function translateShotsToMinimaxH3En(params: {
           code: a.code,
           type: a.type,
           summary: a.summary,
-          isTurnaroundSheet:
-            isCharacterTurnaroundAssetType(a.type) ||
-            a.referenceAuthority === 'character_sheet_ignore_studio_bg',
+          ...(a.attributes && Object.keys(a.attributes).length > 0 ? { attributes: a.attributes } : {}),
+          ...(a.visualFacts && Object.keys(a.visualFacts).length > 0 ? { visualFacts: a.visualFacts } : {}),
+          isTurnaroundSheet: isCharacterTurnaroundAssetType(a.type),
         })),
         shotDetails: {
-          shotNumber,
+          shotNumber: 1,
+          episodeShotNumber: shotNumber,
+          hasCharacters:
+            assets.some((a) => a.type === 'character') || Boolean(shot.dialogue?.trim()),
           fovDeg,
           lockedMusicCue,
           performanceBeat: shot.performanceBeat ?? null,
@@ -2426,7 +2556,9 @@ export async function translateShotsToMinimaxH3En(params: {
           cartridge: params.cartridge,
           rawLlmH3Prompt: rawPrompt,
         });
-        translations[id] = { prompt: deterministicPrompt, sourceHash };
+        if (!hasUntranslatedH3Chinese(deterministicPrompt)) {
+          translations[id] = { prompt: deterministicPrompt, sourceHash };
+        }
       }
     }
   }

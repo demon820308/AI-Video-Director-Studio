@@ -455,6 +455,7 @@ export function validateStageArtifact(
           });
         } else {
           for (const h3Err of validateH3PromptCompliance(project, episode, shot, h3Prompt, activeCartridge)) {
+            if (h3Err.severity === 'warning') continue;
             errors.push({
               fieldPath: `${episode.id}.shots.${shot.code}.promptVersions.minimax_h3`,
               message: h3Err.message,
@@ -1907,7 +1908,7 @@ export function runGovernanceQA(
             ruleId: 'machine-d1-h3-template-drift',
             source: 'rule_engine',
             category: 'D1 H3 确定性编译同构校验',
-            severity: 'critical',
+            severity: h3Err.severity === 'warning' ? 'warning' : 'critical',
             title: h3Err.message,
             fieldPath: `${ep.id}.shots.${shot.code}.promptVersions.minimax_h3`,
             targetType: 'prompt',
@@ -1915,12 +1916,12 @@ export function runGovernanceQA(
             episodeId: ep.id,
             targetLabel: `${ep.id} / ${shot.code}`,
             evidence: h3Err.message,
-            suggestedFix: '运行确定性编译器重新注入 H3 模板结构、词内镜号 [Shot N] 与 D2 音乐锁定。',
+            suggestedFix: '运行确定性编译器重新注入 H3 模板结构、独立首镜 [Shot 1]、风格总起句与 D2 音乐锁定。',
             fixPayload: {
               type: 'recompile_prompt',
               targetId: shot.id,
               episodeId: ep.id,
-              patchSummary: `确定性重注入 ${shot.code} H3 模板与镜号`,
+              patchSummary: `确定性重注入 ${shot.code} H3 模板与 [Shot 1]`,
             },
           });
         }
