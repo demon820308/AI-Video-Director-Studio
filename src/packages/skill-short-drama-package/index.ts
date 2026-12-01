@@ -135,7 +135,7 @@ export const SHORT_DRAMA_CARTRIDGE: SkillCartridge = {
   ],
   experts: DRAMA_CARTRIDGE.experts.map((expert) => ({
     ...expert,
-    version: '1.2.0-sd',
+    version: '1.3.0-sd',
     writableFields:
       expert.id === 'director'
         ? [
@@ -144,13 +144,26 @@ export const SHORT_DRAMA_CARTRIDGE: SkillCartridge = {
             'episode.typeExtensions.episodeCliffhanger',
           ]
         : expert.writableFields,
+    redline:
+      expert.id === 'director'
+        ? '【红线·机器锁定】1. 允许围绕高冲突核心主题做减法、强钩子重排与新造不可逆标志意象，但每处相对种子的增删须登记指向主题的理由；禁止脱离主题注水与杜撰未给定履历。2. 严禁修改项目/场/镜 ID、顺序、锁定状态或绕过人工定调与编剧定版门。'
+        : expert.redline,
     method:
       expert.id === 'director'
-        ? '遵循竖屏短剧“前 3 秒抛强冲突 → 每 15 秒小反转 → 集末强卡点”结构；对白采用言前/言中/言后三拍与断奏短句防喃喃，倾听者写清 Eye Life 眼任务，并将每集结尾的服装/道具/伤妆不可逆状态精准写入下集场记单。'
+        ? '【编剧口味·竖屏强冲突派】围绕单一核心冲突做高密度减法，保留“前 3 秒抛强冲突 → 每 15 秒小反转 → 集末强卡点”结构；只选一套不可逆物理意象贯穿全剧，对前史做刻意留白不作回忆注水；为每位主角设定高频习惯动作与外化反差表演基线，并将结尾不可逆状态精准写入下集场记单。'
         : expert.id === 'shot'
         ? '竖屏 9:16 原生构图：MCU/CU 占比 ≥60%，每 2.5–4s 切镜但保持相邻镜至少改变 2 项语言维度；带台词镜遵循“嘴说词、眼演戏”AU 分工（唇颌让位口型，眉眼演潜台词），亚洲角色禁用“抿嘴”，非说话人锁定嘴唇静止，底部预留 18% 字幕安全区。'
         : expert.method,
   })),
+  assetGranularity: {
+    standaloneRule:
+      '竖屏短剧包粒度判据（A6）：仅跨集继承状态的主角/核心换装、独立取景场地与产生不可逆反转的标志物独立成资产；一次性消耗件与服装局部痕迹归入母资产 stateVariants 或 subParts。',
+    standaloneExamples: ['主要角色（CHR）', '跨集换装（WRD）', '核心标志物（PRP）', '独立取景场地（LOC）'],
+    subPartExamples: ['一次性背景道具', '衣物固定装饰/拉链', '不可独立移动的街头陈设'],
+    maxStandaloneProps: 5,
+  },
+  allowAdjacentSameScale: false,
+  clicheImageryBlacklist: [...(DRAMA_CARTRIDGE.clicheImageryBlacklist ?? [])],
   soul: {
     extendsSoulIds: ['physical_cinema'],
     workflowModules: {
@@ -160,7 +173,7 @@ export const SHORT_DRAMA_CARTRIDGE: SkillCartridge = {
       enableSceneBreakdown: true,
     },
     directorPrompts: {
-      prep: '专攻 9:16 竖屏强爽点连载短剧：人物关系与欲望冲突立即可见，服装、随身道具与不可逆痕迹（伤痕/湿衣/破损）具备跨集版本化高辨识度；严禁年龄风控词。',
+      prep: '【编剧口味·竖屏强冲突派】专攻 9:16 竖屏强爽点连载短剧：以高密度删繁就简改写种子，确立单一不可逆标志物意象体系、一处刻意不解释的前史留白，以及高外化反差的人物无用细节与表演基线；服装、随身道具与不可逆痕迹（伤痕/湿衣/破损）具备跨集版本化高辨识度；严禁年龄风控词。',
       scenes: '每集控制在 2–4 场，第一场前 3 秒直接丢出高张力冲突钩子（openingHook3s），最后一场结尾定格强悬念卡点（episodeCliffhanger）；每场明确 GEO 固定地标、180° 轴线与跨集交接末态。',
       shots: '竖屏紧构图（29°/18° 离散 FOV 为主力，MCU/CU ≥60%），每 2.5–4 秒切镜推进信息且避免连续同景别；对白用言前/言中/言后三拍与断奏短句（4s 镜尽量给足信息或用音效占满沉默窗口防喃喃），未开口人写清嘴唇闭合静止，底部预留字幕安全区。',
       promptPolish: '确保面部眼神光与 Eye Life 眼任务清晰可读，清除非台词引号、防御否定词与亚洲角色“抿嘴”描述。',

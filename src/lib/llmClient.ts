@@ -1,5 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import type { SkillProposal } from '../types/studio';
+import type { LlmImageAttachment, SkillProposal } from '../types/studio';
 
 export type LlmProtocol = 'agy' | 'openai_compatible' | 'gemini' | 'anthropic';
 
@@ -562,6 +562,7 @@ function validateDesktopRequiredFields(
 export async function completeStructuredViaDesktopLlm<T = Record<string, unknown>>(params: {
   systemInstruction: string;
   prompt: string;
+  images?: LlmImageAttachment[];
   jsonSchema?: Record<string, unknown>;
   timeoutSec?: number;
   maxTokens?: number;
@@ -575,6 +576,7 @@ export async function completeStructuredViaDesktopLlm<T = Record<string, unknown
     req: {
       systemInstruction,
       prompt: params.prompt,
+      images: params.images ?? [],
       jsonSchema: params.jsonSchema,
       timeoutSec: params.timeoutSec ?? 180,
       maxTokens: Math.max(16384, params.maxTokens ?? 16384),

@@ -23,6 +23,7 @@ import {
   hasUntranslatedH3Chinese,
   isPromptStale,
 } from '../machine/compileEngine';
+import { validateStageArtifact } from '../machine/governanceEngine';
 import { resolveCartridgeSoul } from '../packages/baseSouls';
 
 interface PromptWorkspaceProps {
@@ -441,6 +442,24 @@ export function PromptWorkspace({
                     </span>
                   </div>
                 )}
+
+                {(() => {
+                  const craftErrors = validateStageArtifact(project, 'prompt_compile_adapt', episode);
+                  if (craftErrors.length === 0) return null;
+                  return (
+                    <div className="bg-red-50 border border-red-200 rounded-md px-3.5 py-2.5 text-[12px] text-red-900 space-y-1">
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
+                        修饰层出口门未通过（D1–D4 / P2–P3 · {craftErrors.length} 项）
+                      </div>
+                      {craftErrors.slice(0, 4).map((err, idx) => (
+                        <div key={idx} className="text-[11px] font-mono">
+                          [{err.fieldPath}] {err.message}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
 
                 <div>
                   <label className="block text-[11px] font-medium text-zinc-600 mb-1">

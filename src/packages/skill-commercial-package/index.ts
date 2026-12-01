@@ -193,6 +193,14 @@ export const COMMERCIAL_CARTRIDGE: SkillCartridge = {
       description: '防止复合运镜与固定机位指令冲突，控制负面约束条目数。',
       checkType: 'physics_density_overload',
     },
+    {
+      id: 'comm-cliche-imagery-blacklist',
+      category: '俗套意象黑名单拦截（D3）',
+      severity: 'critical',
+      title: '商业镜头命中俗套意象黑名单',
+      description: '禁止使用脱离产品物理证明的煽情俗套意象，须回到本片材质/产品意象体系内部解决。',
+      checkType: 'cliche_imagery_blacklist',
+    },
   ],
   experts: [
     {
@@ -207,9 +215,9 @@ export const COMMERCIAL_CARTRIDGE: SkillCartridge = {
       outputContract: ['uspAlignment', 'endcardStructure'],
       writableFields: ['typeExtensions.coreSellingPoint', 'episode.typeExtensions.brandEndcard'],
       redline:
-        '【红线·机器锁定】1. 严禁虚构未经品牌方提供的参数指标或承诺。2. 严禁跳过产品证明直接堆砌空洞情绪画面。3. 严禁出现真实竞品或无关商业商标词。',
+        '【红线·机器锁定】1. 编剧层允许围绕唯一核心卖点（USP）主题增删情境细节与视听隐喻，每处增删须登记指向品牌主题的理由；严禁虚构未经品牌方提供的参数指标或承诺。2. 严禁跳过产品证明直接堆砌空洞情绪画面。3. 严禁出现真实竞品或无关商业商标词。',
       method:
-        '30 秒广告标准黄金配比：0–5s 痛点钩子、6–18s 可视化物理产品证明（RTB 写全因果交互链）、19–25s 体验升华、26–30s 干净产品英雄镜与品牌落版（60/30/10 品牌配色严格锁定）。',
+        '【编剧口味·商业策略证明派】围绕唯一核心卖点（USP）主题构建单一材质/光影意象体系，用生活切片留白替代硬广口播解说；30 秒广告标准黄金配比：0–5s 痛点钩子、6–18s 可视化物理产品证明（RTB 写全因果交互链）、19–25s 体验升华、26–30s 干净产品英雄镜与品牌落版（60/30/10 品牌配色严格锁定）。',
     },
     {
       id: 'product_look',
@@ -244,6 +252,28 @@ export const COMMERCIAL_CARTRIDGE: SkillCartridge = {
         '英雄镜优先采用 18°/12° 微距或 47° 匀速滑轨（写清物理位移厘米数与时长），突出产品轮廓；相邻镜景别/角度明显跨档切换；体验人物未开口时保持嘴唇自然闭合静止，落版前保留 0.5 秒视觉呼吸区。',
     },
   ],
+  assetGranularity: {
+    standaloneRule:
+      '广告包粒度判据（A6）：仅核心商业产品主体、体验人物与独立棚拍/实景场地独立成资产；产品按键/倒角/包装标签/附件零件一律作为核心产品的 subParts 或 attributes 登记，禁止拆成零散子资产稀释绑定。',
+    standaloneExamples: ['核心产品主体（PRP）', '体验人物（CHR）', '静物台/实景场地（LOC）'],
+    subPartExamples: ['按键开关/接口盖', '包装外盒/贴纸标签', '附属电源线/耳机套'],
+    maxStandaloneProps: 4,
+  },
+  allowAdjacentSameScale: false,
+  clicheImageryBlacklist: [
+    {
+      id: 'comm-cliche-heartbeat-sync',
+      term: '心跳同频',
+      aliases: ['心跳重合', '心跳同步', 'heartbeat sync'],
+      reason: '商业片禁用空泛心跳同频煽情，须以产品物理特征与材质反馈证明卖点。',
+    },
+    {
+      id: 'comm-cliche-slowmo-run',
+      term: '慢镜奔跑',
+      aliases: ['慢动作奔跑', 'slow-motion run'],
+      reason: '禁用无卖点支撑的慢镜奔跑套路，改用实拍物理节奏与产品交互动作。',
+    },
+  ],
   soul: {
     extendsSoulIds: ['commercial_craft'],
     workflowModules: {
@@ -253,7 +283,7 @@ export const COMMERCIAL_CARTRIDGE: SkillCartridge = {
       enableSceneBreakdown: true,
     },
     directorPrompts: {
-      prep: '严格围绕唯一核心卖点（coreSellingPoint）构建品牌视觉资产，将核心产品作为头号主角（PRP-01），用材质四属性定义表面粗糙度/倒角/反光物理，执行 60/30/10 品牌色彩配额，严禁年龄词。',
+      prep: '【编剧口味·商业策略证明派】严格围绕唯一核心卖点（coreSellingPoint）主题增删情节并登记理由，建立单一材质光影意象体系与生活切片留白；将核心产品作为头号主角（PRP-01），若有体验人物须补充无用细节与表演基线，执行 60/30/10 品牌色彩配额，严禁年龄词。',
       scenes: '按 15–60 秒广告节奏拆场：痛点开场（前 2–3 秒）→ 可视化产品物理证明（productProof）→ 纯净静物台英雄镜与品牌落版（brandEndcard）；每场写清台面几何锚点与单向软光方向。',
       shots: '单镜 1.5–4 秒高密度推进；产品交互写全“初始态→锚点→施力行程→形变/液位反馈→完成态”因果链；英雄镜用离散 FOV（18°/12°/47°）匀速滑轨并写明位移距离，非说话人嘴唇自然闭合静止，禁止防御否定词。',
       promptPolish: '核对金属高光路径、玻璃/镜片边角反光控制、4 属性材质词，删除空洞形容词并补全品牌落版留白。',

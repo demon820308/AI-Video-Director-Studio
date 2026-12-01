@@ -2,6 +2,48 @@ import { GoogleGenAI } from '@google/genai';
 
 export type AIProviderType = 'gemini' | 'openai' | 'anthropic';
 
+export interface LlmImageInput {
+  label?: string;
+  mimeType: string;
+  base64: string;
+}
+
+const VALID_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+]);
+
+export function sanitizeIncomingImages(raw: unknown): LlmImageInput[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LlmImageInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawMime = typeof rec.mimeType === 'string' ? rec.mimeType.trim().toLowerCase() : '';
+    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    if (!VALID_IMAGE_MIME_TYPES.has(mimeType)) continue;
+    let base64 = typeof rec.base64 === 'string' ? rec.base64.trim() : '';
+    const prefixIdx = base64.indexOf('base64,');
+    if (prefixIdx >= 0) {
+      base64 = base64.slice(prefixIdx + 7).trim();
+    }
+    if (!base64 || base64.length > 6 * 1024 * 1024) continue;
+    const label = typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim() : undefined;
+    out.push({ label, mimeType, base64 });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+export function isVisionRejectionError(errMessage: string): boolean {
+  return /(image_url|inlineData|multimodal|vision|does not support image|unsupported.*image|invalid.*content.*type|content must be a string|cannot read.*image|image is not supported)/i.test(
+    errMessage
+  );
+}
+
 export type LlmExecutionStage =
   | 'prep'
   | 'scenes'
@@ -491,6 +533,7 @@ async function callOpenAIJsonOnce(params: {
   model: string;
   systemInstruction: string;
   contents: string;
+  images?: LlmImageInput[];
   useResponseFormat: boolean;
   timeoutMs: number;
   responseSchema: Record<string, unknown>;
@@ -500,11 +543,25 @@ async function callOpenAIJsonOnce(params: {
   const normalizedBase = normalizeOpenAIBase(params.baseUrl);
   const endpoint = `${normalizedBase}/chat/completions`;
 
+  const userContent =
+    params.images && params.images.length > 0
+      ? [
+          { type: 'text', text: params.contents },
+          ...params.images.flatMap((img) => [
+            ...(img.label ? [{ type: 'text', text: `[参考图标签] ${img.label}` }] : []),
+            {
+              type: 'image_url',
+              image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+            },
+          ]),
+        ]
+      : params.contents;
+
   const body: Record<string, unknown> = {
     model: params.model,
     messages: [
       { role: 'system', content: params.systemInstruction },
-      { role: 'user', content: params.contents },
+      { role: 'user', content: userContent },
     ],
   };
   if (params.useResponseFormat) {
@@ -563,6 +620,7 @@ async function callOpenAIJsonWithRetry(params: {
   model: string;
   systemInstruction: string;
   contents: string;
+  images?: LlmImageInput[];
   responseSchema: Record<string, unknown>;
   timeoutMs: number;
 }): Promise<Record<string, unknown>> {
@@ -583,6 +641,7 @@ async function callOpenAIJsonWithRetry(params: {
         model: params.model,
         systemInstruction: fullSystem,
         contents: params.contents,
+        images: params.images,
         useResponseFormat,
         timeoutMs: params.timeoutMs,
         responseSchema: params.responseSchema,
@@ -626,6 +685,7 @@ async function callAnthropicJsonWithRetry(params: {
   model: string;
   systemInstruction: string;
   contents: string;
+  images?: LlmImageInput[];
   responseSchema: Record<string, unknown>;
   maxTokens: number;
   timeoutMs: number;
@@ -637,6 +697,24 @@ async function callAnthropicJsonWithRetry(params: {
   const endpoint = buildAnthropicEndpoint(baseUrl, 'messages');
 
   const fullSystem = `${params.systemInstruction}\n\n${buildJsonFormatDirective(params.responseSchema)}`;
+  const userContent =
+    params.images && params.images.length > 0
+      ? [
+          ...params.images.flatMap((img) => [
+            ...(img.label ? [{ type: 'text', text: `[参考图标签] ${img.label}` }] : []),
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: img.mimeType,
+                data: img.base64,
+              },
+            },
+          ]),
+          { type: 'text', text: params.contents },
+        ]
+      : params.contents;
+
   let lastError: Error = new Error('Anthropic 模型调用失败');
 
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -654,7 +732,7 @@ async function callAnthropicJsonWithRetry(params: {
             model: params.model,
             max_tokens: params.maxTokens,
             system: fullSystem,
-            messages: [{ role: 'user', content: params.contents }],
+            messages: [{ role: 'user', content: userContent }],
           }),
         },
         params.timeoutMs
@@ -709,6 +787,7 @@ async function callGeminiJsonWithRetry(params: {
   model: string;
   systemInstruction: string;
   contents: string;
+  images?: LlmImageInput[];
   responseSchema: Record<string, unknown>;
   timeoutMs: number;
 }): Promise<Record<string, unknown>> {
@@ -722,12 +801,23 @@ async function callGeminiJsonWithRetry(params: {
     },
   });
 
+  const contentsPayload =
+    params.images && params.images.length > 0
+      ? [
+          ...params.images.flatMap((img) => [
+            ...(img.label ? [{ text: `[参考图标签] ${img.label}` }] : []),
+            { inlineData: { mimeType: img.mimeType, data: img.base64 } },
+          ]),
+          { text: params.contents },
+        ]
+      : params.contents;
+
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const response = await ai.models.generateContent({
         model: params.model,
-        contents: params.contents,
+        contents: contentsPayload,
         config: {
           systemInstruction: params.systemInstruction,
           responseMimeType: 'application/json',
@@ -897,6 +987,8 @@ export async function callStructuredLlmJson(params: {
   aiConfig?: IncomingAIConfig;
   systemInstruction: string;
   contents: string;
+  images?: LlmImageInput[];
+  allowVisionFallback?: boolean;
   responseSchema: Record<string, unknown>;
   featureLabel: string;
   stage?: LlmExecutionStage;
@@ -905,49 +997,74 @@ export async function callStructuredLlmJson(params: {
   provider: AIProviderType;
   model: string;
   data: Record<string, unknown>;
+  visionFallbackUsed?: boolean;
 }> {
   const resolved = resolveAIConfig(params.aiConfig);
   const apiKey = resolveEffectiveApiKey(resolved, params.featureLabel);
   const stageOptions = resolveStageLlmOptions(params.stage ?? 'default', params.llmOptions);
 
-  let data: Record<string, unknown>;
-  if (resolved.provider === 'openai') {
-    data = await callOpenAIJsonWithRetry({
+  const invokeProvider = async (images?: LlmImageInput[]): Promise<Record<string, unknown>> => {
+    if (resolved.provider === 'openai') {
+      return callOpenAIJsonWithRetry({
+        apiKey,
+        baseUrlOverride: resolved.baseUrl,
+        model: resolved.model,
+        systemInstruction: params.systemInstruction,
+        contents: params.contents,
+        images,
+        responseSchema: params.responseSchema,
+        timeoutMs: stageOptions.timeoutMs,
+      });
+    }
+    if (resolved.provider === 'anthropic') {
+      return callAnthropicJsonWithRetry({
+        apiKey,
+        baseUrlOverride: resolved.baseUrl,
+        model: resolved.model,
+        systemInstruction: params.systemInstruction,
+        contents: params.contents,
+        images,
+        responseSchema: params.responseSchema,
+        maxTokens: stageOptions.maxTokens,
+        timeoutMs: stageOptions.timeoutMs,
+      });
+    }
+    return callGeminiJsonWithRetry({
       apiKey,
-      baseUrlOverride: resolved.baseUrl,
       model: resolved.model,
       systemInstruction: params.systemInstruction,
       contents: params.contents,
+      images,
       responseSchema: params.responseSchema,
       timeoutMs: stageOptions.timeoutMs,
     });
-  } else if (resolved.provider === 'anthropic') {
-    data = await callAnthropicJsonWithRetry({
-      apiKey,
-      baseUrlOverride: resolved.baseUrl,
-      model: resolved.model,
-      systemInstruction: params.systemInstruction,
-      contents: params.contents,
-      responseSchema: params.responseSchema,
-      maxTokens: stageOptions.maxTokens,
-      timeoutMs: stageOptions.timeoutMs,
-    });
-  } else {
-    data = await callGeminiJsonWithRetry({
-      apiKey,
-      model: resolved.model,
-      systemInstruction: params.systemInstruction,
-      contents: params.contents,
-      responseSchema: params.responseSchema,
-      timeoutMs: stageOptions.timeoutMs,
-    });
-  }
-
-  return {
-    provider: resolved.provider,
-    model: resolved.model,
-    data,
   };
+
+  try {
+    const data = await invokeProvider(params.images);
+    return {
+      provider: resolved.provider,
+      model: resolved.model,
+      data,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (params.images && params.images.length > 0 && isVisionRejectionError(msg)) {
+      if (params.allowVisionFallback) {
+        const data = await invokeProvider(undefined);
+        return {
+          provider: resolved.provider,
+          model: resolved.model,
+          data,
+          visionFallbackUsed: true,
+        };
+      }
+      throw new InvalidAIConfigError(
+        `当前模型（${resolved.provider}/${resolved.model}）不支持视觉图像输入，无法执行${params.featureLabel}。请切换为支持视觉的多模态模型（如 Gemini、GPT-4o/4.1、Claude 3.5+/4 或 Qwen-VL）。`
+      );
+    }
+    throw err;
+  }
 }
 
 export async function testProviderConnection(incoming?: IncomingAIConfig): Promise<{

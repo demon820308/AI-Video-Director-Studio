@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyWritersRoomPrepToProject,
   DEFAULT_SHOT_IN_POINT,
   DEFAULT_SHOT_OUT_POINT,
   executeSceneWithRetry,
@@ -8,10 +9,21 @@ import {
   normalizeAISceneBreakdownProposal,
   normalizeAIShotDrafts,
   normalizePrepAssetsDraft,
+  requestAISceneBreakdown,
   runEpisodeStoryboardBatch,
 } from './aiGeneratorClient';
+import {
+  buildManualAuditAndFacts,
+  isVisionCapableLlmConfig,
+  prepareScenesGenerationContract,
+  prepareShotsGenerationContract,
+} from './assetVisionEngine';
+import { finalizeEpisodeStructureAndLedger } from './structureEngine';
+import { validateStageArtifact, runGovernanceQA } from './governanceEngine';
+import { compileShotPrompt } from './compileEngine';
+import { evaluateWritersRoomGate } from './greenlightGate';
 import { getCartridgeById } from '../packages/cartridgeRegistry';
-import type { Project } from '../types/studio';
+import type { Project, Shot } from '../types/studio';
 
 test('normalizeAISceneBreakdownProposal maps snake_case/alias keys and rejects empty placeholder scenes', () => {
   const normalized = normalizeAISceneBreakdownProposal({
@@ -608,3 +620,772 @@ test('runEpisodeStoryboardBatch does not truncate episodes with >12 scenes when 
   assert.equal(res.summary.succeededScenes.length, 15);
   assert.equal(res.project.episodes[0].shots.length, 15);
 });
+
+test('applyWritersRoomPrepToProject populates literaryScript, imagerySystem, whiteSpace, adaptationLog, and character P1 baseline from seed proposal', () => {
+  const base = {
+    id: 'p-seed-1',
+    schemaVersion: '1.1',
+    cartridgeId: 'skill-drama-package',
+    cartridgeVersion: '1.0.0',
+    title: '一句话种子测试',
+    englishTitle: 'Seed Test',
+    synopsis: '深夜电台接到明天新闻的来电。',
+    targetDurationSec: 150,
+    aspectRatio: '16:9',
+    status: '筹备中',
+    currentStage: 'visual_constitution',
+    activeEpisodeId: 'EP-01',
+    createdAt: '2026-12-01T00:00:00Z',
+    updatedAt: '2026-12-01T00:00:00Z',
+    visualConstitution: {
+      coreTheme: '',
+      toneAndPacing: '',
+      visualGrammar: '',
+      colorScript: '',
+      lightingRatio: '',
+      colorTempSpec: '',
+      focalLengthSpec: '',
+      lightingRules: '',
+      cameraRules: '',
+      continuityRules: '',
+      locked: false,
+      keyDecisions: [],
+    },
+    characterProfiles: [],
+    assets: [],
+    story: { logline: '', synopsis: '深夜电台接到明天新闻的来电。', themeStatement: '', beats: [] },
+    typeExtensions: {},
+  } as unknown as Project;
+
+  const updated = applyWritersRoomPrepToProject(
+    base,
+    {
+      summary: '编剧定版完成',
+      model: 'test',
+      createdAt: '2026-12-01T00:00:00Z',
+      literaryScriptDraft: '## 第一场 直播间 内 夜\n林晚接听来电，电话里传来她自己的声音。',
+      themeOneLiner: '人能否在预知结局后改写循环本身。',
+      imagerySystemDraft: {
+        systemName: '模拟磁带机械循环',
+        coreMotifs: ['红色录音灯', '转动母带'],
+        conflictFreeNote: '全片围绕模拟广播器物构建',
+      },
+      whiteSpaceDraft: [
+        { item: '十年前第一任主播辞职后的下落', deliberateReason: '本可交代，决定不解释以维持循环宿命感' },
+      ],
+      adaptationLogDraft: [
+        {
+          changeType: 'add',
+          target: '凉透的咖啡杯细节',
+          detail: '开场增加林晚转动咖啡杯缺口的动作',
+          themeRationale: '外化她对时间流逝与秩序的强迫性控制',
+        },
+      ],
+      visualConstitutionDraft: {
+        coreTheme: '人能否在预知结局后改写循环本身。',
+        toneAndPacing: '冷峻克制',
+        visualGrammar: '16:9 写实',
+        colorScript: '炭灰冷蓝与 2800K 暖台灯',
+        lightingRatio: '6:1',
+        colorTempSpec: '2800K / 5600K',
+        focalLengthSpec: '35mm / 50mm',
+        lightingRules: '实景灯源驱动',
+        cameraRules: '单镜单运镜',
+        continuityRules: '保持耳机与录音灯状态',
+      },
+      characterProfiles: [
+        {
+          name: '林晚',
+          roleInStory: '夜班主播',
+          motivation: '核实异常来电来源',
+          visualAnchor: '深灰针织衫，半摘监听耳机',
+          sourceQuote: '“深夜电台接到明天新闻的来电。”',
+          uselessDetail: '总把杯盖缺口转到正对自己',
+          performanceBaseline: {
+            rhythm: '低语速、句尾留半拍',
+            voiceTexture: '疲惫但平稳的女中音',
+            habitualAction: '指尖轻搭耳机罩壳',
+            emotionExternalization: '越害怕越冷静克制，说话字数更少',
+          },
+        },
+      ],
+      assetsDraft: [],
+    },
+    { applyConstitution: true, applyProfiles: true }
+  );
+
+  assert.equal(evaluateWritersRoomGate(updated).passed, true);
+  assert.equal(updated.characterProfiles[0].want, undefined);
+  assert.equal(updated.story.adaptationLog?.length, 1);
+});
+
+test('Batch 1.5 (A3/A4/A5/A6): vision vs text-only capability, A4 zero out-of-table states, A5 scene location binding, A6 sub-part folding', () => {
+  // A3: Engine vision capability detection
+  assert.equal(isVisionCapableLlmConfig({ provider: 'gemini', model: 'gemini-2.5-flash' }).supported, true);
+  assert.equal(isVisionCapableLlmConfig({ provider: 'openai', model: 'gpt-4o' }).supported, true);
+  assert.equal(isVisionCapableLlmConfig({ protocol: 'agy', model: 'gemini-4-hydrogen-medium' }).supported, false);
+  assert.equal(isVisionCapableLlmConfig({ provider: 'openai', model: 'deepseek-chat' }).supported, false);
+  assert.equal(isVisionCapableLlmConfig({ provider: 'anthropic', model: 'MiniMax-M2.5' }).supported, false);
+
+  const drama = getCartridgeById('skill-drama-package')!;
+
+  // A6: Repeated prep normalization deterministically folds static sub-parts into parent asset
+  const prepDrafts = normalizePrepAssetsDraft([
+    {
+      code: 'CHR-01',
+      name: '林深',
+      type: 'character',
+      summary: '32岁值班员，深炭灰大衣',
+      granularityBasis: 'independent_binding',
+      attributes: { 服装: '深炭灰大衣' },
+      stateVariants: [{ stateName: '常态干燥', visualFacts: '深炭灰大衣干燥' }],
+    },
+    {
+      code: 'PRP-01',
+      name: '大衣衣领纽扣',
+      type: 'prop',
+      summary: '黑色树脂四孔纽扣',
+      attributes: { 材质: '黑色树脂' },
+    },
+  ]);
+  const run1 = materializeAssetsFromPrepDraft({ assets: [], aspectRatio: '16:9', visualConstitution: { visualGrammar: '写实' } } as unknown as Project, prepDrafts, '2026-12-01T00:00:00Z', [], drama);
+  const run2 = materializeAssetsFromPrepDraft({ assets: [], aspectRatio: '16:9', visualConstitution: { visualGrammar: '写实' } } as unknown as Project, prepDrafts, '2026-12-01T00:00:00Z', [], drama);
+  assert.equal(run1.length, 1);
+  assert.equal(run2.length, 1);
+  assert.equal(run1[0].subParts?.[0]?.name, '大衣衣领纽扣');
+  assert.equal(run1[0].stateVariants?.[0]?.stateName, '常态干燥');
+
+  // A5: normalizeAISceneBreakdownProposal binds single/matching location asset & inherits spatial baseline
+  const locBase = {
+    id: 'loc-1',
+    code: 'LOC-01',
+    name: '广播控制室',
+    type: 'location' as const,
+    version: 1,
+    status: '已定版' as const,
+    referenceAuthority: 'LOC-01-V1',
+    humanConfirmed: true,
+    tags: [],
+    summary: '广播控制室',
+    attributes: { 空间布局: '窗在左门在右' },
+    referenceImageUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    attachments: [],
+    granularityBasis: 'independent_binding' as const,
+    updatedAt: '2026-12-01T00:00:00Z',
+  };
+  const locAudit = buildManualAuditAndFacts({
+    asset: locBase,
+    checks: [
+      { dimension: '空间结构与地标', expectedSpec: '控制台居中', observedInImage: '控制台居中', matched: true },
+      { dimension: '主光源与光影方向', expectedSpec: '台灯暖光', observedInImage: '台灯暖光', matched: true },
+      { dimension: '左右平面参照与门位', expectedSpec: '窗在左门在右', observedInImage: '窗在左门在右', matched: true },
+    ],
+    visualFacts: {
+      factSource: 'manual_measured',
+      locationFacts: {
+        leftRightAnchors: '窗在左，控制台居中，铁门在右',
+        doorWindowPositions: '左侧落地窗，右侧铁门',
+        furnitureOrientation: '控制台居中',
+        lightSources: '2800K 暖台灯',
+        depthLayout: '纵深 4m',
+        axisBaseline: '标准 A 侧轴线（窗在左门在右）',
+      },
+    },
+  });
+  const locAsset = { ...locBase, ...locAudit };
+  const charBase = {
+    id: 'chr-1',
+    code: 'CHR-01',
+    name: '林深',
+    type: 'character' as const,
+    version: 1,
+    status: '已定版' as const,
+    referenceAuthority: 'CHR-01-V1',
+    humanConfirmed: true,
+    tags: [],
+    summary: '林深',
+    attributes: { 服装: '深炭灰大衣' },
+    referenceImageUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    attachments: [],
+    granularityBasis: 'independent_binding' as const,
+    stateVariants: [{ id: 'sv-1', stateName: '常态干燥', visualFacts: '深炭灰大衣干燥', sourceRef: 'CHR-01' }],
+    updatedAt: '2026-12-01T00:00:00Z',
+  };
+  const charAudit = buildManualAuditAndFacts({
+    asset: charBase,
+    checks: [
+      { dimension: '脸型与五官', expectedSpec: '清晰', observedInImage: '清晰', matched: true },
+      { dimension: '发型与发色', expectedSpec: '黑色短发', observedInImage: '黑色短发', matched: true },
+      { dimension: '服装版型', expectedSpec: '直身大衣', observedInImage: '直身大衣', matched: true },
+      { dimension: '服装颜色', expectedSpec: '深炭灰', observedInImage: '深炭灰', matched: true },
+    ],
+    visualFacts: {
+      factSource: 'manual_measured',
+      characterFacts: {
+        faceAndFeatures: '瘦削面容',
+        hairStyleAndColor: '黑色短发',
+        bodyProportion: '标准体型',
+        outfitCutAndColor: '深炭灰直身大衣',
+      },
+    },
+  });
+  const charAsset = { ...charBase, ...charAudit };
+
+  const sceneProp = normalizeAISceneBreakdownProposal({
+    rawInput: {
+      summary: '拆场',
+      scenes: [
+        {
+          id: 'SC-01',
+          title: '广播控制室夜守',
+          locationAssetId: '', // deliberately omitted -> A5 zero-unbound resolver binds loc-1
+          intExt: '内景',
+          timeOfDay: '夜',
+          weather: '雨',
+          dramaticGoal: '启动录音机',
+          spatialLayout: '', // deliberately empty -> A5 inherits from loc-1 locationFacts
+          scriptSegment: '林深坐在广播控制室控制台前',
+        },
+      ],
+    },
+    episodeId: 'EP-01',
+    validAssetIds: new Set(['loc-1', 'chr-1']),
+    projectAssets: [locAsset, charAsset],
+    defaultLightingDirection: '低压侧逆光',
+    modelLabel: 'test',
+  });
+  assert.equal(sceneProp.scenes[0].locationAssetId, 'loc-1');
+  assert.ok(sceneProp.scenes[0].spatialLayout.includes('窗在左'));
+
+  // A3 + A4: Same acceptance gate accepts drafts produced under both pure-text A2 route & multimodal A3 route, and zeroes out-of-table assetStates
+  const project = {
+    id: 'p-a3',
+    schemaVersion: '1.1',
+    cartridgeId: drama.manifest.id,
+    cartridgeVersion: drama.manifest.version,
+    pinnedCartridgeSnapshot: drama,
+    title: 'A3验收',
+    englishTitle: 'A3',
+    synopsis: '测试',
+    targetDurationSec: 60,
+    aspectRatio: '16:9',
+    status: '拍摄制作中',
+    currentStage: 'director_storyboard',
+    activeEpisodeId: 'EP-01',
+    createdAt: '2026-12-01T00:00:00Z',
+    updatedAt: '2026-12-01T00:00:00Z',
+    routingTags: { genrePrimary: 'suspense', emotionPrimary: 'brooding_noir', formatPrimary: 'cinema_anamorphic', constraintTags: [], confidence: 'high', userConfirmed: true },
+    routingSheet: { generatedAt: '2026-12-01T00:00:00Z', tagsSnapshot: { genrePrimary: 'suspense', emotionPrimary: 'brooding_noir', formatPrimary: 'cinema_anamorphic', constraintTags: [], confidence: 'high', userConfirmed: true }, lightingDirection: '2800K暖光', cameraDirection: '35mm', scaleAndPacingDirection: '4s', activeVetoes: [], resolutions: [] },
+    toneOptions: [],
+    selectedToneId: 't1',
+    selectedToneLocked: true,
+    visualConstitution: { coreTheme: '主题', toneAndPacing: '稳', visualGrammar: '写实', colorScript: '冷灰蓝', lightingRatio: '6:1', colorTempSpec: '2800K/5600K', focalLengthSpec: '35mm', lightingRules: '实景', cameraRules: '单运镜', continuityRules: '连贯', locked: true, keyDecisions: [] },
+    characterProfiles: [],
+    assets: [locAsset, charAsset],
+    story: { logline: '', synopsis: '', themeStatement: '', beats: [] },
+    memory: { facts: [], appearances: [], rejections: [], pendingProposals: [] },
+    unfreezeRecords: [],
+    checkpoints: [],
+    checkpointHistory: [],
+    typeExtensions: { coreImagery: '雨窗' },
+    episodes: [
+      {
+        id: 'EP-01',
+        order: 1,
+        title: 'EP-01',
+        inputScript: '林深值守',
+        castAssetIds: ['chr-1'],
+        castConfirmed: true,
+        scenes: [{ ...sceneProp.scenes[0], order: 1 }],
+        shots: [],
+        takes: [],
+        stageRevisions: {},
+        settled: false,
+        typeExtensions: { twistAnchor: '00:15' },
+      },
+    ],
+    qaIssues: [],
+    skillHistory: [],
+    mockJobs: [],
+    activityLog: [],
+  } as unknown as Project;
+
+  const rawDrafts = normalizeAIShotDrafts({
+    scene: project.episodes[0].scenes[0],
+    project,
+    validAssetIds: new Set(['loc-1', 'chr-1']),
+    rawShots: [
+      {
+        title: '文本/视觉双轨同门校验镜',
+        performanceBeat: {
+          actionChain: '右手指尖轻敲调音台沿两下，随后稳住推子侧边',
+          eyeTask: '双眼平视望向左侧雨窗 2 秒，眼睑微沉回落电平表',
+          breath: '鼻腔浅吸半拍后缓缓吐气，肩线沉稳',
+          derivedFramingRationale: '体现手敲台沿与雨窗视线落点，采用 47° 中景定机',
+          baselineSourceRef: '林深 P1 基线（轻敲调音台沿/慢半拍）',
+        },
+        performance: '动作链：右手指尖轻敲调音台沿；眼任务：双眼平视望向左侧雨窗；呼吸：鼻腔浅吸半拍缓缓吐气',
+        action: '林深身穿深炭灰大衣坐在控制台前望向左侧雨窗',
+        emotion: '夜班观察状态',
+        shotScale: 'MS',
+        fovDeg: 47,
+        cameraPosition: 'A侧',
+        cameraAngle: '平视',
+        cameraMovement: '固定机位',
+        composition: '三分法',
+        subjectPlacement: '居中偏右',
+        spatialRelation: '窗在左门在右',
+        axisSide: 'A侧（标准轴线内）',
+        eyelineDirection: '向画面左侧',
+        lighting: '2800K 暖台灯',
+        colorPalette: '冷灰蓝',
+        visualStyle: '47° 离散FOV 实拍中景',
+        inPoint: '手指停在推子上',
+        outPoint: '微微抬头看窗',
+        durationSec: 5,
+        linkedAssetIds: ['loc-1', 'chr-1'],
+        assetStates: { 'chr-1': '表外幻觉状态' }, // A4 MUST zero this out!
+        blocking: { cameraX: 50, cameraY: 75, subjectX: 50, subjectY: 42, axisAngleDeg: 0 },
+      },
+    ],
+  });
+
+  assert.equal(rawDrafts[0].assetStates, undefined);
+  assert.ok(rawDrafts[0].normalizationWarnings?.some((w) => w.includes('已归零拦截（A4）')));
+
+  const materializedShot: Shot = {
+    id: 'sh-a3-1',
+    code: 'S01-SH01',
+    sceneId: 'SC-01',
+    order: 1,
+    status: '规划中',
+    promptVersions: [],
+    activePromptVersion: 1,
+    ...rawDrafts[0],
+    blocking: rawDrafts[0].blocking!,
+  };
+  const compiled = compileShotPrompt(project, project.episodes[0], materializedShot, drama);
+  materializedShot.promptVersions = [
+    {
+      id: 'pv-a3-1',
+      version: 1,
+      createdAt: '2026-12-01T00:00:00Z',
+      author: '确定性编译器',
+      note: '测试编译',
+      sourceHash: compiled.sourceHash,
+      isManualOverride: false,
+      masterPrompt: compiled.masterPrompt,
+      negativeConstraints: compiled.negativeConstraints,
+      continuityConstraints: compiled.continuityConstraints,
+    },
+  ];
+  const checkedProj: Project = {
+    ...project,
+    episodes: [{ ...project.episodes[0], shots: [materializedShot] }],
+  };
+  assert.equal(validateStageArtifact(checkedProj, 'director_storyboard', checkedProj.episodes[0]).length, 0);
+  const criticalIssues = runGovernanceQA(checkedProj, drama).filter((q) => q.severity === 'critical');
+  assert.equal(criticalIssues.length, 0);
+});
+
+test('Batch 2 (S1/S2/S3/S5): literaryScript guard, S5 exposition pruning in breakdown & shots, S2 stateLedgerRefs validation, and S3 ±5% batch rejection', async () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+
+  // 1. S1: requestAISceneBreakdown rejects when story.literaryScript is missing even if synopsis & inputScript exist
+  const noLiteraryProj = {
+    id: 'p-s1-missing',
+    title: '缺少定版稿',
+    synopsis: '原始种子梗概',
+    targetDurationSec: 120,
+    visualConstitution: {},
+    routingSheet: { lightingDirection: '冷光' },
+    assets: [],
+    story: { logline: '', synopsis: '原始种子梗概', themeStatement: '', beats: [] },
+    memory: { facts: [], appearances: [], rejections: [], pendingProposals: [] },
+    episodes: [
+      {
+        id: 'EP-01',
+        order: 1,
+        title: '第一集',
+        inputScript: '旧输入脚本',
+        castAssetIds: [],
+        castConfirmed: true,
+        scenes: [],
+        shots: [],
+        takes: [],
+        stageRevisions: {},
+        settled: false,
+        typeExtensions: {},
+      },
+    ],
+  } as unknown as Project;
+  await assert.rejects(
+    () =>
+      requestAISceneBreakdown({
+        project: noLiteraryProj,
+        episode: noLiteraryProj.episodes[0],
+        cartridge: drama,
+      }),
+    /literaryScript|编剧部文学剧本定版稿/
+  );
+
+  // 2. Shared contract helpers used by server.ts & desktopLlmBridge.ts enforce S1/S2/S3/S5 instructions
+  const scenesContract = prepareScenesGenerationContract({
+    projectTitle: '测试片',
+    episodeId: 'EP-01',
+    literaryScript: '## 第一场 控制室 内 夜\n磁带自行倒转。',
+  });
+  assert.ok(scenesContract.contract.systemInstruction.includes('S1 只对编剧定版稿负责'));
+  assert.ok(scenesContract.contract.systemInstruction.includes('S5 解说否决'));
+  const shotsContract = prepareShotsGenerationContract(
+    {
+      projectTitle: '测试片',
+      episodeId: 'EP-01',
+      scene: { id: 'SC-01', title: '控制室' },
+      literaryScript: '## 第一场 控制室 内 夜\n磁带自行倒转。',
+    },
+    0
+  );
+  assert.ok(shotsContract.contract.systemInstruction.includes('stateLedgerRefs'));
+  assert.ok(shotsContract.contract.systemInstruction.includes('±5%'));
+
+  // 3. S5 & S3: normalizeAISceneBreakdownProposal strips audiovisual-redundant dialogue quotes and attaches structureLockDraft
+  const normScenes = normalizeAISceneBreakdownProposal({
+    rawInput: {
+      summary: '拆场提案',
+      scenes: [
+        {
+          id: 'SC-01',
+          title: '控制室夜守',
+          locationAssetId: 'loc-1',
+          intExt: '内景',
+          timeOfDay: '夜',
+          weather: '暴雨',
+          dramaticGoal: '听见求救声',
+          spatialLayout: '窗在左门在右',
+          scriptSegment:
+            '开盘磁带逆向转动，耳机放出林深五分钟后的求救声。林深开口说：“这盘磁带在逆向转动，里面是我五分钟后的求救声！”',
+        },
+        {
+          id: 'SC-02',
+          title: '雨巷追源',
+          locationAssetId: 'loc-1',
+          intExt: '外景',
+          timeOfDay: '夜',
+          weather: '暴雨',
+          dramaticGoal: '追踪电话亭',
+          spatialLayout: '窗在左门在右',
+          scriptSegment: '林深冲入暴雨巷道望向电话亭。',
+        },
+      ],
+    },
+    episodeId: 'EP-01',
+    validAssetIds: new Set(['loc-1']),
+    defaultLightingDirection: '2800K 台灯',
+    modelLabel: 'test',
+    project: {
+      ...noLiteraryProj,
+      targetDurationSec: 150,
+    },
+    cartridge: drama,
+  });
+  assert.equal(normScenes.scenes[0].scriptSegment.includes('这盘磁带在逆向转动'), false);
+  assert.ok((normScenes.expositionVetoes?.length ?? 0) >= 1);
+  assert.equal(normScenes.structureLockDraft?.lockedTotalDurationSec, 150);
+  const draftSum = normScenes.structureLockDraft!.sceneAllocations.reduce(
+    (s, a) => s + a.allocatedSec,
+    0
+  );
+  assert.equal(draftSum, 150);
+
+  // 4. S2 & S5 in normalizeAIShotDrafts + S3 ±5% reconciliation in runEpisodeStoryboardBatch
+  const baseProj = {
+    ...noLiteraryProj,
+    targetDurationSec: 60,
+    cartridgeId: drama.manifest.id,
+    cartridgeVersion: drama.manifest.version,
+    pinnedCartridgeSnapshot: drama,
+    routingTags: {
+      genrePrimary: 'suspense',
+      emotionPrimary: 'brooding_noir',
+      formatPrimary: 'cinema_anamorphic',
+      constraintTags: [],
+      confidence: 'high' as const,
+      userConfirmed: true,
+    },
+    routingSheet: {
+      generatedAt: '2026-12-01T00:00:00Z',
+      tagsSnapshot: {
+        genrePrimary: 'suspense',
+        emotionPrimary: 'brooding_noir',
+        formatPrimary: 'cinema_anamorphic',
+        constraintTags: [],
+        confidence: 'high' as const,
+        userConfirmed: true,
+      },
+      lightingDirection: '2800K 暖台灯',
+      cameraDirection: '35mm',
+      scaleAndPacingDirection: '4-6s',
+      activeVetoes: [],
+      resolutions: [],
+    },
+    visualConstitution: {
+      coreTheme: '主题',
+      toneAndPacing: '稳',
+      visualGrammar: '写实',
+      colorScript: '冷灰蓝',
+      lightingRatio: '6:1',
+      colorTempSpec: '2800K/5600K',
+      focalLengthSpec: '35mm',
+      lightingRules: '实景',
+      cameraRules: '单运镜',
+      continuityRules: '连贯',
+      locked: true,
+      keyDecisions: [],
+    },
+    assets: [
+      {
+        id: 'loc-1',
+        code: 'LOC-01',
+        name: '控制室',
+        type: 'location' as const,
+        version: 1,
+        status: '已定版' as const,
+        referenceAuthority: 'LOC-01',
+        humanConfirmed: true,
+        tags: [],
+        summary: '控制室',
+        attributes: {},
+        attachments: [],
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    story: {
+      logline: '测试',
+      synopsis: '测试',
+      themeStatement: '测试',
+      literaryScript: '## 第一场 控制室 内 夜\n开盘磁带逆向转动。',
+      beats: [],
+    },
+    episodes: [
+      {
+        ...noLiteraryProj.episodes[0],
+        scenes: [
+          {
+            id: 'SC-01',
+            order: 1,
+            title: '控制室',
+            locationAssetId: 'loc-1',
+            intExt: '内景' as const,
+            timeOfDay: '夜',
+            weather: '雨',
+            lightingNote: '2800K 台灯',
+            dramaticGoal: '磁带自启',
+            spatialLayout: '窗在左门在右',
+            scriptSegment: '开盘磁带逆向转动。',
+            referencedAssetIds: ['loc-1'],
+          },
+        ],
+      },
+    ],
+    checkpoints: [],
+    checkpointHistory: [],
+    qaIssues: [],
+    activityLog: [],
+    typeExtensions: {},
+  } as unknown as Project;
+
+  const lockedEp = finalizeEpisodeStructureAndLedger(baseProj, baseProj.episodes[0], drama);
+  const lockedProj: Project = { ...baseProj, episodes: [lockedEp] };
+
+  const normalizedShots = normalizeAIShotDrafts({
+    rawShots: [
+      {
+        title: '状态引用与解说否决镜',
+        shotScale: 'CU',
+        action: '开盘磁带逆向转动并亮起红色电平灯',
+        audioNotes: '磁带逆向转动声',
+        dialogue: '磁带正在逆向转动，红色电平灯亮了',
+        inPoint: '磁带盘静止',
+        outPoint: '盘片转动稳定',
+        durationSec: 6,
+        linkedAssetIds: ['loc-1'],
+        stateLedgerRefs: ['SL-LOC-SC-01', 'UNKNOWN-SL-99'],
+        blocking: { cameraX: 50, cameraY: 74, subjectX: 50, subjectY: 40, axisAngleDeg: 0 },
+      },
+    ],
+    scene: lockedEp.scenes[0],
+    project: lockedProj,
+    validAssetIds: new Set(['loc-1']),
+    episode: lockedEp,
+  });
+  assert.deepEqual(normalizedShots[0].stateLedgerRefs, ['SL-LOC-SC-01']);
+  assert.equal(normalizedShots[0].dialogue, undefined);
+  assert.ok(normalizedShots[0].normalizationWarnings?.some((w) => w.includes('UNKNOWN-SL-99')));
+  assert.ok(normalizedShots[0].normalizationWarnings?.some((w) => w.includes('S5 解说否决')));
+
+  // S3 batch reconciliation: total 20s vs locked 60s (-66.7%) MUST mark checkpoint `needs_revision`
+  const rejectedBatch = await runEpisodeStoryboardBatch({
+    project: lockedProj,
+    episodeId: 'EP-01',
+    cartridge: drama,
+    sleep: async () => {},
+    requestShots: async () => ({
+      episodeId: 'EP-01',
+      sceneId: 'SC-01',
+      summary: 'ok',
+      model: 'test',
+      createdAt: '2026-12-01T00:00:00Z',
+      shots: [
+        {
+          ...normalizedShots[0],
+          durationSec: 10,
+        },
+        {
+          ...normalizedShots[0],
+          title: '镜2',
+          durationSec: 10,
+        },
+      ],
+    }),
+  });
+  assert.equal(rejectedBatch.summary.reconciliationRejected, true);
+  const cpRejected = rejectedBatch.project.checkpoints.find(
+    (c) => c.stageId === 'director_storyboard'
+  );
+  assert.equal(cpRejected?.status, 'needs_revision');
+});
+
+test('Batch 3 P2/D1 Shot Contract & Normalization: performanceBeat precedes shotScale/fovDeg in schema and strips pure-adjective defaults', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const resContract = prepareShotsGenerationContract(
+    {
+      projectTitle: '合同顺序验证',
+      visualGrammar: '写实摄影',
+      lightingRules: '2800K 主光',
+      cameraRules: '单镜单运镜',
+      continuityRules: '严格连贯',
+      colorTempSpec: '2800K / 5600K',
+      focalLengthSpec: '29° / 63°',
+      lockedCraftLocks: {
+        musicPolicy: 'none_na',
+        musicDefaultCue: 'N/A',
+        lightingBaseline: '2800K 主光 + 5600K 窗光',
+        colorTempQuota: ['2800K', '5600K'],
+      },
+      clicheImageryBlacklist: drama.clicheImageryBlacklist,
+      scene: {
+        id: 'SC-01',
+        order: 1,
+        title: '测试场',
+        locationAssetId: 'loc-1',
+        intExt: '内景',
+        timeOfDay: '夜',
+        weather: '雨',
+        lightingNote: '2800K 台灯',
+        dramaticGoal: '推进',
+        spatialLayout: '桌前',
+        scriptSegment: '角色起身离开',
+        referencedAssetIds: ['loc-1'],
+      },
+      targetShotCount: 1,
+    },
+    0
+  );
+  const shotProps = Object.keys(
+    (resContract.contract.jsonSchema.properties as Record<string, { items: { properties: Record<string, unknown> } }>).shots
+      .items.properties
+  );
+  assert.ok(shotProps.indexOf('performanceBeat') >= 0);
+  assert.ok(shotProps.indexOf('shotScale') > shotProps.indexOf('performanceBeat'));
+  assert.ok(shotProps.indexOf('fovDeg') > shotProps.indexOf('performanceBeat'));
+  assert.ok(resContract.contract.systemInstruction.includes('P2 表演节拍先行'));
+
+  // Normalization warns on pure adjectives and deterministically compiles H3 [Shot N] & non_diegetic_music
+  const baseProj = {
+    id: 'p-norm',
+    targetDurationSec: 60,
+    aspectRatio: '16:9',
+    visualConstitution: {
+      colorScript: '冷暖',
+      lightingRules: '2800K',
+      cameraRules: '单运镜',
+      visualGrammar: '写实',
+      colorTempSpec: '2800K',
+      focalLengthSpec: '47°',
+      lightingRatio: '4:1',
+      continuityRules: '连贯',
+      coreTheme: '测试',
+      toneAndPacing: '稳',
+      locked: true,
+      keyDecisions: [],
+      globalLocks: {
+        musicPolicy: 'none_na',
+        musicDefaultCue: 'N/A',
+        lightingBaseline: '2800K',
+        colorTempQuota: ['2800K'],
+      },
+    },
+    routingSheet: { lightingDirection: '2800K' },
+    assets: [
+      { id: 'loc-1', code: 'LOC-01', name: '直播间', type: 'location', summary: '电台间', attributes: {}, status: '已定版' },
+      { id: 'chr-1', code: 'CHR-01', name: '林晚', type: 'character', summary: '深夜主播', attributes: {}, status: '已定版' },
+    ],
+    characterProfiles: [
+      {
+        id: 'cp-1',
+        name: '林晚',
+        linkedAssetId: 'chr-1',
+        performanceBaseline: {
+          rhythm: '慢半拍开口',
+          voiceTexture: '略哑女低音',
+          habitualAction: '指腹摩挲铜扣',
+          emotionExternalization: '喉结微沉、视线垂落台面',
+        },
+      },
+    ],
+    episodes: [],
+    typeExtensions: {},
+  } as unknown as Project;
+
+  const drafts = normalizeAIShotDrafts({
+    scene: {
+      id: 'SC-01',
+      order: 1,
+      title: '直播间',
+      locationAssetId: 'loc-1',
+      intExt: '内景',
+      timeOfDay: '夜',
+      weather: '雨',
+      lightingNote: '2800K',
+      dramaticGoal: '测试',
+      spatialLayout: '台前',
+      scriptSegment: '试测',
+      referencedAssetIds: ['loc-1', 'chr-1'],
+    },
+    project: baseProj,
+    validAssetIds: new Set(['loc-1', 'chr-1']),
+    cartridge: drama,
+    rawShots: [
+      {
+        title: '缺节拍镜',
+        performance: '悲伤克制',
+        action: '林晚站立在直播间里，泪珠特写缓缓滑落，母带心跳重合',
+        shotScale: 'MS',
+        fovDeg: 47,
+        cameraMovement: '固定机位',
+        lighting: '2800K 台灯',
+        audioNotes: '低鸣BGM垫底',
+        linkedAssetIds: ['loc-1', 'chr-1'],
+        minimaxH3PromptEn:
+          'subject_definitions:\n<Subject 1> from <Picture 1>.\n\nsummary: [Ref2VA] A 4.00s shot.\n\ndetailed_description: [Shot 1] Sad expression in room.\n\noverall_soundscape: Ambient rain.\n\nnon_diegetic_music: slow cello',
+      },
+    ],
+  });
+  assert.ok(drafts[0].normalizationWarnings?.some((w) => w.includes('P2 拦截')));
+  assert.ok(drafts[0].normalizationWarnings?.some((w) => w.includes('P3 拦截')));
+  assert.ok(drafts[0].normalizationWarnings?.some((w) => w.includes('D3 俗套意象拦截')));
+  assert.ok(drafts[0].normalizationWarnings?.some((w) => w.includes('D2 锁定表拦截')));
+  assert.ok(drafts[0].minimaxH3PromptEn?.endsWith('non_diegetic_music: N/A'));
+});
+

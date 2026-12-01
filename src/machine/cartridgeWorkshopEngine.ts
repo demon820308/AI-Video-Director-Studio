@@ -17,6 +17,7 @@ import type {
   ShotTake,
   SkillCartridge,
 } from '../types/studio';
+import { buildManualAuditAndFacts } from './assetVisionEngine';
 import { compileShotPrompt, getProviderAdapter } from './compileEngine';
 import { evaluateAndRecordTakeReview, runGovernanceQA, writeCheckpoint } from './governanceEngine';
 import { evaluateGreenlightGate } from './greenlightGate';
@@ -41,6 +42,10 @@ const VALID_QA_CHECK_TYPES = new Set<CartridgeQARuleSpec['checkType']>([
   'adjacent_scale_repeat',
   'prompt_hygiene_risk',
   'physics_density_overload',
+  'cliche_imagery_blacklist',
+  'performance_craft_gate',
+  'global_craft_lock_drift',
+  'lens_grammar_template',
 ]);
 
 const SEMVER_REGEX = /^\d+\.\d+\.\d+$/;
@@ -221,6 +226,22 @@ export function createBlankCartridgeFromTemplate(customName?: string): SkillCart
         checkType: 'dailies_unreviewed_or_rejected',
       },
     ],
+    assetGranularity: {
+      standaloneRule:
+        '通用粒度判据（A6）：仅能独立发生状态变化或能被镜头独立绑定的主体才独立建档为资产；其余附属部件一律作母资产 attributes 或 subParts 登记。',
+      standaloneExamples: ['主要角色（CHR）', '独立取景场地（LOC）', '可独立变化/绑定的核心道具（PRP）'],
+      subPartExamples: ['服饰固定配件', '不可独立移动的内置陈设', '附属零件/包装标签'],
+      maxStandaloneProps: 6,
+    },
+    allowAdjacentSameScale: false,
+    clicheImageryBlacklist: [
+      {
+        id: 'user-cliche-heartbeat-sync',
+        term: '心跳同频',
+        aliases: ['心跳重合', '心跳同步'],
+        reason: '禁止套路化心跳同频煽情，须以本片物理意象体系解决。',
+      },
+    ],
     experts: [
       {
         id: 'lead_director',
@@ -345,6 +366,37 @@ export function validateCartridgeMetaSpec(
     }
   });
 
+  // 2b. A6 Asset Granularity Policy in Cartridge Spec
+  if (!cartridge.assetGranularity || !cartridge.assetGranularity.standaloneRule?.trim()) {
+    errors.push({
+      piece: 'schema',
+      fieldPath: 'assetGranularity.standaloneRule',
+      message: '卡带规格缺少资产粒度判据（A6）：须明确能独立状态变化/独立绑定的独立成档准则。',
+    });
+  } else {
+    if (!cartridge.assetGranularity.standaloneExamples?.length) {
+      errors.push({
+        piece: 'schema',
+        fieldPath: 'assetGranularity.standaloneExamples',
+        message: '资产粒度判据（A6）须至少列举 1 类独立成档示例。',
+      });
+    }
+    if (!cartridge.assetGranularity.subPartExamples?.length) {
+      errors.push({
+        piece: 'schema',
+        fieldPath: 'assetGranularity.subPartExamples',
+        message: '资产粒度判据（A6）须至少列举 1 类应折入母资产属性/子部件的示例。',
+      });
+    }
+    if (!(cartridge.assetGranularity.maxStandaloneProps >= 1)) {
+      errors.push({
+        piece: 'schema',
+        fieldPath: 'assetGranularity.maxStandaloneProps',
+        message: '资产粒度判据（A6）独立道具上限须为 ≥ 1 的正整数。',
+      });
+    }
+  }
+
   // 3. routing.json
   const dims: Array<{ key: keyof SkillCartridge['routing']; label: string }> = [
     { key: 'genreDim', label: '题材维 (genreDim)' },
@@ -464,6 +516,18 @@ export function validateCartridgeMetaSpec(
       }
     }
   });
+
+  if (Array.isArray(cartridge.clicheImageryBlacklist)) {
+    cartridge.clicheImageryBlacklist.forEach((item, idx) => {
+      if (!item.id?.trim() || !item.term?.trim() || !item.reason?.trim()) {
+        errors.push({
+          piece: 'qa_rules',
+          fieldPath: `clicheImageryBlacklist[${idx}]`,
+          message: `俗套意象黑名单第 ${idx + 1} 条缺少 id、term 或拦截说明 reason。`,
+        });
+      }
+    });
+  }
 
   // 6. experts/
   if (!Array.isArray(cartridge.experts) || cartridge.experts.length === 0) {
@@ -618,15 +682,23 @@ export function runCartridgeSandboxTrial(cartridge: SkillCartridge): SandboxTria
     title: '沙盒测试标准镜',
     narrativeGroupId: 'NG-SB',
     narrativePurpose: '验证试装编译与连续性锚点',
+    performanceBeat: {
+      actionChain: '右手食指轻敲台沿两下后按住袖口纽扣',
+      eyeTask: '双眼盯向左侧墙面 2 秒后垂眸回落桌面',
+      breath: '吸气半拍后缓缓吐气，肩线沉稳',
+      derivedFramingRationale: '手指微动作与视线转移需 47° 中景平视承载',
+      baselineSourceRef: '沙盒主体 P1 基线（转动袖口纽扣/慢拍停顿）',
+    },
+    performance: '动作链：右手食指轻敲台沿两下后按住袖口纽扣；眼任务：双眼盯向左侧墙面 2 秒后垂眸回落桌面；呼吸：吸气半拍后缓缓吐气，肩线沉稳',
+    action: '主体完成标准测试动作并保持连贯视线',
+    emotion: '稳定专注',
     shotScale: 'MS',
+    fovDeg: 47,
     cameraPosition: '标准机位',
     cameraAngle: '平视',
     cameraMovement: '缓慢推轨',
     composition: '三分法居中主体',
     subjectPlacement: '画面中右',
-    action: '主体完成标准测试动作并保持连贯视线',
-    performance: '克制自然',
-    emotion: '稳定专注',
     spatialRelation: '主体居前景，场景光源居左后方',
     axisSide: 'A侧（标准轴线内）',
     eyelineDirection: '向画面右侧',
@@ -695,9 +767,26 @@ export function runCartridgeSandboxTrial(cartridge: SkillCartridge): SandboxTria
       confirmedAt: now,
       keyDecisions: [],
     },
-    characterProfiles: [],
-    assets: [
+    characterProfiles: [
       {
+        id: 'sb-prof-1',
+        name: '沙盒主体',
+        roleSummary: '沙盒验证主要人物',
+        motivationFromScript: '完成试装闭环验证',
+        visualAnchorFromScript: '深炭灰外套',
+        linkedAssetId: 'sb-char-1',
+        sourceQuote: '“沙盒测试剧情”',
+        uselessDetail: '每次进门先用左手食指轻敲门框两下',
+        performanceBaseline: {
+          rhythm: '沉稳慢拍，每句话前停顿半秒',
+          voiceTexture: '低哑克制的胸腔共鸣',
+          habitualAction: '思考时转动袖口纽扣',
+          emotionExternalization: '紧张时反而更安静，减少肢体幅度',
+        },
+      },
+    ],
+    assets: (() => {
+      const charBase: Project['assets'][number] = {
         id: 'sb-char-1',
         code: 'CHR-SB',
         name: '沙盒主体',
@@ -709,10 +798,40 @@ export function runCartridgeSandboxTrial(cartridge: SkillCartridge): SandboxTria
         tags: ['测试'],
         summary: '沙盒验证主体资产',
         attributes: { 服装: '深炭灰外套' },
+        referenceImageUrl:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
         attachments: [],
+        granularityBasis: 'independent_binding',
+        stateVariants: [
+          {
+            id: 'sb-sv-1',
+            stateName: '常态干燥',
+            visualFacts: '深炭灰外套干燥挺括，神情平静',
+            sourceRef: 'SB-REF-01',
+          },
+        ],
+        factAuthorityMode: 'image_visual_facts',
         updatedAt: now,
-      },
-      {
+      };
+      const charAudit = buildManualAuditAndFacts({
+        asset: charBase,
+        checks: [
+          { dimension: '脸型与五官', expectedSpec: '清晰端正', observedInImage: '清晰端正', matched: true },
+          { dimension: '发型与发色', expectedSpec: '黑色短发', observedInImage: '黑色短发', matched: true },
+          { dimension: '服装版型', expectedSpec: '深炭灰外套', observedInImage: '深炭灰外套', matched: true },
+          { dimension: '服装颜色', expectedSpec: '深炭灰', observedInImage: '深炭灰', matched: true },
+        ],
+        visualFacts: {
+          factSource: 'manual_measured',
+          characterFacts: {
+            faceAndFeatures: '轮廓清晰端正',
+            hairStyleAndColor: '黑色短发',
+            bodyProportion: '成年标准体态',
+            outfitCutAndColor: '深炭灰外套',
+          },
+        },
+      });
+      const locBase: Project['assets'][number] = {
         id: 'sb-loc-1',
         code: 'LOC-SB',
         name: '沙盒测试场景',
@@ -724,11 +843,57 @@ export function runCartridgeSandboxTrial(cartridge: SkillCartridge): SandboxTria
         tags: ['测试'],
         summary: '沙盒验证场景资产',
         attributes: { 光源规范: '自然物理主光' },
+        referenceImageUrl:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
         attachments: [],
+        granularityBasis: 'independent_binding',
+        factAuthorityMode: 'image_visual_facts',
         updatedAt: now,
+      };
+      const locAudit = buildManualAuditAndFacts({
+        asset: locBase,
+        checks: [
+          { dimension: '空间结构与地标', expectedSpec: '标准前景主体与后景主光', observedInImage: '标准前景主体与后景主光', matched: true },
+          { dimension: '主光源与光影方向', expectedSpec: '自然物理主光', observedInImage: '自然物理主光', matched: true },
+          { dimension: '左右平面参照与门位', expectedSpec: '控制台居中，通道在右侧', observedInImage: '控制台居中，通道在右侧', matched: true },
+        ],
+        visualFacts: {
+          factSource: 'manual_measured',
+          locationFacts: {
+            leftRightAnchors: '控制台居中，左侧墙面、右侧通道',
+            doorWindowPositions: '通道门位于右侧',
+            furnitureOrientation: '控制台正对前景',
+            lightSources: '自然物理主光自后上方投射',
+            depthLayout: '前景机位至后景主光纵深 4m',
+            axisBaseline: '标准 A 侧轴线（左墙右门）',
+          },
+        },
+      });
+      return [
+        { ...charBase, ...charAudit },
+        { ...locBase, ...locAudit },
+      ];
+    })(),
+    story: {
+      logline: '沙盒测试',
+      synopsis: '沙盒测试',
+      themeStatement: '沙盒测试核心主题',
+      beats: [],
+      literaryScript: '## 第一场 沙盒控制室 内 夜\n沙盒主体站在控制台前，确认主光方向。',
+      themeOneLiner: '沙盒测试核心主题',
+      imagerySystem: {
+        systemName: '沙盒冷光与机械刻度',
+        coreMotifs: ['机械刻度表', '单向物理冷光'],
+        conflictFreeNote: '全片围绕单向物理光影意象构建',
       },
-    ],
-    story: { logline: '沙盒测试', synopsis: '沙盒测试', themeStatement: '沙盒', beats: [] },
+      whiteSpaceList: [
+        {
+          id: 'sb-ws-1',
+          item: '沙盒主体十年前离开原岗位的具体原因',
+          deliberateReason: '本可交代但留白，保留角色当下行动张力',
+        },
+      ],
+    },
     memory: {
       facts: [
         {

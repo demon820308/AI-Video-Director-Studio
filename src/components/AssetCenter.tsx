@@ -1,7 +1,35 @@
 import React, { useState } from 'react';
-import { Plus, Lock, Unlock, Upload, Trash2, X, Sparkles } from 'lucide-react';
-import type { Asset, AssetType, Project, UnfreezeRecord } from '../types/studio';
+import {
+  Plus,
+  Lock,
+  Unlock,
+  Upload,
+  Trash2,
+  X,
+  Sparkles,
+  CheckCircle2,
+  AlertTriangle,
+  Eye,
+  RefreshCw,
+} from 'lucide-react';
+import type {
+  Asset,
+  AssetSpecAuditCheck,
+  AssetStateVariant,
+  AssetSubPart,
+  AssetType,
+  AssetVisualFactSheet,
+  Project,
+  SkillCartridge,
+  UnfreezeRecord,
+} from '../types/studio';
 import { calculateImpactScope } from '../machine/greenlightGate';
+import {
+  buildManualAuditAndFacts,
+  evaluateAssetImageLockGate,
+  getAuditDimensionsForAssetType,
+  syncAssetSpecsFromVisualFacts,
+} from '../machine/assetVisionEngine';
 import {
   isCharacterTurnaroundAssetType,
   synthesizeAssetImagePrompt,
@@ -12,6 +40,7 @@ import type { CanvasCandidate } from '../lib/yoyoCanvasClient';
 
 interface AssetCenterProps {
   project: Project;
+  cartridge?: SkillCartridge | null;
   onCreateAsset: (asset: Asset) => void;
   onUpdateAsset: (assetId: string, patch: Partial<Asset>) => void;
   onLockAsset: (assetId: string) => void;
@@ -22,6 +51,8 @@ interface AssetCenterProps {
     reason: string;
   }) => void;
   onDeleteAsset: (assetId: string) => void;
+  onInspectAssetImage?: (asset: Asset) => void;
+  inspectingAssetIds?: Set<string>;
   onGenerateAssetImage?: (asset: Asset) => void;
   generatingAssetIds?: Set<string>;
   canvasCandidates?: Record<string, CanvasCandidate[]>;
@@ -38,11 +69,14 @@ const ASSET_TYPE_LABELS: Record<AssetType, string> = {
 
 export function AssetCenter({
   project,
+  cartridge = null,
   onCreateAsset,
   onUpdateAsset,
   onLockAsset,
   onUnfreezeAsset,
   onDeleteAsset,
+  onInspectAssetImage,
+  inspectingAssetIds,
   onGenerateAssetImage,
   generatingAssetIds,
   canvasCandidates = {},
@@ -53,6 +87,14 @@ export function AssetCenter({
   const [newAttrKey, setNewAttrKey] = useState('');
   const [newAttrVal, setNewAttrVal] = useState('');
   const [lockError, setLockError] = useState('');
+  const [manualAuditOpen, setManualAuditOpen] = useState(false);
+  const [manualChecksDraft, setManualChecksDraft] = useState<AssetSpecAuditCheck[]>([]);
+  const [newStateName, setNewStateName] = useState('');
+  const [newStateFacts, setNewStateFacts] = useState('');
+  const [newStateTrigger, setNewStateTrigger] = useState('');
+  const [newSubName, setNewSubName] = useState('');
+  const [newSubRole, setNewSubRole] = useState('');
+  const [newSubSpec, setNewSubSpec] = useState('');
 
   const [unfreezeModalOpen, setUnfreezeModalOpen] = useState(false);
   const [unfreezeReason, setUnfreezeReason] = useState('');
@@ -64,6 +106,7 @@ export function AssetCenter({
     project.assets.find((a) => a.id === selectedId) ?? filtered[0] ?? project.assets[0];
 
   const isLocked = selected?.status === '已定版';
+  const lockGate = selected ? evaluateAssetImageLockGate(selected) : null;
 
   const handleAddAsset = () => {
     const idx = project.assets.length + 1;
@@ -106,6 +149,7 @@ export function AssetCenter({
     onCreateAsset(created);
     setSelectedId(created.id);
     setLockError('');
+    setManualAuditOpen(false);
   };
 
   const handleUploadImage = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -120,6 +164,8 @@ export function AssetCenter({
           referenceAuthority:
             selected.referenceAuthority || `${selected.code} 上传主参考图（${file.name}）`,
         });
+        setLockError('');
+        setManualAuditOpen(false);
       }
     };
     reader.readAsDataURL(file);
@@ -127,12 +173,56 @@ export function AssetCenter({
 
   const handleTryLock = () => {
     if (!selected) return;
-    if (!selected.referenceAuthority.trim()) {
-      setLockError('必须填写「参考权威说明」（如定妆主图编号或参考图名称）才允许人工定版。');
+    const gate = evaluateAssetImageLockGate(selected);
+    if (!gate.passed) {
+      setLockError(`图定版门拦截：${gate.blockers.join('；')}`);
       return;
     }
     setLockError('');
     onLockAsset(selected.id);
+  };
+
+  const openManualAudit = (asset: Asset) => {
+    const dims = getAuditDimensionsForAssetType(asset.type);
+    const existing = asset.imageAudit?.checks ?? [];
+    const next = dims.map((dim) => {
+      const prev = existing.find((c) => c.dimension === dim);
+      return (
+        prev ?? {
+          dimension: dim,
+          expectedSpec: asset.summary || Object.values(asset.attributes).join('；') || '见资产规格',
+          observedInImage: '',
+          matched: true,
+        }
+      );
+    });
+    setManualChecksDraft(next);
+    setManualAuditOpen((v) => !v);
+  };
+
+  const updateFactField = (
+    asset: Asset,
+    section: 'characterFacts' | 'locationFacts' | 'propFacts',
+    field: string,
+    value: string
+  ) => {
+    const baseFacts: AssetVisualFactSheet = asset.visualFacts ?? {
+      factSheetVersion: 1,
+      extractedAt: new Date().toISOString(),
+      sourceRef: `${asset.code} v${asset.version} 人工实测`,
+      sourceImageHash: 'MANUAL',
+      factSource: 'manual_measured',
+      verifiedDescriptors: [],
+    };
+    const nextSection = {
+      ...((baseFacts[section] as Record<string, string> | undefined) ?? {}),
+      [field]: value,
+    };
+    const nextFacts: AssetVisualFactSheet = {
+      ...baseFacts,
+      [section]: nextSection,
+    };
+    onUpdateAsset(asset.id, { visualFacts: nextFacts });
   };
 
   const handleConfirmUnfreeze = () => {
@@ -194,6 +284,7 @@ export function AssetCenter({
                 onClick={() => {
                   setSelectedId(asset.id);
                   setLockError('');
+                  setManualAuditOpen(false);
                 }}
                 className={`w-full text-left p-3 flex items-center gap-3 transition-colors ${
                   active ? 'bg-zinc-100' : 'hover:bg-zinc-50'
@@ -331,6 +422,26 @@ export function AssetCenter({
                         {generatingAssetIds?.has(selected.id) ? '正在生成参考图…' : 'AI 生成参考图 (ComfyUI/本地)'}
                       </button>
                     )}
+                    {onInspectAssetImage && selected.referenceImageUrl && (
+                      <button
+                        type="button"
+                        disabled={inspectingAssetIds?.has(selected.id)}
+                        onClick={() => onInspectAssetImage(selected)}
+                        className="w-full flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium rounded-md bg-[#C2410C] text-white hover:bg-[#9A3412] disabled:opacity-50"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        {inspectingAssetIds?.has(selected.id) ? '正在看图对账…' : 'AI 看图对账并提取视觉事实表 (A1/A2)'}
+                      </button>
+                    )}
+                    {selected.referenceImageUrl && (
+                      <button
+                        type="button"
+                        onClick={() => openManualAudit(selected)}
+                        className="w-full flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium rounded-md border border-zinc-200 text-zinc-700 hover:bg-zinc-50"
+                      >
+                        {manualAuditOpen ? '收起人工逐项对账' : '人工看图逐项对账与实测建表'}
+                      </button>
+                    )}
                   </div>
                 )}
                 {!isLocked && onAdoptAssetCandidate && (
@@ -340,8 +451,116 @@ export function AssetCenter({
                     onSelect={(cand) => onAdoptAssetCandidate(selected.id, cand)}
                   />
                 )}
+                {/* A1 Image Gate Status */}
+                {lockGate && (
+                  <div
+                    className={`rounded-md border p-2.5 text-[11px] space-y-1.5 ${
+                      lockGate.passed
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                        : selected.imageAudit?.status === 'rejected'
+                        ? 'border-red-200 bg-red-50 text-red-900'
+                        : 'border-amber-200 bg-amber-50 text-amber-900'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      {lockGate.passed ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {lockGate.passed
+                          ? 'A1 图定版门已通过（图实一致 · 已备事实表）'
+                          : selected.imageAudit?.status === 'rejected'
+                          ? 'A1 图定版门拦截（参考图偏离规格）'
+                          : 'A1 图定版门待通过'}
+                      </span>
+                    </div>
+                    {!lockGate.passed && (
+                      <ul className="list-disc pl-4 space-y-0.5">
+                        {lockGate.blockers.map((b, i) => (
+                          <li key={i}>{b}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {!isLocked && !lockGate.passed && selected.visualFacts && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const synced = syncAssetSpecsFromVisualFacts(selected);
+                          onUpdateAsset(selected.id, synced);
+                          setLockError('');
+                        }}
+                        className="inline-flex items-center gap-1 mt-1 px-2 py-1 rounded bg-white border border-zinc-300 text-[11px] font-medium text-zinc-800 hover:bg-zinc-50"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        按图实测同步文字规格（修规格使图实一致）
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {manualAuditOpen && !isLocked && (
+                  <div className="rounded-md border border-zinc-200 bg-zinc-50 p-2.5 space-y-2 text-[11px]">
+                    <div className="font-semibold text-zinc-800">人工逐项图实对账</div>
+                    {manualChecksDraft.map((chk, i) => (
+                      <div key={chk.dimension} className="bg-white border border-zinc-200 rounded p-2 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-zinc-800">{chk.dimension}</span>
+                          <label className="inline-flex items-center gap-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={chk.matched}
+                              onChange={(e) => {
+                                const next = [...manualChecksDraft];
+                                next[i] = { ...chk, matched: e.target.checked };
+                                setManualChecksDraft(next);
+                              }}
+                            />
+                            <span>{chk.matched ? '图实一致' : '偏离规格'}</span>
+                          </label>
+                        </div>
+                        <input
+                          type="text"
+                          value={chk.observedInImage}
+                          placeholder={`填写图中实测的${chk.dimension}...`}
+                          onChange={(e) => {
+                            const next = [...manualChecksDraft];
+                            next[i] = { ...chk, observedInImage: e.target.value };
+                            setManualChecksDraft(next);
+                          }}
+                          className="w-full h-7 px-2 border border-zinc-200 rounded"
+                        />
+                      </div>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = buildManualAuditAndFacts({
+                          asset: selected,
+                          checks: manualChecksDraft,
+                          visualFacts: {
+                            factSource: 'manual_measured',
+                            characterFacts: selected.visualFacts?.characterFacts,
+                            locationFacts: selected.visualFacts?.locationFacts,
+                            propFacts: selected.visualFacts?.propFacts,
+                          },
+                        });
+                        onUpdateAsset(selected.id, {
+                          imageAudit: res.imageAudit,
+                          visualFacts: res.visualFacts,
+                        });
+                        setManualAuditOpen(false);
+                      }}
+                      className="w-full h-7 rounded bg-zinc-900 text-white font-medium"
+                    >
+                      保存逐项对账结果
+                    </button>
+                  </div>
+                )}
+
                 <div className="text-[11px] text-zinc-500">
-                  被下游引用范围：{impactList.length} 处（定版后下游分镜与编译器将锁定引用此权威）
+                  被下游引用范围：{impactList.length} 处（定版后以定版图与视觉事实表为唯一事实源）
                 </div>
               </div>
 
@@ -427,10 +646,14 @@ export function AssetCenter({
                   />
                 </div>
 
-                {/* Structured Attributes */}
+                {/* Structured Attributes (demoted to index once locked) */}
                 <div className="pt-2 border-t border-zinc-100 space-y-2">
-                  <div className="text-[11px] font-semibold text-zinc-700">
-                    结构化外观与材质属性（自动注入确定性编译器）
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-zinc-700">
+                      {isLocked
+                        ? '文字规格索引（已定版：以下文字已降为索引，定版图与事实表为唯一事实源）'
+                        : '文字规格与材质属性（生图前规格 · 过门后降为索引）'}
+                    </span>
                   </div>
                   {Object.entries(selected.attributes).map(([k, v]) => (
                     <div key={k} className="grid grid-cols-12 gap-2 items-center">
@@ -482,6 +705,292 @@ export function AssetCenter({
                         className="h-8 px-3 text-[12px] font-medium border border-zinc-200 rounded-md hover:bg-zinc-50"
                       >
                         添加
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* A2 + A5 Visual Fact Sheet */}
+                <div className="pt-3 border-t border-zinc-200 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-zinc-900">
+                      {selected.type === 'location'
+                        ? 'A2 视觉事实表 & A5 场景平面一次定版（拆场直接继承）'
+                        : 'A2 结构化视觉事实表（下游拆场/拆镜/成词唯一事实源）'}
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-500">
+                      {selected.visualFacts?.sourceRef || '待提取事实表'}
+                    </span>
+                  </div>
+
+                  {(selected.type === 'character' || selected.type === 'wardrobe') && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                      {(
+                        [
+                          ['faceAndFeatures', '实际脸型五官'],
+                          ['hairStyleAndColor', '发型与发色'],
+                          ['bodyProportion', '体态比例'],
+                          ['outfitCutAndColor', '服装真实颜色与版型'],
+                        ] as const
+                      ).map(([field, label]) => (
+                        <div key={field}>
+                          <label className="block text-[10px] text-zinc-500 mb-0.5">{label}</label>
+                          <input
+                            type="text"
+                            disabled={isLocked}
+                            value={selected.visualFacts?.characterFacts?.[field] ?? ''}
+                            onChange={(e) =>
+                              updateFactField(selected, 'characterFacts', field, e.target.value)
+                            }
+                            className="w-full h-8 px-2 border border-zinc-200 rounded disabled:bg-zinc-50"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {selected.type === 'location' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                      {(
+                        [
+                          ['leftRightAnchors', '左右参照（A5 一次定版）*'],
+                          ['doorWindowPositions', '门窗方位（A5）*'],
+                          ['furnitureOrientation', '家具朝向'],
+                          ['lightSources', '光源位置（A5）*'],
+                          ['depthLayout', '纵深走向'],
+                          ['axisBaseline', '180°轴线基准（A5）*'],
+                        ] as const
+                      ).map(([field, label]) => (
+                        <div key={field}>
+                          <label className="block text-[10px] text-zinc-500 mb-0.5">{label}</label>
+                          <input
+                            type="text"
+                            disabled={isLocked}
+                            value={selected.visualFacts?.locationFacts?.[field] ?? ''}
+                            onChange={(e) =>
+                              updateFactField(selected, 'locationFacts', field, e.target.value)
+                            }
+                            className="w-full h-8 px-2 border border-zinc-200 rounded disabled:bg-zinc-50"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {(selected.type === 'prop' || selected.type === 'visual_ref') && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                      {(
+                        [
+                          ['actualSizeRatio', '实际尺寸比例'],
+                          ['actualColorFinish', '颜色与表面材质'],
+                          ['wearAndDamageLocations', '磨损位置'],
+                          ['surfaceText', '表面文字内容'],
+                        ] as const
+                      ).map(([field, label]) => (
+                        <div key={field}>
+                          <label className="block text-[10px] text-zinc-500 mb-0.5">{label}</label>
+                          <input
+                            type="text"
+                            disabled={isLocked}
+                            value={selected.visualFacts?.propFacts?.[field] ?? ''}
+                            onChange={(e) =>
+                              updateFactField(selected, 'propFacts', field, e.target.value)
+                            }
+                            className="w-full h-8 px-2 border border-zinc-200 rounded disabled:bg-zinc-50"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* A4 State Variant Registry */}
+                <div className="pt-3 border-t border-zinc-200 space-y-2">
+                  <div className="text-[11px] font-semibold text-zinc-900">
+                    A4 资产状态变体表（下游拆镜仅可引用此处登记状态，表外状态归零）
+                  </div>
+                  {(selected.stateVariants ?? []).length === 0 ? (
+                    <div className="text-[11px] text-zinc-400">
+                      暂无额外状态变体（仅使用基线常态）；若关键道具/人物会换装、损坏或启停，请在此预先登记。
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {(selected.stateVariants ?? []).map((sv) => (
+                        <div
+                          key={sv.id}
+                          className="flex items-start justify-between gap-2 p-2 rounded border border-zinc-200 bg-zinc-50 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-semibold text-zinc-900">{sv.stateName}</span>
+                            {sv.triggerCondition && (
+                              <span className="ml-2 text-zinc-500">[{sv.triggerCondition}]</span>
+                            )}
+                            <div className="text-zinc-600 mt-0.5">{sv.visualFacts}</div>
+                          </div>
+                          {!isLocked && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateAsset(selected.id, {
+                                  stateVariants: (selected.stateVariants ?? []).filter(
+                                    (item) => item.id !== sv.id
+                                  ),
+                                })
+                              }
+                              className="p-1 text-zinc-400 hover:text-red-600 shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {!isLocked && (
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={newStateName}
+                        onChange={(e) => setNewStateName(e.target.value)}
+                        placeholder="状态名（如：转动中）"
+                        className="sm:col-span-3 h-8 px-2 text-[11px] border border-zinc-200 rounded"
+                      />
+                      <input
+                        type="text"
+                        value={newStateFacts}
+                        onChange={(e) => setNewStateFacts(e.target.value)}
+                        placeholder="该状态下的实测视觉事实"
+                        className="sm:col-span-5 h-8 px-2 text-[11px] border border-zinc-200 rounded"
+                      />
+                      <input
+                        type="text"
+                        value={newStateTrigger}
+                        onChange={(e) => setNewStateTrigger(e.target.value)}
+                        placeholder="触发时机（选填）"
+                        className="sm:col-span-2 h-8 px-2 text-[11px] border border-zinc-200 rounded"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!newStateName.trim() || !newStateFacts.trim()) return;
+                          const item: AssetStateVariant = {
+                            id: `sv-${Date.now().toString(36)}`,
+                            stateName: newStateName.trim(),
+                            visualFacts: newStateFacts.trim(),
+                            ...(newStateTrigger.trim()
+                              ? { triggerCondition: newStateTrigger.trim() }
+                              : {}),
+                            sourceRef: `${selected.code} / 资产层状态表`,
+                          };
+                          onUpdateAsset(selected.id, {
+                            stateVariants: [...(selected.stateVariants ?? []), item],
+                          });
+                          setNewStateName('');
+                          setNewStateFacts('');
+                          setNewStateTrigger('');
+                        }}
+                        className="sm:col-span-2 h-8 px-2 text-[11px] font-medium border border-zinc-200 rounded hover:bg-zinc-50"
+                      >
+                        登记状态
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* A6 Granularity Basis & Sub-Parts */}
+                <div className="pt-3 border-t border-zinc-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-zinc-900">
+                      A6 粒度判据与子部件（subParts）
+                    </span>
+                    <select
+                      disabled={isLocked}
+                      value={selected.granularityBasis ?? ''}
+                      onChange={(e) =>
+                        onUpdateAsset(selected.id, {
+                          granularityBasis: (e.target.value || undefined) as Asset['granularityBasis'],
+                        })
+                      }
+                      className="h-7 px-2 text-[11px] border border-zinc-200 rounded bg-white disabled:bg-zinc-50"
+                    >
+                      <option value="">未声明独立成档依据</option>
+                      <option value="independent_state">可独立发生状态变化</option>
+                      <option value="independent_binding">可被镜头独立绑定</option>
+                    </select>
+                  </div>
+                  {cartridge?.assetGranularity?.standaloneRule && (
+                    <div className="text-[10px] text-zinc-500 bg-zinc-50 px-2 py-1.5 rounded border border-zinc-200">
+                      {cartridge.assetGranularity.standaloneRule}
+                    </div>
+                  )}
+                  {(selected.subParts ?? []).map((sp) => (
+                    <div
+                      key={sp.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-zinc-200 text-[11px]"
+                    >
+                      <span className="truncate">
+                        <span className="font-medium text-zinc-900">{sp.name}</span>
+                        <span className="text-zinc-500 mx-1.5">[{sp.role}]</span>
+                        <span className="text-zinc-600">{sp.visualSpec}</span>
+                      </span>
+                      {!isLocked && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateAsset(selected.id, {
+                              subParts: (selected.subParts ?? []).filter((x) => x.id !== sp.id),
+                            })
+                          }
+                          className="p-1 text-zinc-400 hover:text-red-600 shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {!isLocked && (
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                      <input
+                        type="text"
+                        value={newSubName}
+                        onChange={(e) => setNewSubName(e.target.value)}
+                        placeholder="子部件名（如：监听耳机）"
+                        className="sm:col-span-3 h-8 px-2 text-[11px] border border-zinc-200 rounded"
+                      />
+                      <input
+                        type="text"
+                        value={newSubRole}
+                        onChange={(e) => setNewSubRole(e.target.value)}
+                        placeholder="归属角色（如：随身配件）"
+                        className="sm:col-span-3 h-8 px-2 text-[11px] border border-zinc-200 rounded"
+                      />
+                      <input
+                        type="text"
+                        value={newSubSpec}
+                        onChange={(e) => setNewSubSpec(e.target.value)}
+                        placeholder="材质与外观实测"
+                        className="sm:col-span-4 h-8 px-2 text-[11px] border border-zinc-200 rounded"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!newSubName.trim() || !newSubSpec.trim()) return;
+                          const item: AssetSubPart = {
+                            id: `sp-${Date.now().toString(36)}`,
+                            name: newSubName.trim(),
+                            role: newSubRole.trim() || '母资产子部件',
+                            visualSpec: newSubSpec.trim(),
+                          };
+                          onUpdateAsset(selected.id, {
+                            subParts: [...(selected.subParts ?? []), item],
+                          });
+                          setNewSubName('');
+                          setNewSubRole('');
+                          setNewSubSpec('');
+                        }}
+                        className="sm:col-span-2 h-8 px-2 text-[11px] font-medium border border-zinc-200 rounded hover:bg-zinc-50"
+                      >
+                        折入子件
                       </button>
                     </div>
                   )}

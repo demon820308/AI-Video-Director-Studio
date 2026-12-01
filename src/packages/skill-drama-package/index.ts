@@ -251,23 +251,32 @@ export const DRAMA_CARTRIDGE: SkillCartridge = {
       description: '校验 ECU/固定机位与动作描述冲突，以及并发负面约束超载风险。',
       checkType: 'physics_density_overload',
     },
+    {
+      id: 'drama-cliche-imagery-blacklist',
+      category: '俗套意象黑名单拦截（D3）',
+      severity: 'critical',
+      title: '分镜或成词命中卡带俗套意象黑名单',
+      description: '禁止使用心跳同频、泪珠特写、慢镜奔跑、钟表倒转等俗套煽情意象；命中即打回，必须改以本片 imagerySystem 内部意象解决。',
+      checkType: 'cliche_imagery_blacklist',
+    },
   ],
   experts: [
     {
       id: 'director',
       name: '导演分析专家',
       englishName: 'Director Expert',
-      version: '1.2.0',
+      version: '1.3.0',
       enabled: true,
-      stageScope: '立项路由 · 定调拍板 · 拆场统筹',
-      description: '从用户给定剧情中做五要素戏剧审计与场次切分，绝不无中生有编造新剧情。',
+      stageScope: '编剧定版 · 立项路由 · 定调拍板 · 拆场统筹',
+      description:
+        '电影克制派编剧主笔与导演：将种子定稿为文学剧本、单一意象体系、留白清单与带表演基线的人物小传。',
       inputContract: ['routingSheet', 'continuitySheet', 'story', 'scenes'],
       outputContract: ['toneProposals', 'sceneBreakdownNotes', 'twistCheck'],
       writableFields: ['visualConstitution.toneAndPacing', 'typeExtensions.coreImagery'],
       redline:
-        '【红线·机器锁定】1. 严禁无中生有编造剧情或新增用户未提供的人物；一切分析必须严格基于用户喂入的剧情原文。2. 严禁修改项目/场/镜 ID、顺序、锁定状态或绕过人工定调关卡。3. 严禁在导出提案中混入虚构成本金额。',
+        '【红线·机器锁定】1. 编剧层允许围绕核心主题增删情节、合并人物、新造意象与改写对白，但每处相对种子的增删必须登记指向主题的理由；严禁脱离主题任性加戏，且种子未提及时不得杜撰人物履历（want/need/arc）。2. 严禁修改项目/场/镜 ID、顺序、锁定状态或绕过人工定调与编剧定版门。3. 严禁在导出提案中混入虚构成本金额。',
       method:
-        '1. 用五要素链（Goal→Obstacle→Tactic→Reversal→Value Shift）审计场次戏剧张力，确保“前段空间建立→中段信息反转→尾段行动代价”可视觉化。\n2. 遵循“情绪发生在看的人脸上”：倾听者必须安排 Eye Life 眼任务与反应递进，群体反应错峰 0.2–0.4s。\n3. 善用声音先行（L-Cut / J-Cut）与“Moment 拍刚刚不拍正在”制造悬念，杜绝大段站桩解释台词。',
+        '【编剧口味·电影克制派】1. 只建一套彼此呼应的物理意象体系，以物体/声音错位与刻意留白（至少一处本可解释而决定不解释）替代台词解说；先为主要人物立“无用细节”与四维“表演基线”，再用五要素链（Goal→Obstacle→Tactic→Reversal→Value Shift）审计场次张力。\n2. 遵循“情绪发生在看的人脸上”：倾听者必须安排 Eye Life 眼任务与反应递进，群体反应错峰 0.2–0.4s。\n3. 善用声音先行（L-Cut / J-Cut）与“Moment 拍刚刚不拍正在”制造悬念，杜绝大段站桩解释台词。',
     },
     {
       id: 'asset',
@@ -334,6 +343,48 @@ export const DRAMA_CARTRIDGE: SkillCartridge = {
         '1. 使用离散 FOV（84°广角/63°纪实/47°标准/29°人像/18°特写/12°长焦）+ 物理距离取代空泛器材词，并确保机位高度与正文物理细节自洽（俯拍不写仰视细节）。\n2. 落实现场实景光源（Practical Light only）与 60/30/10 光色配额，说明主光方向、色温（2800K vs 5600K）与暗部纹理层次（DARK AREAS ARE NOT PURE BLACK）。\n3. 强场景参考图主控光色时，遵守“正文光沉默律”不另起第二光源。',
     },
   ],
+  assetGranularity: {
+    standaloneRule:
+      '剧情包粒度判据（A6）：仅当主体能独立发生状态变化（如磨损/湿润/启停）或能被镜头独立绑定（人物/独立取景地/跨镜核心道具）时才独立成资产；随身不可拆配件、服装细节与房间固定陈设一律折入母资产 attributes 或 subParts。',
+    standaloneExamples: ['主要角色（CHR）', '独立物理取景场景（LOC）', '可独立流转或变态的关键道具（PRP）'],
+    subPartExamples: ['衣领纽扣/袖口细节', '固定在桌面上的非交互杂物', '不离手的普通随身配饰'],
+    maxStandaloneProps: 6,
+  },
+  allowAdjacentSameScale: false,
+  clicheImageryBlacklist: [
+    {
+      id: 'cliche-heartbeat-sync',
+      term: '心跳同频',
+      aliases: [
+        '心跳重合',
+        '心跳同步',
+        '心脏同频',
+        '和心跳重合',
+        'heartbeat sync',
+        'heartbeat matches',
+        'heartbeats in sync',
+      ],
+      reason: '禁止用物理节律与人物心跳同频煽情收尾，请改用本片 imagerySystem 中已建立的器材/指示灯/声响意象解决。',
+    },
+    {
+      id: 'cliche-teardrop-cu',
+      term: '泪珠特写',
+      aliases: ['泪水特写', '泪滴特写', '一滴泪', '眼泪滑落', 'teardrop closeup', 'single tear'],
+      reason: '禁止用廉价单滴眼泪特写代偿表演，请改用呼吸停顿、视线移开与肌肉微动作并结合本片 imagerySystem 意象。',
+    },
+    {
+      id: 'cliche-slowmo-run',
+      term: '慢镜奔跑',
+      aliases: ['慢动作奔跑', '升格奔跑', 'slow-motion run', 'slow motion running'],
+      reason: '禁止套路化慢镜奔跑抒情，请回归 24fps 实拍物理步频与离散 FOV 调度。',
+    },
+    {
+      id: 'cliche-clock-reverse',
+      term: '钟表倒转',
+      aliases: ['时钟倒转', '表针倒转', '指针倒流', 'clock running backward', 'reverse clock'],
+      reason: '禁止借泛化钟表倒转符号替代叙事时间逻辑，请用本片 imagerySystem 已建立的物理载具/声画错位表达。',
+    },
+  ],
   soul: {
     extendsSoulIds: ['physical_cinema'],
     workflowModules: {
@@ -343,10 +394,10 @@ export const DRAMA_CARTRIDGE: SkillCartridge = {
       enableSceneBreakdown: true,
     },
     directorPrompts: {
-      prep: '聚焦电影三幕强情节短片：执行 Goal→Obstacle→Tactic→Reversal→Value Shift 戏剧审计，提炼贯穿全片的实体视觉意象（coreImagery）与中段反转锚点；角色定妆保持 #8a8a8a 中性灰底与真实毛孔质感，避免年龄风控词。',
+      prep: '【编剧口味·电影克制派】聚焦三幕强情节短片：以单一物理意象体系贯穿全片（coreImagery），把一切增删收束到一句话核心主题并记入理由；刻意保留一处不解释的前史留白；为每位人物定下无用细节与四维表演基线，并锁定全片音乐策略/光位基线/色温配额（D2）；角色定妆保持 #8a8a8a 中性灰底与真实毛孔质感，避免年龄风控词。',
       scenes: '按“铺垫建置 → 异变升温 → 反转爆发 → 余韵收束”拆解 3–6 个物理场次；每场用 GEO 固定地标写清镜头视角左右、180°轴线、单向主光源与潜台词转折。',
-      shots: '善用前景虚焦遮挡、九宫格焦点、离散 FOV 跨档收紧（严禁 MS→MS/MCU 连续相似景别）与声画错位；以「Moment 拍刚刚」「Eye Life 眼任务」与肌肉/呼吸微动作推进悬疑，文戏单镜并发事件 ≤3，无台词角色声明嘴唇静止，禁止防御否定词与“抿嘴”。',
-      promptPolish: '把抽象情绪词、cinematic/dark/fast 替换为具体焦段度数、60/30/10 材质受光与微观物理动作，排查英文同形歧义词与非台词引号。',
+      shots: 'P2 表演节拍先行（先写动作链+眼任务+呼吸+P1基线溯源，再推导景别/离散FOV 84°/63°/47°/29°/18°/12°/单镜单运镜），严禁纯形容词充当表演与非法连续同景别；禁止命中俗套意象黑名单（心跳同频/泪珠特写/慢镜奔跑/钟表倒转），严格遵守全球锁定表（音乐/光位/色温）与声画错位；文戏单镜并发事件 ≤3，无台词角色声明嘴唇静止，禁止防御否定词与“抿嘴”。',
+      promptPolish: '把抽象情绪词、cinematic/dark/fast 替换为具体离散 FOV 度数、60/30/10 材质受光与肌肉/呼吸/视线三件套动作，排查英文同形歧义词与非台词引号。',
     },
     promptRecipe: {
       defaultProviderId: 'seedance_2_5',

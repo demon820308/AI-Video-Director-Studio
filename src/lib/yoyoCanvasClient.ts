@@ -15,6 +15,7 @@ import {
   synthesizeAssetImagePrompt,
 } from '../machine/compileEngine';
 import { resolveCartridgeSoul } from '../packages/baseSouls';
+import { applyAssetImageReplacement } from '../machine/assetVisionEngine';
 import { resolveAssetUrl } from './storageAdapter';
 
 function getActiveEpisode(project: Project) {
@@ -765,12 +766,9 @@ export const yoyoCanvasClient = {
           importedAssetsCount += 1;
           nextAssetNodeMap[asset.id] = newestWithFile.id;
           nextAssetMediaKeys[newestWithFile.id] = imp.storageKey;
-          nextAssets.push({
-            ...asset,
-            referenceImageUrl: url,
-            referenceStorageKey: imp.storageKey,
-            updatedAt: nowIso,
-          });
+          nextAssets.push(
+            applyAssetImageReplacement(asset, url, imp.storageKey, nowIso)
+          );
           continue;
         } catch {
           // ignore transient file read error
@@ -1020,12 +1018,11 @@ export const yoyoCanvasClient = {
                 },
               ]
             : [];
+        const replaced = applyAssetImageReplacement(a, url, imp.storageKey, nowIso);
         return {
-          ...a,
+          ...replaced,
           version: nextVer,
-          status: options?.preserveStatus ? a.status : '已定版',
-          referenceImageUrl: url,
-          referenceStorageKey: imp.storageKey,
+          status: options?.preserveStatus ? replaced.status : '审核中',
           attachments: [
             {
               id: `att-${Date.now().toString(36)}`,

@@ -11,12 +11,19 @@ import {
   getProvidersSummary,
   InvalidAIConfigError,
   MissingApiKeyError,
+  sanitizeIncomingImages,
   testProviderConnection,
 } from './server/llmGateway';
 import {
-  MINIMAX_H3_SHOT_FIELD_RULE,
+  buildAssetInspectPromptContract,
+  prepareScenesGenerationContract,
+  prepareShotsGenerationContract,
+  resolveShotGroundingMode,
+} from './src/machine/assetVisionEngine';
+import {
   MINIMAX_H3_TRANSLATE_SYSTEM_PROMPT,
 } from './src/machine/compileEngine';
+import { buildPrepPromptContract } from './src/machine/prepContract';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -101,7 +108,7 @@ export function createServerApp(options?: {
   host?: string;
 }): { app: express.Express; apiToken: string; usingExplicitToken: boolean } {
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   const envToken = (options?.apiToken ?? process.env.AVDS_API_TOKEN ?? '').trim();
   const usingExplicitToken = envToken.length > 0;
@@ -341,43 +348,15 @@ export function createServerApp(options?: {
         return;
       }
 
-      const cartridgeSoulPrompt =
-        typeof cartridge?.soul?.directorPrompt === 'string' ? cartridge.soul.directorPrompt.trim() : '';
-      const cartridgeExpertsBrief =
-        typeof cartridge?.soul?.expertsBrief === 'string' ? cartridge.soul.expertsBrief.trim() : '';
-      const cartridgeMediumStyle =
-        typeof cartridge?.soul?.aestheticDna?.mediumStyle === 'string'
-          ? cartridge.soul.aestheticDna.mediumStyle.trim()
-          : '';
-      const systemInstruction = [
-        cartridgeSoulPrompt
-          ? `【当前卡带灵魂·导演大脑】\n${cartridgeSoulPrompt}`
-          : '你是 AI Video Director Studio 的筹备期总导演与制片架构师。',
-        cartridgeExpertsBrief ? `【卡带专家团方法论与红线】\n${cartridgeExpertsBrief}` : '',
-        cartridgeMediumStyle ? `【卡带美学基因】${cartridgeMediumStyle}` : '',
-        '铁律 1（严禁无中生有剧情）：所有人物档案的剧情履历、动机与原文摘录（sourceQuote）必须严格从用户提供的 synopsis 提取，原内容未提及的剧情履历或动机缺项留空字符串；但资产定妆与美术字段（assetsDraft）必须完整影视化具象化，禁止留空。',
-        '铁律 2（卡带路由匹配）：若提供了 cartridge.routing，则 routingRecommendation 的 genrePrimary / emotionPrimary / formatPrimary / constraintTags 必须严格从 cartridge.routing 声明的 value 中挑选，严禁自造不存在的标签值。',
-        '铁律 3（资产规范与无头三视图）：assetsDraft 的 type 仅可取 character / wardrobe / location / prop，code 按 CHR-01、WRD-01、LOC-01、PRP-01 编号；仅提取原文真实出现的主体、场景与关键道具。每项资产的 summary（1句高密度视觉识别摘要）与 attributes（结构化视觉属性数组）均为必填且绝对禁止留空：若原文未写明角色穿着或场景陈设，必须结合角色职业、场次年代与项目基调做合理可拍的影视化定妆/置景设计（character/wardrobe 须含 年龄段与体型、面部与发型、上衣、下装、鞋履；location 须含 空间结构、材质与光影；prop 须含 基底材质、磨损与尺寸）。人物（character）严格「一项一人」，常服写在 character 中，仅剧情中途换装才建 wardrobe（名称须含角色名）；凡 character 与 wardrobe 的 referenceAuthority 一律填 "character_sheet_ignore_studio_bg"，遵循 16:9 yoyo-lira-nohead v2 纯正向三视图（#8a8a8a 中性灰幕布、左正脸近景 + 中幽灵模特正面全身 + 右背面全身，禁用负向词且不混入暗调电影颗粒）。',
-        '铁律 4（卡带专属字段）：若 cartridge.schema.fields 中存在 level="project" 的字段，请在 projectExtensionsDraft 中按对应 key 生成提案值。',
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const contents = [
-        `项目名称：${projectTitle || '未命名影片'}`,
-        `目标画幅：${aspectRatio || '16:9'} · 单集/成片目标时长：${targetDurationSec || 90} 秒`,
-        userDirective ? `导演额外指令：${userDirective}` : '',
-        `用户喂入原始内容（唯一事实源）：\n${synopsis}`,
-        cartridge
-          ? `当前挂载卡带规格（routing / schema / budget）：\n${JSON.stringify(cartridge)}`
-          : '当前为裸机模式（未插卡带），routingRecommendation 可留空字符串。',
-        existingAssets?.length
-          ? `项目已有资产（避免重复造相同资产）：\n${JSON.stringify(existingAssets)}`
-          : '',
-        '请输出严格符合 JSON schema 的中文筹备提案。',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const { systemInstruction, prompt: contents, jsonSchema } = buildPrepPromptContract({
+        projectTitle,
+        synopsis,
+        aspectRatio,
+        targetDurationSec,
+        userDirective,
+        cartridge,
+        existingAssets,
+      });
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
@@ -386,95 +365,7 @@ export function createServerApp(options?: {
         featureLabel: 'AI 筹备一键解析',
         contents,
         systemInstruction,
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: { type: Type.STRING },
-            routingRecommendation: {
-              type: Type.OBJECT,
-              properties: {
-                genrePrimary: { type: Type.STRING },
-                emotionPrimary: { type: Type.STRING },
-                formatPrimary: { type: Type.STRING },
-                constraintTags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                rationale: { type: Type.STRING },
-              },
-            },
-            visualConstitutionDraft: {
-              type: Type.OBJECT,
-              properties: {
-                coreTheme: { type: Type.STRING },
-                toneAndPacing: { type: Type.STRING },
-                visualGrammar: { type: Type.STRING },
-                colorScript: { type: Type.STRING },
-                lightingRatio: { type: Type.STRING },
-                colorTempSpec: { type: Type.STRING },
-                focalLengthSpec: { type: Type.STRING },
-                lightingRules: { type: Type.STRING },
-                cameraRules: { type: Type.STRING },
-                continuityRules: { type: Type.STRING },
-              },
-            },
-            projectExtensionsDraft: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  key: { type: Type.STRING },
-                  value: { type: Type.STRING },
-                },
-              },
-            },
-            characterProfiles: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  roleInStory: { type: Type.STRING },
-                  motivation: { type: Type.STRING },
-                  visualAnchor: { type: Type.STRING },
-                  sourceQuote: { type: Type.STRING },
-                  want: { type: Type.STRING },
-                  need: { type: Type.STRING },
-                  arc: { type: Type.STRING },
-                  contradiction: { type: Type.STRING },
-                },
-              },
-            },
-            assetsDraft: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  code: { type: Type.STRING },
-                  name: { type: Type.STRING },
-                  type: { type: Type.STRING },
-                  summary: {
-                    type: Type.STRING,
-                    description: '必填非空：1句高密度视觉识别摘要（含颜色/材质/轮廓/穿搭）',
-                  },
-                  referenceAuthority: { type: Type.STRING },
-                  tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  attributes: {
-                    type: Type.ARRAY,
-                    description: '必填非空：character/wardrobe 至少含年龄段与体型、面部与发型、上衣、下装、鞋履；location/prop 含材质与结构',
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        key: { type: Type.STRING },
-                        value: { type: Type.STRING },
-                      },
-                      required: ['key', 'value'],
-                    },
-                  },
-                },
-                required: ['code', 'name', 'type', 'summary', 'attributes'],
-              },
-            },
-          },
-          required: ['summary', 'visualConstitutionDraft', 'characterProfiles', 'assetsDraft'],
-        },
+        responseSchema: jsonSchema,
       });
 
       res.json({
@@ -488,110 +379,73 @@ export function createServerApp(options?: {
     }
   });
 
-  app.post('/api/generate/scenes', requireLocalApiAuth, async (req, res) => {
+  app.post('/api/assets/inspect', requireLocalApiAuth, async (req, res) => {
     try {
-      const {
-        projectTitle,
-        episodeId,
-        episodeTitle,
-        inputScript,
-        visualConstitution,
-        routingSheet,
-        continuitySheet,
-        assets,
-        cartridge,
-        userDirective,
-        aiConfig,
-        llmOptions,
-      } = req.body ?? {};
-      if (!inputScript || typeof inputScript !== 'string' || !inputScript.trim()) {
-        res.status(400).json({ error: '请先在本集输入剧情原文后再执行 AI 智能拆场。' });
+      const { asset, projectTitle, visualConstitution, images, aiConfig, llmOptions } = req.body ?? {};
+      if (!asset || !asset.id) {
+        res.status(400).json({ error: '缺少待核验资产信息 asset。' });
+        return;
+      }
+      const validImages = sanitizeIncomingImages(images);
+      if (validImages.length === 0) {
+        res.status(400).json({ error: '缺少有效的资产参考图（images），请先生成或上传参考图后再过图定版门。' });
         return;
       }
 
-      const cartridgeSoulPrompt =
-        typeof cartridge?.soul?.directorPrompt === 'string' ? cartridge.soul.directorPrompt.trim() : '';
-      const cartridgeExpertsBrief =
-        typeof cartridge?.soul?.expertsBrief === 'string' ? cartridge.soul.expertsBrief.trim() : '';
-      const systemInstruction = [
-        cartridgeSoulPrompt
-          ? `【当前卡带灵魂·拆场方法论】\n${cartridgeSoulPrompt}`
-          : '你是 AI Video Director Studio 的分集剧本统筹与物理拆场专家。',
-        cartridgeExpertsBrief ? `【卡带专家团方法论与红线】\n${cartridgeExpertsBrief}` : '',
-        '铁律 1（严格忠于原文）：仅基于本集 inputScript 拆解物理场次（SC-01、SC-02…），严禁无中生有增加未出现的剧情事件或角色。',
-        '铁律 2（场次预算与资产绑定）：场次数量尽量落在卡带 budget.recommendedScenesMin ~ recommendedScenesMax 区间内。locationAssetId、referencedAssetIds 与 recommendedCastAssetIds 必须严格使用提供的 assets[].id，找不到匹配资产时留空字符串或省略。',
-        '铁律 3（时空与空间布局）：intExt 仅可取 内景 / 外景 / 内外景；spatialLayout 必须给出明确的左右参照物布局（便于下游建立 180° 轴线）；lightingNote 必须对齐 visualConstitution 与 routingSheet。',
-        '铁律 4（卡带分集扩展字段）：若 cartridge.schema.fields 存在 level="episode" 的字段，请在 episodeExtensionsDraft 中逐一生成对应 key 的值。',
-      ].join('\n');
-
-      const contents = [
-        `项目：${projectTitle || '未命名影片'} · 分集：${episodeId || 'EP-01'} ${episodeTitle || ''}`,
-        userDirective ? `统筹额外指令：${userDirective}` : '',
-        `本集喂入剧情原文：\n${inputScript}`,
-        `视觉宪法：${JSON.stringify(visualConstitution ?? {})}`,
-        `路由单裁决：${JSON.stringify(routingSheet ?? {})}`,
-        `本集《场记单》（跨集连续性记忆）：${JSON.stringify(continuitySheet ?? [])}`,
-        `项目已建档资产（务必引用准确 id）：${JSON.stringify(assets ?? [])}`,
-        cartridge ? `卡带预算与分集扩展字段：${JSON.stringify(cartridge)}` : '',
-        '请输出严格符合 JSON schema 的中文拆场提案。',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const { systemInstruction, prompt: contents, jsonSchema } = buildAssetInspectPromptContract({
+        asset,
+        projectTitle,
+        visualConstitution,
+      });
 
       const { provider, model, data: parsed } = await callStructuredLlmJson({
         aiConfig,
-        stage: 'scenes',
+        stage: 'prep',
         llmOptions,
+        featureLabel: '资产图实对账与事实表提取',
+        contents,
+        images: validImages,
+        allowVisionFallback: false,
+        systemInstruction,
+        responseSchema: jsonSchema,
+      });
+
+      res.json({
+        provider,
+        model,
+        createdAt: new Date().toISOString(),
+        inspection: parsed,
+      });
+    } catch (err: unknown) {
+      handleLlmRouteError(res, err, '资产图实对账');
+    }
+  });
+
+  app.post('/api/generate/scenes', requireLocalApiAuth, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      let prepared: ReturnType<typeof prepareScenesGenerationContract>;
+      try {
+        prepared = prepareScenesGenerationContract(body);
+      } catch (validationErr) {
+        res.status(400).json({
+          error:
+            validationErr instanceof Error
+              ? validationErr.message
+              : '缺少编剧定版稿，无法执行 AI 智能拆场。',
+        });
+        return;
+      }
+
+      const { systemInstruction, prompt: contents, jsonSchema } = prepared.contract;
+      const { provider, model, data: parsed } = await callStructuredLlmJson({
+        aiConfig: body.aiConfig as Parameters<typeof callStructuredLlmJson>[0]['aiConfig'],
+        stage: 'scenes',
+        llmOptions: body.llmOptions as Parameters<typeof callStructuredLlmJson>[0]['llmOptions'],
         featureLabel: 'AI 智能拆场',
         contents,
         systemInstruction,
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: { type: Type.STRING },
-            recommendedCastAssetIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-            episodeExtensionsDraft: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  key: { type: Type.STRING },
-                  value: { type: Type.STRING },
-                },
-              },
-            },
-            scenes: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  title: { type: Type.STRING },
-                  locationAssetId: { type: Type.STRING },
-                  intExt: { type: Type.STRING },
-                  timeOfDay: { type: Type.STRING },
-                  weather: { type: Type.STRING },
-                  lightingNote: { type: Type.STRING },
-                  dramaticGoal: { type: Type.STRING },
-                  spatialLayout: { type: Type.STRING },
-                  scriptSegment: { type: Type.STRING },
-                  referencedAssetIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                },
-                required: [
-                  'id',
-                  'title',
-                  'intExt',
-                  'timeOfDay',
-                  'weather',
-                  'dramaticGoal',
-                  'spatialLayout',
-                  'scriptSegment',
-                ],
-              },
-            },
-          },
-          required: ['summary', 'scenes'],
-        },
+        responseSchema: jsonSchema,
       });
 
       if (!Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
@@ -603,7 +457,7 @@ export function createServerApp(options?: {
         model,
         createdAt: new Date().toISOString(),
         proposal: {
-          episodeId: episodeId || 'EP-01',
+          episodeId: prepared.episodeId,
           ...parsed,
         },
       });
@@ -614,154 +468,51 @@ export function createServerApp(options?: {
 
   app.post('/api/generate/shots', requireLocalApiAuth, async (req, res) => {
     try {
-      const {
-        projectTitle,
-        aspectRatio,
-        episodeId,
-        scene,
-        visualConstitution,
-        stylePlaybook,
-        characterProfiles,
-        routingSheet,
-        continuitySheet,
-        assets,
-        cartridge,
-        targetShotCount,
-        userDirective,
-        aiConfig,
-        llmOptions,
-      } = req.body ?? {};
-      if (!scene || !scene.id) {
-        res.status(400).json({ error: '缺少目标场次 scene 数据，无法执行 AI 拆镜。' });
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const validGroundingImages = sanitizeIncomingImages(body.groundingImages);
+      let prepared: ReturnType<typeof prepareShotsGenerationContract>;
+      try {
+        prepared = prepareShotsGenerationContract(body, validGroundingImages.length);
+      } catch (validationErr) {
+        res.status(400).json({
+          error:
+            validationErr instanceof Error
+              ? validationErr.message
+              : '缺少目标场次 scene 数据，无法执行 AI 拆镜。',
+        });
         return;
       }
 
-      const cartridgeSoulPrompt =
-        typeof cartridge?.soul?.directorPrompt === 'string' ? cartridge.soul.directorPrompt.trim() : '';
-      const cartridgePromptPolish =
-        typeof cartridge?.soul?.promptPolish === 'string' ? cartridge.soul.promptPolish.trim() : '';
-      const cartridgeExpertsBrief =
-        typeof cartridge?.soul?.expertsBrief === 'string' ? cartridge.soul.expertsBrief.trim() : '';
-      const cartridgeMediumStyle =
-        typeof cartridge?.soul?.aestheticDna?.mediumStyle === 'string'
-          ? cartridge.soul.aestheticDna.mediumStyle.trim()
-          : '';
-      const systemInstruction = [
-        cartridgeSoulPrompt
-          ? `【当前卡带灵魂·分镜导演大脑】\n${cartridgeSoulPrompt}`
-          : '你是 AI Video Director Studio 的首席导演与分镜调度专家。',
-        cartridgeExpertsBrief ? `【卡带专家团方法论与红线】\n${cartridgeExpertsBrief}` : '',
-        cartridgePromptPolish ? `【成词润色与校对清单】\n${cartridgePromptPolish}` : '',
-        cartridgeMediumStyle ? `【卡带美学与材质基因】${cartridgeMediumStyle}` : '',
-        '铁律 1（枚举严格合规）：',
-        '- shotScale 仅可取: EWS / WS / MS / MCU / CU / ECU',
-        '- cameraMovement 仅可取: 固定机位 / 缓慢推轨 / 缓慢拉轨 / 横摇 / 纵摇 / 手持跟拍 / 侧移跟拍 / 升降俯拍',
-        '- axisSide 仅可取: A侧（标准轴线内） / B侧（跨轴反转） / 中性轴线',
-        '- eyelineDirection 仅可取: 向画面右侧 / 向画面左侧 / 直视镜头 / 向下凝视 / 向上仰望',
-        '- narrativeGroupType（选填）仅可取: montage / progression / causal / contrast',
-        '铁律 2（180° 轴线、出入点与俯视坐标）：同场相邻镜头默认保持「A侧（标准轴线内）」或「中性轴线」；inPoint/outPoint 必须写首末帧具体可见姿态与落点（严禁写“承接上一镜/衔接下一镜”等套话）；blocking 为俯视调度百分比坐标（cameraX/Y、subjectX/Y 取 0-100，axisAngleDeg 取 0-180），须与 subjectPlacement 和 axisSide 一致。',
-        '铁律 3（单镜单运镜与约束维否决）：严格遵守 routingSheet.activeVetoes 与 visualConstitution；linkedAssetIds 必须使用提供的 assets[].id；若资产在本镜发生状态变化（如空杯/未上桌），请在 assetStates 写明。',
-        '铁律 4（忠于本场剧本段落 + 声画）：每个镜头动作（action）严格从 scene.scriptSegment 与 scene.dramaticGoal 拆解，不得捏造新人物；如有台词或关键音效请填入 dialogue / audioNotes。',
-        MINIMAX_H3_SHOT_FIELD_RULE,
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const contents = [
-        `项目：${projectTitle || '未命名影片'}（画幅 ${aspectRatio || '16:9'}） · 分集 ${episodeId || 'EP-01'}`,
-        `期望为本场生成的镜头数参考：${targetShotCount || 4} 镜（可按叙事节拍微调为 3–6 镜）`,
-        userDirective ? `导演调度指令：${userDirective}` : '',
-        `目标拆镜场次：\n${JSON.stringify(scene)}`,
-        `视觉宪法：${JSON.stringify(visualConstitution ?? {})}`,
-        stylePlaybook ? `风格 Playbook 约束：${JSON.stringify(stylePlaybook)}` : '',
-        Array.isArray(characterProfiles) && characterProfiles.length > 0
-          ? `人物档案（Want/Need/弧光，表演须呼应）：${JSON.stringify(characterProfiles)}`
-          : '',
-        `路由单裁决与否决约束：${JSON.stringify(routingSheet ?? {})}`,
-        `本集《场记单》连续性事实：${JSON.stringify(continuitySheet ?? [])}`,
-        `可用定版资产（linkedAssetIds 务必使用准确 id）：${JSON.stringify(assets ?? [])}`,
-        cartridge ? `卡带预算与导演方法：${JSON.stringify(cartridge)}` : '',
-        '请输出严格符合 JSON schema 的中文分镜表提案。',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-
-      const { provider, model, data: parsed } = await callStructuredLlmJson({
-        aiConfig,
+      const { systemInstruction, prompt: contents, jsonSchema } = prepared.contract;
+      const { provider, model, data: parsed, visionFallbackUsed } = await callStructuredLlmJson({
+        aiConfig: body.aiConfig as Parameters<typeof callStructuredLlmJson>[0]['aiConfig'],
         stage: 'shots',
-        llmOptions,
+        llmOptions: body.llmOptions as Parameters<typeof callStructuredLlmJson>[0]['llmOptions'],
         featureLabel: 'AI 批量拆镜',
         contents,
+        images: validGroundingImages.length > 0 ? validGroundingImages : undefined,
+        allowVisionFallback: true,
         systemInstruction,
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: { type: Type.STRING },
-            shots: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  narrativeGroupId: { type: Type.STRING },
-                  narrativeGroupType: { type: Type.STRING },
-                  narrativePurpose: { type: Type.STRING },
-                  shotScale: { type: Type.STRING },
-                  cameraPosition: { type: Type.STRING },
-                  cameraAngle: { type: Type.STRING },
-                  cameraMovement: { type: Type.STRING },
-                  composition: { type: Type.STRING },
-                  subjectPlacement: { type: Type.STRING },
-                  action: { type: Type.STRING },
-                  performance: { type: Type.STRING },
-                  emotion: { type: Type.STRING },
-                  spatialRelation: { type: Type.STRING },
-                  axisSide: { type: Type.STRING },
-                  eyelineDirection: { type: Type.STRING },
-                  lighting: { type: Type.STRING },
-                  colorPalette: { type: Type.STRING },
-                  visualStyle: { type: Type.STRING },
-                  inPoint: { type: Type.STRING },
-                  outPoint: { type: Type.STRING },
-                  durationSec: { type: Type.NUMBER },
-                  editTransition: { type: Type.STRING },
-                  continuityNotes: { type: Type.STRING },
-                  dialogue: { type: Type.STRING },
-                  audioNotes: { type: Type.STRING },
-                  linkedAssetIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  minimaxH3PromptEn: { type: Type.STRING },
-                  assetStates: { type: Type.OBJECT },
-                  blocking: {
-                    type: Type.OBJECT,
-                    properties: {
-                      cameraX: { type: Type.NUMBER },
-                      cameraY: { type: Type.NUMBER },
-                      subjectX: { type: Type.NUMBER },
-                      subjectY: { type: Type.NUMBER },
-                      secondaryX: { type: Type.NUMBER },
-                      secondaryY: { type: Type.NUMBER },
-                      axisAngleDeg: { type: Type.NUMBER },
-                    },
-                  },
-                },
-              },
-            },
-          },
-          required: ['summary', 'shots'],
-        },
+        responseSchema: jsonSchema,
       });
 
       if (!Array.isArray(parsed.shots) || parsed.shots.length === 0) {
         throw new Error('上游模型返回的 shots 为空，未生成任何分镜。');
       }
 
+      const groundingMode = resolveShotGroundingMode(
+        validGroundingImages.length,
+        Boolean(visionFallbackUsed)
+      );
+
       res.json({
         provider,
         model,
         createdAt: new Date().toISOString(),
+        groundingMode,
         proposal: {
-          episodeId: episodeId || 'EP-01',
-          sceneId: scene.id,
+          episodeId: prepared.episodeId,
+          sceneId: prepared.sceneId,
           ...parsed,
         },
       });

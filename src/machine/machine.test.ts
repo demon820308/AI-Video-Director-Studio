@@ -11,6 +11,7 @@ import { PIPELINE_STAGES } from './pipelineManifest';
 import { synthesizeRoutingSheet, buildToneProposalsFromRouting } from './routingEngine';
 import {
   evaluateGreenlightGate,
+  evaluateWritersRoomGate,
   calculateImpactScope,
   unfreezeLockedItem,
   insertOrSwapProjectCartridge,
@@ -31,12 +32,18 @@ import {
 import {
   compileClipGroupPrompt,
   compileShotPrompt,
+  compileMinimaxH3Prompt,
   isPromptStale,
   deriveNegativeConstraints,
   computeClipDeliveryGroups,
   getProviderAdapter,
   hasUntranslatedH3Chinese,
   synthesizeAssetImagePrompt,
+  validateShotPerformanceCraft,
+  validateLensGrammar,
+  validateGlobalCraftLocks,
+  detectClicheImageryHits,
+  validateH3PromptCompliance,
 } from './compileEngine';
 import {
   validateStageArtifact,
@@ -62,6 +69,15 @@ import {
   applyAICartridgeChanges,
 } from './cartridgeWorkshopEngine';
 import {
+  buildManualAuditAndFacts,
+  evaluateAssetImageLockGate,
+  lockAssetWithGate,
+  syncAssetSpecsFromVisualFacts,
+  validateAssetGranularity,
+  validateSceneSpatialInheritance,
+  verifyDownstreamVisualProvenance,
+} from './assetVisionEngine';
+import {
   normalizeStageReviewFindings,
   runStageWithReviewLoop,
   MAX_STAGE_REVIEW_ROUNDS,
@@ -71,6 +87,17 @@ import {
   computeIntakeBudgetEstimate,
   detectStylePlaybookColorConflict,
 } from './stylePlaybooks';
+import {
+  detectExpositionVetoViolations,
+  finalizeEpisodeStructureAndLedger,
+  markStateLineAsDesignWhiteSpace,
+  reconcileEpisodeStructureDuration,
+  resolveDefaultShotLedgerRefs,
+  resolveEpisodeLiterarySource,
+  summarizeDesignWhiteSpaceQuota,
+  verifyLiteraryScriptFidelity,
+} from './structureEngine';
+import { applyConfirmedQAFix } from './governanceEngine';
 import type { Project, Shot, SkillProposal } from '../types/studio';
 
 function buildTestProject(cartridgeId = 'skill-drama-package'): Project {
@@ -118,12 +145,35 @@ function buildTestProject(cartridgeId = 'skill-drama-package'): Project {
       lightingRules: '物理光源驱动',
       cameraRules: '单镜单运镜',
       continuityRules: '保持服装与轴线连贯',
+      globalLocks: {
+        musicPolicy: 'none_na',
+        musicDefaultCue: 'N/A',
+        lightingBaseline: '物理光源驱动：2800K 台灯与 5600K 雨窗',
+        colorTempQuota: ['2800K', '5600K'],
+      },
       locked: true,
       keyDecisions: [],
     },
-    characterProfiles: [],
-    assets: [
+    characterProfiles: [
       {
+        id: 'prof-test-1',
+        name: '主角甲',
+        roleSummary: '夜班广播站值班员',
+        motivationFromScript: '追踪未知声源',
+        visualAnchorFromScript: '深炭灰羊毛大衣',
+        linkedAssetId: 'ast-char-1',
+        sourceQuote: '“主角甲听见异常声音。”',
+        uselessDetail: '看表前总是先把袖口卷回半寸',
+        performanceBaseline: {
+          rhythm: '沉静慢半拍，停顿后开口',
+          voiceTexture: '略哑的低沉男声',
+          habitualAction: '思考时轻敲调音台木沿',
+          emotionExternalization: '紧张时动作幅度缩小、呼吸放轻',
+        },
+      },
+    ],
+    assets: (() => {
+      const charBase: Project['assets'][number] = {
         id: 'ast-char-1',
         code: 'CHR-01',
         name: '主角甲',
@@ -135,10 +185,40 @@ function buildTestProject(cartridgeId = 'skill-drama-package'): Project {
         tags: ['主角'],
         summary: '测试主角',
         attributes: { 服装: '深炭灰大衣' },
+        referenceImageUrl:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
         attachments: [],
+        granularityBasis: 'independent_binding',
+        stateVariants: [
+          {
+            id: 'sv-test-dry',
+            stateName: '常态干燥',
+            visualFacts: '深炭灰大衣干燥整洁',
+            sourceRef: 'CHR-01 / 资产层状态表',
+          },
+        ],
+        factAuthorityMode: 'image_visual_facts',
         updatedAt: '2026-11-29T00:00:00Z',
-      },
-      {
+      };
+      const charAudit = buildManualAuditAndFacts({
+        asset: charBase,
+        checks: [
+          { dimension: '脸型与五官', expectedSpec: '瘦削轮廓', observedInImage: '瘦削轮廓', matched: true },
+          { dimension: '发型与发色', expectedSpec: '黑色短发', observedInImage: '黑色短发', matched: true },
+          { dimension: '服装版型', expectedSpec: '直身大衣', observedInImage: '直身大衣', matched: true },
+          { dimension: '服装颜色', expectedSpec: '深炭灰大衣', observedInImage: '深炭灰大衣', matched: true },
+        ],
+        visualFacts: {
+          factSource: 'manual_measured',
+          characterFacts: {
+            faceAndFeatures: '瘦削冷峻轮廓',
+            hairStyleAndColor: '黑色短发',
+            bodyProportion: '成年男性标准体型',
+            outfitCutAndColor: '深炭灰直身大衣',
+          },
+        },
+      });
+      const locBase: Project['assets'][number] = {
         id: 'ast-loc-1',
         code: 'LOC-01',
         name: '控制室',
@@ -149,15 +229,56 @@ function buildTestProject(cartridgeId = 'skill-drama-package'): Project {
         humanConfirmed: true,
         tags: ['内景'],
         summary: '测试内景',
-        attributes: { 光源: '2800K 台灯' },
+        attributes: { 光源: '2800K 台灯', 空间布局: '窗在左门在右' },
+        referenceImageUrl:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
         attachments: [],
+        granularityBasis: 'independent_binding',
+        factAuthorityMode: 'image_visual_facts',
         updatedAt: '2026-11-29T00:00:00Z',
-      },
-    ],
+      };
+      const locAudit = buildManualAuditAndFacts({
+        asset: locBase,
+        checks: [
+          { dimension: '空间结构与地标', expectedSpec: '控制台居中', observedInImage: '控制台居中', matched: true },
+          { dimension: '主光源与光影方向', expectedSpec: '2800K 台灯', observedInImage: '2800K 台灯暖光与左侧5600K冷雨窗光', matched: true },
+          { dimension: '左右平面参照与门位', expectedSpec: '窗在左门在右', observedInImage: '窗在左、控制台居中、门在右', matched: true },
+        ],
+        visualFacts: {
+          factSource: 'manual_measured',
+          locationFacts: {
+            leftRightAnchors: '窗在左，控制台居中，铁门在右',
+            doorWindowPositions: '雨窗在左侧，铁门在右侧',
+            furnitureOrientation: '控制台居中朝向操作者',
+            lightSources: '2800K 暖台灯主光与左侧 5600K 冷雨窗光',
+            depthLayout: '前景操作台至后景墙面约 4m',
+            axisBaseline: '标准 A 侧轴线（窗在左门在右）',
+          },
+        },
+      });
+      return [
+        { ...charBase, ...charAudit },
+        { ...locBase, ...locAudit },
+      ];
+    })(),
     story: {
       logline: '测试一句话故事',
       synopsis: '测试梗概',
       themeStatement: '测试主题',
+      themeOneLiner: '测试主题',
+      literaryScript: '## 第一场 控制室 内 夜\n主角甲听见异常声音，在暴雨夜按下回放键。',
+      imagerySystem: {
+        systemName: '雨夜与磁带回声',
+        coreMotifs: ['雨窗', '磁带'],
+        conflictFreeNote: '全片围绕单一模拟磁带与雨夜窗景体系构建',
+      },
+      whiteSpaceList: [
+        {
+          id: 'ws-test-1',
+          item: '异常信号最初源头年份',
+          deliberateReason: '本可说明但刻意留白保留悬疑',
+        },
+      ],
       beats: [],
     },
     memory: {
@@ -226,21 +347,29 @@ function buildTestProject(cartridgeId = 'skill-drama-package'): Project {
             title: '控制室建立',
             narrativeGroupId: 'NG-1',
             narrativePurpose: '建空间',
+            performanceBeat: {
+              actionChain: '主角甲右手食指轻敲调音台木沿，双肩缓慢下沉后坐稳',
+              eyeTask: '双眼盯向左侧雨窗外 2 秒后垂眸回落电平表指针',
+              breath: '鼻腔浅吸半拍后缓缓吐气，动作节奏慢半拍',
+              derivedFramingRationale: '表现控制室窗与台空间关系，采用 63° 广角远景',
+              baselineSourceRef: '主角甲 P1 基线（轻敲调音台木沿/呼吸放轻）',
+            },
+            performance: '动作链：右手食指轻敲调音台木沿，双肩下沉坐稳；眼任务：双眼盯向左侧雨窗后垂眸回落电平表；呼吸：浅吸半拍缓缓吐气',
+            action: '主角甲身穿深炭灰大衣望向左窗',
+            emotion: '夜晚独处状态',
             shotScale: 'WS',
+            fovDeg: 63,
             cameraPosition: '右侧后方机位',
             cameraAngle: '平视',
             cameraMovement: '缓慢推轨',
             composition: '三分法构图',
             subjectPlacement: '偏右',
-            action: '主角甲身穿深炭灰大衣望向左窗',
-            performance: '克制警惕',
-            emotion: '孤寂',
             spatialRelation: '窗左门右',
             axisSide: 'A侧（标准轴线内）',
             eyelineDirection: '向画面左侧',
             lighting: '2800K 暖台灯主光与 5600K 冷雨窗背光',
             colorPalette: '冷灰蓝与琥珀暖光',
-            visualStyle: '35mm 胶片电影感',
+            visualStyle: '63° 离散FOV 实拍广角，自然浅景深',
             inPoint: '雨滴敲窗',
             outPoint: '电平表起跳',
             durationSec: 6,
@@ -261,21 +390,29 @@ function buildTestProject(cartridgeId = 'skill-drama-package'): Project {
             title: '主角甲近景反应',
             narrativeGroupId: 'NG-1',
             narrativePurpose: '给情绪反应',
+            performanceBeat: {
+              actionChain: '主角甲左手拇指按住耳机罩壳，右手轻敲调音台木沿停顿半拍',
+              eyeTask: '眼睑收紧盯向画左控制台仪表指针，视线静止两秒',
+              breath: '鼻腔吸气一顿，嘴唇闭紧、呼吸放轻',
+              derivedFramingRationale: '捕抓眼神止动与指尖触台微动作，选用 29° 中近景固定机位',
+              baselineSourceRef: '主角甲 P1 基线（慢半拍反应/轻敲木沿/呼吸放轻）',
+            },
+            performance: '动作链：左手按住耳机罩壳、右手轻敲台沿停顿；眼任务：眼睑收紧盯向控制台仪表；呼吸：吸气一顿后呼吸放轻',
+            action: '主角甲凝视控制台仪表',
+            emotion: '听觉停顿反应',
             shotScale: 'MCU',
+            fovDeg: 29,
             cameraPosition: '正侧方机位',
             cameraAngle: '平视',
             cameraMovement: '固定机位',
             composition: '近景居中偏右',
             subjectPlacement: '偏右',
-            action: '主角甲凝视控制台仪表',
-            performance: '瞳孔微缩',
-            emotion: '警觉',
             spatialRelation: '保持 A 侧轴线',
             axisSide: 'A侧（标准轴线内）',
             eyelineDirection: '向画面左侧',
             lighting: '2800K 台灯照亮半脸',
             colorPalette: '低饱和冷暖对比',
-            visualStyle: '50mm 定焦',
+            visualStyle: '29° 离散FOV 定焦中近景',
             inPoint: '听到异响抬头',
             outPoint: '准备起身',
             durationSec: 4,
@@ -1281,14 +1418,779 @@ test('19. MiniMax H3 separates Chinese mirror from adaptedPrompt, binds <Subject
     },
   };
   const secondPass = h3.adaptPrompt({ project: proj, shot: sh, promptVersion: pvWithEn, cartridge: drama });
-  assert.equal(secondPass.adaptedPrompt, cachedEnglish);
+  // D1: Deterministically injects all linked subject_definitions (including <Subject 2> from <Picture 2>), [Shot 1], and music lock while preserving cached English narrative/dialogue
+  assert.ok(secondPass.adaptedPrompt.includes('subject_definitions:'));
+  assert.ok(secondPass.adaptedPrompt.includes('<Subject 1>'));
+  assert.ok(secondPass.adaptedPrompt.includes('<Subject 2>'));
+  assert.ok(secondPass.adaptedPrompt.includes('Rain tapping on glass.'));
+  assert.ok(secondPass.adaptedPrompt.includes('<d>[Chinese] 再见了。</d>'));
+  assert.ok(secondPass.adaptedPrompt.includes('detailed_description: [Shot 1]'));
+  assert.ok(secondPass.adaptedPrompt.endsWith('non_diegetic_music: N/A'));
   assert.ok(!secondPass.warnings.some((w) => w.includes('正文仍含中文')));
 
   const stalePv = { ...pvWithEn, sourceHash: 'STALE_HASH' };
   const thirdPass = h3.adaptPrompt({ project: proj, shot: sh, promptVersion: stalePv, cartridge: drama });
-  assert.notEqual(thirdPass.adaptedPrompt, cachedEnglish);
+  assert.notEqual(thirdPass.adaptedPrompt, secondPass.adaptedPrompt);
 });
 
+test('20. Batch 1 Writers Room Taste Gate (W1-W5 & P1) enforces theme clarity, single imagery, uselessDetail, performanceBaseline, whiteSpace, and adaptation rationale', () => {
+  const proj = buildTestProject('skill-drama-package');
+  assert.equal(evaluateWritersRoomGate(proj).passed, true);
+  assert.equal(evaluateGreenlightGate(proj).passed, true);
 
+  // W1: missing literaryScript blocks
+  const noScript: Project = { ...proj, story: { ...proj.story, literaryScript: '   ' } };
+  assert.equal(evaluateWritersRoomGate(noScript).passed, false);
+  assert.equal(evaluateGreenlightGate(noScript).passed, false);
 
+  // W3②: empty imagerySystem blocks
+  const noImagery: Project = { ...proj, story: { ...proj.story, imagerySystem: undefined } };
+  assert.equal(evaluateWritersRoomGate(noImagery).passed, false);
+
+  // W3④: empty whiteSpaceList blocks
+  const noWhiteSpace: Project = { ...proj, story: { ...proj.story, whiteSpaceList: [] } };
+  assert.equal(evaluateWritersRoomGate(noWhiteSpace).passed, false);
+
+  // W3③ / W4 / P1: missing uselessDetail or performanceBaseline names the character
+  const missingTasteChar: Project = {
+    ...proj,
+    characterProfiles: [
+      {
+        ...proj.characterProfiles[0],
+        uselessDetail: '',
+        performanceBaseline: { rhythm: '慢', voiceTexture: '', habitualAction: '点头', emotionExternalization: '' },
+      },
+    ],
+  };
+  const charEval = evaluateWritersRoomGate(missingTasteChar);
+  assert.equal(charEval.passed, false);
+  assert.ok(charEval.blockers.some((b) => b.includes('主角甲') && b.includes('无用细节')));
+  assert.ok(charEval.blockers.some((b) => b.includes('主角甲') && b.includes('声线质地')));
+
+  // W2: adaptation entry without themeRationale is rejected by both gate & stage validator
+  const badAdapt: Project = {
+    ...proj,
+    story: {
+      ...proj.story,
+      adaptationLog: [
+        {
+          id: 'adp-1',
+          changeType: 'add',
+          target: '暴雨夜雨刷声',
+          detail: '新增雨刷节奏',
+          themeRationale: '   ',
+        },
+      ],
+    },
+  };
+  const adaptEval = evaluateWritersRoomGate(badAdapt);
+  assert.equal(adaptEval.passed, false);
+  assert.ok(adaptEval.blockers.some((b) => b.includes('暴雨夜雨刷声')));
+  const stageErrs = validateStageArtifact(badAdapt, 'visual_constitution');
+  assert.ok(stageErrs.some((e) => e.fieldPath === 'writersRoom.adaptation_rationale'));
+
+  // W5: official cartridges carry distinct writers' tastes and no longer use "严禁无中生有" in prep
+  const drama = getCartridgeById('skill-drama-package')!;
+  const shortDrama = getCartridgeById('skill-short-drama-package')!;
+  const commercial = getCartridgeById('skill-commercial-package')!;
+  assert.notEqual(drama.soul?.directorPrompts?.prep, shortDrama.soul?.directorPrompts?.prep);
+  assert.notEqual(drama.soul?.directorPrompts?.prep, commercial.soul?.directorPrompts?.prep);
+  assert.equal(drama.experts[0].redline.includes('严禁无中生有'), false);
+});
+
+test('21. Batch 1.5 (A1 & A2) Image Lock Gate blocks deviating images, demotes text specs after lock, and verifies visual provenance', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+
+  // 1. Injecting a new/swapped deviating image invalidates hash & blocks lock gate + Greenlight Gate
+  const swappedProj: Project = {
+    ...proj,
+    assets: proj.assets.map((a) =>
+      a.id === 'ast-char-1'
+        ? { ...a, referenceImageUrl: 'data:image/png;base64,DIFFERENT_IMAGE_PAYLOAD' }
+        : a
+    ),
+  };
+  assert.equal(evaluateAssetImageLockGate(swappedProj.assets[0]).passed, false);
+  assert.equal(lockAssetWithGate(swappedProj, 'ast-char-1').ok, false);
+  assert.equal(evaluateGreenlightGate(swappedProj).passed, false);
+
+  // 2. Explicit color deviation between text spec and measured visual facts MUST block lock gate
+  const deviatingAssetBase = {
+    ...swappedProj.assets[0],
+    status: '审核中' as const,
+    humanConfirmed: false,
+  };
+  const mismatchAudit = buildManualAuditAndFacts({
+    asset: deviatingAssetBase,
+    checks: [
+      { dimension: '脸型与五官', expectedSpec: '瘦削轮廓', observedInImage: '瘦削轮廓', matched: true },
+      { dimension: '发型与发色', expectedSpec: '黑色短发', observedInImage: '黑色短发', matched: true },
+      { dimension: '服装版型', expectedSpec: '直身大衣', observedInImage: '蓬松羽绒夹克', matched: false },
+      { dimension: '服装颜色', expectedSpec: '深炭灰大衣', observedInImage: '亮红色夹克', matched: false },
+    ],
+    visualFacts: {
+      factSource: 'vision_model',
+      characterFacts: {
+        faceAndFeatures: '瘦削轮廓',
+        hairStyleAndColor: '黑色短发',
+        bodyProportion: '成年男性标准体型',
+        outfitCutAndColor: '亮红色蓬松夹克',
+      },
+    },
+  });
+  const mismatchedProj: Project = {
+    ...swappedProj,
+    assets: [
+      { ...deviatingAssetBase, ...mismatchAudit },
+      swappedProj.assets[1],
+    ],
+  };
+  const lockBlocked = lockAssetWithGate(mismatchedProj, 'ast-char-1');
+  assert.equal(lockBlocked.ok, false);
+  assert.ok(lockBlocked.blockers.some((b) => b.includes('亮红色') || b.includes('图实对账未通过')));
+
+  // 3. Reconciling text specs from measured visual facts passes A1 gate and locks with image_visual_facts authority
+  const syncedAsset = syncAssetSpecsFromVisualFacts(mismatchedProj.assets[0]);
+  const syncedProj: Project = {
+    ...mismatchedProj,
+    assets: [syncedAsset, mismatchedProj.assets[1]],
+  };
+  const lockOk = lockAssetWithGate(syncedProj, 'ast-char-1');
+  assert.equal(lockOk.ok, true);
+  const lockedChar = lockOk.updatedProject.assets[0];
+  assert.equal(lockedChar.status, '已定版');
+  assert.equal(lockedChar.factAuthorityMode, 'image_visual_facts');
+
+  // 4. After locking, compiler reads visualFacts as primary source of truth even if text summary differs
+  const staleIndexProj: Project = {
+    ...proj,
+    assets: proj.assets.map((a) =>
+      a.id === 'ast-char-1'
+        ? { ...a, attributes: { 服装: '过时文字索引衣服' } }
+        : a
+    ),
+  };
+  const compiled = compileShotPrompt(staleIndexProj, staleIndexProj.episodes[0], staleIndexProj.episodes[0].shots[0], drama);
+  assert.ok(compiled.masterPrompt.includes('深炭灰直身大衣'));
+  assert.equal(compiled.masterPrompt.includes('过时文字索引衣服'), false);
+
+  // 5. A2 provenance verification rejects ungrounded appearance/color/material terms in shots
+  const hallucinatedProj: Project = {
+    ...proj,
+    episodes: [
+      {
+        ...proj.episodes[0],
+        shots: [
+          {
+            ...proj.episodes[0].shots[0],
+            action: '主角甲身穿亮红色皮夹克站在台前',
+          },
+        ],
+      },
+    ],
+  };
+  const provViolations = verifyDownstreamVisualProvenance(hallucinatedProj);
+  assert.ok(provViolations.some((v) => v.ungroundedTerm.includes('亮红色皮夹克')));
+  const stageErrs = validateStageArtifact(hallucinatedProj, 'director_storyboard', hallucinatedProj.episodes[0]);
+  assert.ok(stageErrs.some((e) => e.message.includes('亮红色皮夹克')));
+  const qaIssues = runGovernanceQA(hallucinatedProj, drama);
+  assert.ok(qaIssues.some((q) => q.ruleId === 'machine-visual-provenance-ungrounded'));
+});
+
+test('22. Batch 1.5 (A4, A5, A6) State Variant Table, Location Spatial One-Time Lock & Cartridge Granularity Criterion', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const commercial = getCartridgeById('skill-commercial-package')!;
+  const proj = buildTestProject('skill-drama-package');
+
+  // A4: Out-of-table state in shot.assetStates MUST fail validator & QA; registered state passes
+  const badStateProj: Project = {
+    ...proj,
+    episodes: [
+      {
+        ...proj.episodes[0],
+        shots: [
+          {
+            ...proj.episodes[0].shots[0],
+            assetStates: { 'ast-char-1': '临场编造的战损血衣状态' },
+          },
+        ],
+      },
+    ],
+  };
+  const a4StageErrs = validateStageArtifact(badStateProj, 'director_storyboard', badStateProj.episodes[0]);
+  assert.ok(a4StageErrs.some((e) => e.message.includes('状态变体表（A4）')));
+  const a4Qa = runGovernanceQA(badStateProj, drama);
+  assert.ok(a4Qa.some((q) => q.ruleId === 'machine-unregistered-asset-state'));
+
+  const goodStateProj: Project = {
+    ...proj,
+    episodes: [
+      {
+        ...proj.episodes[0],
+        shots: [
+          {
+            ...proj.episodes[0].shots[0],
+            assetStates: { 'ast-char-1': '常态干燥' },
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(validateStageArtifact(goodStateProj, 'director_storyboard', goodStateProj.episodes[0]).length, 0);
+
+  // A5: Unbound locationAssetId or left/right landmark flip triggers spatial inheritance failure
+  const driftedSceneProj: Project = {
+    ...proj,
+    episodes: [
+      {
+        ...proj.episodes[0],
+        scenes: [
+          proj.episodes[0].scenes[0],
+          {
+            ...proj.episodes[0].scenes[0],
+            id: 'SC-02',
+            order: 2,
+            spatialLayout: '雨窗在右侧，铁门在左侧', // flipped left/right!
+          },
+          {
+            ...proj.episodes[0].scenes[0],
+            id: 'SC-03',
+            order: 3,
+            locationAssetId: '', // unbound!
+          },
+        ],
+      },
+    ],
+  };
+  const spIssues = validateSceneSpatialInheritance(driftedSceneProj);
+  assert.ok(spIssues.some((i) => i.kind === 'spatial_drift' && i.sceneId === 'SC-02'));
+  assert.ok(spIssues.some((i) => i.kind === 'unbound' && i.sceneId === 'SC-03'));
+  const a5Qa = runGovernanceQA(driftedSceneProj, drama);
+  assert.ok(a5Qa.some((q) => q.ruleId === 'machine-scene-spatial-drift'));
+  assert.ok(a5Qa.some((q) => q.ruleId === 'machine-scene-location-unbound'));
+
+  // A6: Cartridge carries assetGranularity rule; workshop validates it; asset validator flags static sub-part assets
+  assert.ok(drama.assetGranularity?.standaloneRule);
+  assert.ok(commercial.assetGranularity?.maxStandaloneProps);
+  const missingGranCart = { ...createBlankCartridgeFromTemplate('缺失粒度带'), assetGranularity: undefined };
+  assert.ok(validateCartridgeMetaSpec(missingGranCart).some((e) => e.fieldPath.includes('assetGranularity')));
+
+  const bloatedProj: Project = {
+    ...proj,
+    assets: [
+      ...proj.assets,
+      {
+        id: 'ast-subpart-button',
+        code: 'PRP-SUB',
+        name: '大衣衣领纽扣',
+        type: 'prop',
+        version: 1,
+        status: '草稿',
+        referenceAuthority: '',
+        humanConfirmed: false,
+        tags: [],
+        summary: '大衣上的普通黑色纽扣',
+        attributes: { 材质: '树脂' },
+        attachments: [],
+        updatedAt: '2026-11-29T00:00:00Z',
+      },
+    ],
+  };
+  const granIssues = validateAssetGranularity(bloatedProj, drama);
+  assert.ok(granIssues.some((g) => g.assetId === 'ast-subpart-button'));
+  assert.ok(validateStageArtifact(bloatedProj, 'asset_production').some((e) => e.fieldPath.includes('granularityBasis')));
+});
+
+test('23. Batch 2 (S1 & S5) Literary Script Fidelity & Exposition Veto Enforcement', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const base = buildTestProject('skill-drama-package');
+
+  // S1: resolveEpisodeLiterarySource reads strictly from story.literaryScript (never raw synopsis) & slices multi-episode scripts
+  const multiEpProj: Project = {
+    ...base,
+    synopsis: '原始种子梗概（不应用于拆场）',
+    story: {
+      ...base.story,
+      literaryScript:
+        '## 第 1 集 广播室奇遇\n林深在控制室听见磁带异响。\n\n## 第 2 集 雨巷对峙\n林深在电话亭外遇见苏晚。',
+    },
+    episodes: [
+      { ...base.episodes[0], id: 'EP-01', order: 1, inputScript: '忽略的旧输入' },
+      { ...base.episodes[0], id: 'EP-02', order: 2, inputScript: '忽略的旧输入2' },
+    ],
+  };
+  const ep1Slice = resolveEpisodeLiterarySource(multiEpProj, multiEpProj.episodes[0]);
+  const ep2Slice = resolveEpisodeLiterarySource(multiEpProj, multiEpProj.episodes[1]);
+  assert.ok(ep1Slice.includes('广播室奇遇'));
+  assert.equal(ep1Slice.includes('电话亭'), false);
+  assert.ok(ep2Slice.includes('雨巷对峙'));
+
+  // S1: Out-of-script scene count, invented location ("走廊"), invented prop ("手枪"), and invented dialogue fail validator & QA
+  const pollutedProj: Project = {
+    ...base,
+    story: {
+      ...base.story,
+      literaryScript: '## 第一场 控制室 内 夜\n主角甲在控制室听见异常声音，按下磁带回放键。',
+    },
+    episodes: [
+      {
+        ...base.episodes[0],
+        scenes: [
+          base.episodes[0].scenes[0],
+          {
+            ...base.episodes[0].scenes[0],
+            id: 'SC-02',
+            order: 2,
+            title: '走廊追踪',
+            scriptSegment: '主角甲走进走廊，拾起桌上的手枪。',
+          },
+        ],
+        shots: [
+          {
+            ...base.episodes[0].shots[0],
+            action: '主角甲从桌底拔出一把手枪',
+            dialogue: '原来十年前的秘密全都在这盘带子里',
+          },
+        ],
+      },
+    ],
+  };
+  const s1Issues = verifyLiteraryScriptFidelity(pollutedProj, pollutedProj.episodes[0]);
+  assert.ok(s1Issues.some((i) => i.kind === 'scene_structure_mismatch'));
+  assert.ok(s1Issues.some((i) => i.kind === 'scene_out_of_script' && i.detail.includes('走廊')));
+  assert.ok(s1Issues.some((i) => i.kind === 'prop_out_of_script' && i.detail.includes('手枪')));
+  assert.ok(s1Issues.some((i) => i.kind === 'dialogue_out_of_script'));
+
+  const s1StageErrs = validateStageArtifact(
+    pollutedProj,
+    'episode_intake_breakdown',
+    pollutedProj.episodes[0]
+  );
+  assert.ok(s1StageErrs.some((e) => e.message.includes('走廊')));
+  const s1Qa = runGovernanceQA(pollutedProj, drama);
+  assert.ok(s1Qa.some((q) => q.ruleId === 'machine-s1-scene-structure-mismatch' && q.severity === 'critical'));
+  assert.ok(s1Qa.some((q) => q.ruleId === 'machine-s1-out-of-script-element' && q.severity === 'critical'));
+
+  // S5: Exposition Veto catches dialogue restating audiovisual evidence & supports confirmed strip fix
+  const s5Proj: Project = {
+    ...base,
+    story: {
+      ...base.story,
+      literaryScript:
+        '## 第一场 控制室 内 夜\n开盘磁带逆向转动，耳机放出五分钟后主角甲自己的求救声。',
+    },
+    episodes: [
+      {
+        ...base.episodes[0],
+        scenes: [
+          {
+            ...base.episodes[0].scenes[0],
+            scriptSegment:
+              '开盘磁带逆向转动放出求救声。主角甲对着空气说：“磁带正在逆向转动，这是五分钟后我的求救声。”',
+          },
+        ],
+        shots: [
+          {
+            ...base.episodes[0].shots[0],
+            action: '主角甲盯着逆向转动的磁带和五分钟求救声波纹',
+            audioNotes: '磁带逆向转动声与求救录音清晰回放',
+            dialogue: '这盘磁带在逆向转动，里面是求救录音',
+          },
+        ],
+      },
+    ],
+  };
+  const s5Violations = detectExpositionVetoViolations(s5Proj, s5Proj.episodes[0]);
+  assert.equal(s5Violations.length, 2);
+  const s5Qa = runGovernanceQA(s5Proj, drama);
+  const sceneS5Issue = s5Qa.find((q) => q.ruleId === 'machine-s5-exposition-veto' && q.targetType === 'scene');
+  const shotS5Issue = s5Qa.find((q) => q.ruleId === 'machine-s5-exposition-veto' && q.targetType === 'shot');
+  assert.ok(sceneS5Issue && sceneS5Issue.severity === 'critical');
+  assert.ok(shotS5Issue && shotS5Issue.severity === 'critical');
+
+  // Apply confirmed fixes strips both redundant exposition lines
+  let fixed = applyConfirmedQAFix({ ...s5Proj, qaIssues: s5Qa }, drama, sceneS5Issue!.id);
+  const shotIssue2 = fixed.qaIssues.find((q) => q.ruleId === 'machine-s5-exposition-veto' && q.targetType === 'shot');
+  assert.ok(shotIssue2);
+  fixed = applyConfirmedQAFix(fixed, drama, shotIssue2!.id);
+  assert.equal(detectExpositionVetoViolations(fixed, fixed.episodes[0]).length, 0);
+  assert.equal(fixed.episodes[0].shots[0].dialogue, undefined);
+  assert.equal(fixed.episodes[0].scenes[0].scriptSegment.includes('磁带正在逆向转动'), false);
+});
+
+test('24. Batch 2 (S2, S3, S4) State Ledger, ±5% Total Duration & Twist Anchor Reconciliation, and Design White Space Quota', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const base = buildTestProject('skill-drama-package');
+
+  // Add a prop asset with A1/A2 image lock + A4 stateVariants and a 3-scene 150s drama setup
+  const tapePropBase = {
+    id: 'ast-prop-tape',
+    code: 'PRP-01',
+    name: '00:20 磁带',
+    type: 'prop' as const,
+    version: 1,
+    status: '已定版' as const,
+    referenceAuthority: 'PRP-01-V1',
+    humanConfirmed: true,
+    tags: ['关键道具'],
+    summary: '7英寸银灰铝合金磁带',
+    attributes: { 材质: '拉丝铝合金' },
+    granularityBasis: 'independent_state' as const,
+    factAuthorityMode: 'image_visual_facts' as const,
+    referenceImageUrl:
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    stateVariants: [
+      { id: 'sv-idle', stateName: '静止待机', visualFacts: '盘片静止', sourceRef: 'PRP-01 / A4' },
+      { id: 'sv-spin', stateName: '逆向转动', visualFacts: '盘片高速逆转', sourceRef: 'PRP-01 / A4' },
+    ],
+    attachments: [],
+    updatedAt: '2026-12-01T00:00:00Z',
+  };
+  const tapePropAudit = buildManualAuditAndFacts({
+    asset: tapePropBase,
+    checks: [
+      { dimension: '基底材质', expectedSpec: '拉丝铝合金', observedInImage: '拉丝铝合金', matched: true },
+      { dimension: '尺寸与比例', expectedSpec: '7英寸', observedInImage: '7英寸', matched: true },
+      { dimension: '磨损与表面特征', expectedSpec: '00:20字样', observedInImage: '00:20字样', matched: true },
+    ],
+    visualFacts: {
+      factSource: 'manual_measured',
+      propFacts: {
+        actualSizeRatio: '7英寸圆盘',
+        actualColorFinish: '银灰拉丝铝合金',
+        wearAndDamageLocations: '边缘微划痕',
+        surfaceText: '手写 00:20',
+      },
+    },
+  });
+  const tapeProp = { ...tapePropBase, ...tapePropAudit };
+
+  const proj150: Project = {
+    ...base,
+    targetDurationSec: 150,
+    assets: [...base.assets, tapeProp],
+    story: {
+      ...base.story,
+      literaryScript:
+        '## 第一场 控制室 内 夜\n主角甲在控制室守夜，发现 00:20 磁带。\n## 第二场 控制室中段 内 夜\n主角甲在控制室按下 00:20 磁带回放键。\n## 第三场 控制室尾声 内 夜\n主角甲在控制室面对时间闭环。',
+    },
+    episodes: [
+      {
+        ...base.episodes[0],
+        castAssetIds: ['ast-char-1', 'ast-prop-tape'],
+        scenes: [
+          { ...base.episodes[0].scenes[0], id: 'SC-01', order: 1, title: '控制室开场', scriptSegment: '主角甲守夜，桌面放着 00:20 磁带。', referencedAssetIds: ['ast-loc-1', 'ast-char-1', 'ast-prop-tape'] },
+          { ...base.episodes[0].scenes[0], id: 'SC-02', order: 2, title: '控制室中段反转', scriptSegment: '00:20 磁带逆向转动。', referencedAssetIds: ['ast-loc-1', 'ast-char-1', 'ast-prop-tape'] },
+          { ...base.episodes[0].scenes[0], id: 'SC-03', order: 3, title: '控制室抉择', scriptSegment: '主角甲停在桌前。', referencedAssetIds: ['ast-loc-1', 'ast-char-1', 'ast-prop-tape'] },
+        ],
+        shots: [],
+        typeExtensions: {},
+      },
+    ],
+  };
+
+  // S3 + S2: Lock structure plan and build structured state ledger
+  const lockedEp = finalizeEpisodeStructureAndLedger(proj150, proj150.episodes[0], drama);
+  assert.equal(lockedEp.structureLock?.locked, true);
+  assert.equal(lockedEp.structureLock?.lockedTotalDurationSec, 150);
+  const allocSum = lockedEp.structureLock!.sceneAllocations.reduce((s, a) => s + a.allocatedSec, 0);
+  assert.equal(allocSum, 150);
+  assert.equal(lockedEp.structureLock?.twistAnchorTimeSec, 90);
+  assert.equal(lockedEp.structureLock?.twistAnchorLabel?.startsWith('01:30'), true);
+  assert.ok(lockedEp.typeExtensions.twistAnchor.includes('01:30'));
+
+  // S2: Verify all 4 categories in State Ledger and A4/A5 linkage
+  const ledger = lockedEp.stateLedger ?? [];
+  assert.ok(ledger.some((e) => e.category === 'location_binding' && e.locationAssetId === 'ast-loc-1'));
+  assert.ok(ledger.some((e) => e.category === 'lighting_state'));
+  assert.ok(ledger.some((e) => e.category === 'prop_state' && e.subjectId === 'ast-prop-tape'));
+  assert.ok(ledger.some((e) => e.category === 'wardrobe_accessory' && e.subjectId === 'ast-char-1'));
+  assert.ok(ledger.every((e) => Boolean(e.sourceRef.trim())));
+
+  // Build shots spanning 3 scenes totaling 147s (-2%, within ±5%) with valid ledger refs & aligned twistAnchor
+  const makeShot = (idx: number, sceneId: string, durationSec: number, state?: string): Shot => {
+    const baseShot = base.episodes[0].shots[0];
+    const linked = ['ast-loc-1', 'ast-char-1', 'ast-prop-tape'];
+    return {
+      ...baseShot,
+      id: `sh-s3-${idx}`,
+      code: `S0${idx}-SH01`,
+      sceneId,
+      order: idx,
+      durationSec,
+      action: '主角甲身穿深炭灰大衣站在控制室控制台前',
+      linkedAssetIds: linked,
+      ...(state ? { assetStates: { 'ast-prop-tape': state } } : {}),
+      stateLedgerRefs: resolveDefaultShotLedgerRefs(lockedEp, sceneId, linked),
+    };
+  };
+
+  // 45 + 55 + 47 = 147s (-2% vs 150s), SC-02 spans 45s..100s containing 90s (01:30)
+  const compliantEpBase = {
+    ...lockedEp,
+    shots: [
+      makeShot(1, 'SC-01', 45, '静止待机'),
+      makeShot(2, 'SC-02', 55, '逆向转动'),
+      makeShot(3, 'SC-03', 47),
+    ],
+  };
+  const compliantEp = {
+    ...compliantEpBase,
+    shots: compliantEpBase.shots.map((sh) => {
+      const compiled = compileShotPrompt(proj150, compliantEpBase, sh, drama);
+      return {
+        ...sh,
+        promptVersions: [
+          {
+            id: `pv-${sh.id}`,
+            version: 1,
+            createdAt: '2026-12-01T00:00:00Z',
+            author: '确定性编译器',
+            note: 'S2/S3 测试编译',
+            sourceHash: compiled.sourceHash,
+            isManualOverride: false,
+            masterPrompt: compiled.masterPrompt,
+            negativeConstraints: compiled.negativeConstraints,
+            continuityConstraints: compiled.continuityConstraints,
+          },
+        ],
+      };
+    }),
+  };
+  const compliantProj: Project = { ...proj150, episodes: [compliantEp] };
+  assert.equal(validateStageArtifact(compliantProj, 'director_storyboard', compliantEp).length, 0);
+  const compiledWithLedger = compileShotPrompt(compliantProj, compliantEp, compliantEp.shots[0], drama);
+  assert.ok(compiledWithLedger.continuityConstraints.includes('状态线台账'));
+
+  // S3 Rejection Case 1: 125s vs 150s (-16.7% -> exceeds ±5%!) MUST fail validator & QA
+  const underDurationEp = {
+    ...compliantEp,
+    shots: [
+      makeShot(1, 'SC-01', 40),
+      makeShot(2, 'SC-02', 55),
+      makeShot(3, 'SC-03', 30), // total = 125s (-16.7%)
+    ],
+  };
+  const underProj: Project = { ...proj150, episodes: [underDurationEp] };
+  const reconUnder = reconcileEpisodeStructureDuration(underProj, underDurationEp, drama);
+  assert.equal(reconUnder.withinTolerance, false);
+  assert.ok(
+    validateStageArtifact(underProj, 'director_storyboard', underDurationEp).some((e) =>
+      e.fieldPath.endsWith('.durationSec')
+    )
+  );
+  assert.ok(
+    runGovernanceQA(underProj, drama).some(
+      (q) => q.ruleId === 'machine-s3-duration-reconciliation' && q.severity === 'critical'
+    )
+  );
+
+  // S3 Rejection Case 2: Misplaced twistAnchor (00:15 vs locked 01:30) MUST fail validator & QA
+  const badTwistEp = {
+    ...compliantEp,
+    typeExtensions: { twistAnchor: '00:15 磁带自行启动' },
+  };
+  const badTwistProj: Project = { ...proj150, episodes: [badTwistEp] };
+  assert.ok(
+    validateStageArtifact(badTwistProj, 'director_storyboard', badTwistEp).some((e) =>
+      e.fieldPath.includes('twistAnchor')
+    )
+  );
+  assert.ok(
+    runGovernanceQA(badTwistProj, drama).some(
+      (q) => q.ruleId === 'machine-s3-twist-anchor-mismatch' && q.severity === 'critical'
+    )
+  );
+
+  // S2 Failure: Shot without stateLedgerRefs OR misaligned locationAssetId MUST fail QA
+  const badShotEp = {
+    ...compliantEp,
+    shots: [
+      { ...compliantEp.shots[0], stateLedgerRefs: [] },
+      compliantEp.shots[1],
+      compliantEp.shots[2],
+    ],
+    scenes: [
+      { ...compliantEp.scenes[0], locationAssetId: '' }, // unbound!
+      compliantEp.scenes[1],
+      compliantEp.scenes[2],
+    ],
+  };
+  const badS2Qa = runGovernanceQA({ ...proj150, episodes: [badShotEp] }, drama);
+  assert.ok(badS2Qa.some((q) => q.ruleId === 'machine-s2-shot-missing-ledger-ref' && q.severity === 'critical'));
+  assert.ok(badS2Qa.some((q) => q.ruleId === 'machine-scene-location-unbound' && q.severity === 'critical'));
+
+  // S4: Unclosed prop state line warns before white-space registration, and is EXEMPTED from QA defects after registering "设计留白"
+  const unclosedLedgerEp = {
+    ...compliantEp,
+    stateLedger: (compliantEp.stateLedger ?? []).map((e) =>
+      e.subjectId === 'ast-prop-tape'
+        ? { ...e, currentState: '逆向转动', resolvedInSceneId: undefined }
+        : e
+    ),
+  };
+  const qaBeforeWhiteSpace = runGovernanceQA({ ...proj150, episodes: [unclosedLedgerEp] }, drama);
+  assert.ok(qaBeforeWhiteSpace.some((q) => q.ruleId === 'machine-s2-unclosed-state-line'));
+
+  const whiteSpaceLedger = markStateLineAsDesignWhiteSpace(
+    unclosedLedgerEp.stateLedger,
+    'SL-PRP-ast-prop-tape',
+    'S4 设计留白：00:20 磁带起源与去向刻意不回收，延续全片宿命余韵'
+  );
+  const whiteSpaceEpRaw = { ...unclosedLedgerEp, stateLedger: whiteSpaceLedger };
+  const whiteSpaceEp = {
+    ...whiteSpaceEpRaw,
+    shots: whiteSpaceEpRaw.shots.map((sh) => {
+      const compiled = compileShotPrompt(proj150, whiteSpaceEpRaw, sh, drama);
+      return {
+        ...sh,
+        promptVersions: [
+          {
+            id: `pv-ws-${sh.id}`,
+            version: 1,
+            createdAt: '2026-12-01T00:00:00Z',
+            author: '确定性编译器',
+            note: 'S4 留白状态同步重编译',
+            sourceHash: compiled.sourceHash,
+            isManualOverride: false,
+            masterPrompt: compiled.masterPrompt,
+            negativeConstraints: compiled.negativeConstraints,
+            continuityConstraints: compiled.continuityConstraints,
+          },
+        ],
+      };
+    }),
+  };
+  const whiteSpaceProj: Project = { ...proj150, episodes: [whiteSpaceEp] };
+  const qaAfterWhiteSpace = runGovernanceQA(whiteSpaceProj, drama);
+  assert.equal(qaAfterWhiteSpace.some((q) => q.ruleId === 'machine-s2-unclosed-state-line'), false);
+  assert.equal(qaAfterWhiteSpace.filter((q) => q.severity === 'critical').length, 0);
+  const quota = summarizeDesignWhiteSpaceQuota(whiteSpaceProj);
+  assert.equal(quota.totalWhiteSpaceCount, 1);
+  assert.equal(quota.allReasonsProvided, true);
+});
+
+test('25. Batch 3 Craft & Performance Layer Gates (P2/P3 & D1-D4): pure-adj ban, three-piece expansion, H3 injection, global locks, cliché blacklist & lens grammar', () => {
+  const drama = getCartridgeById('skill-drama-package')!;
+  const proj = buildTestProject('skill-drama-package');
+  const ep = proj.episodes[0];
+  const sh1 = ep.shots[0];
+
+  // Compile deterministic English H3 prompts from pure-English LLM narrative segments
+  ep.shots = ep.shots.map((sh, idx) => {
+    const compiled = compileShotPrompt(proj, ep, sh, drama);
+    const rawLlmDraft = [
+      `subject_definitions:`,
+      `<Subject 1> is the dimly lit late-night broadcast studio with amber console meters from <Picture 1>.`,
+      ``,
+      `summary: [reference generation] A ${sh.durationSec.toFixed(2)}s live-action 47 deg FOV shot inside the radio booth.`,
+      ``,
+      `detailed_description: [Shot 1] Live-action physical photography inside <Subject 1>. <Subject 2> taps the wooden console edge with right index finger, lowers shoulders, holds gaze toward the rain-streaked window on frame left for two seconds, then inhales lightly and lowers eyelashes toward the VU meter under 2800K warm desk lamp and 5600K cool rain light.`,
+      ``,
+      `overall_soundscape: Steady rain pattering against glass window and subtle analog console hum.`,
+      ``,
+      `non_diegetic_music: drifting low cello`,
+    ].join('\n');
+    const h3En = compileMinimaxH3Prompt({
+      project: proj,
+      episode: ep,
+      shot: sh,
+      cartridge: drama,
+      rawLlmH3Prompt: rawLlmDraft,
+      shotOrderOverride: idx + 1,
+    });
+    return {
+      ...sh,
+      promptVersions: [
+        {
+          id: `pv-${sh.id}`,
+          version: 1,
+          createdAt: '2026-12-01T00:00:00Z',
+          author: '确定性编译器',
+          note: 'Batch 3 确定性编译',
+          sourceHash: compiled.sourceHash,
+          isManualOverride: false,
+          masterPrompt: compiled.masterPrompt,
+          negativeConstraints: compiled.negativeConstraints,
+          continuityConstraints: compiled.continuityConstraints,
+          providerPromptsEn: {
+            minimax_h3: { prompt: h3En, sourceHash: compiled.sourceHash },
+          },
+        },
+      ],
+    };
+  });
+
+  // Compliant baseline passes both director_storyboard and prompt_compile_adapt craft gates
+  assert.equal(validateStageArtifact(proj, 'director_storyboard', ep).length, 0);
+  assert.equal(validateStageArtifact(proj, 'prompt_compile_adapt', ep).length, 0);
+
+  // D1: Second shot's H3 prompt was corrected deterministically from [Shot 1] -> [Shot 2], missing <Subject 2> filled, music locked to N/A
+  const sh2H3 = ep.shots[1].promptVersions[0].providerPromptsEn!.minimax_h3.prompt;
+  assert.ok(sh2H3.includes('detailed_description: [Shot 2]'));
+  assert.ok(sh2H3.includes('<Subject 2>'));
+  assert.ok(sh2H3.endsWith('non_diegetic_music: N/A'));
+  assert.equal(validateH3PromptCompliance(proj, ep, ep.shots[1], sh2H3, drama).length, 0);
+  const brokenH3 = sh2H3.replace('detailed_description: [Shot 2]', 'detailed_description: [Shot 1]');
+  assert.ok(
+    validateH3PromptCompliance(proj, ep, ep.shots[1], brokenH3, drama).some((i) =>
+      i.message.includes('[Shot 2]')
+    )
+  );
+
+  // P2/P3: Pure adjective ("悲伤") & abstract emotion leak are intercepted
+  const pureAdjShot: Shot = {
+    ...sh1,
+    performanceBeat: {
+      actionChain: '显得十分悲伤',
+      eyeTask: '',
+      breath: '',
+    },
+    performance: '悲伤克制',
+  };
+  const perfViolations = validateShotPerformanceCraft(proj, pureAdjShot);
+  assert.ok(perfViolations.some((v) => v.code === 'p2_pure_adjective'));
+  assert.ok(perfViolations.some((v) => v.code === 'p3_missing_three_piece'));
+  assert.ok(perfViolations.some((v) => v.code === 'p3_abstract_emotion_leak'));
+
+  // D2: Unauthorized BGM & color temp drift (4300K outside 2800K/5600K) MUST fail
+  const driftedLockShot: Shot = {
+    ...sh1,
+    lighting: '4300K 顶光冷照明',
+    audioNotes: '低鸣BGM大提琴缓缓起势',
+  };
+  const lockViolations = validateGlobalCraftLocks(proj, ep, driftedLockShot, drama);
+  assert.ok(lockViolations.some((v) => v.kind === 'music_drift'));
+  assert.ok(lockViolations.some((v) => v.kind === 'colortemp_drift'));
+
+  // D3: Cliché imagery blacklist catches 心跳重合 / 泪珠特写
+  const blacklist = drama.clicheImageryBlacklist ?? [];
+  assert.ok(blacklist.length >= 4);
+  const clicheShot: Shot = {
+    ...sh1,
+    action: '母带转动的声音渐响，与林深胸口的心跳重合在一起',
+  };
+  const hits = detectClicheImageryHits(proj, clicheShot, drama);
+  assert.ok(hits.some((h) => h.entry.term.includes('心跳同频')));
+
+  // D4: Invalid FOV (40°), buzzwords ("电影感"), compound movement, and consecutive MS -> MS MUST fail
+  const badLensShot1: Shot = { ...sh1, id: 'sh-l1', code: 'S01-SH03', order: 3, shotScale: 'MS', fovDeg: 47 };
+  const badLensShot2: Shot = {
+    ...sh1,
+    id: 'sh-l2',
+    code: 'S01-SH04',
+    order: 4,
+    shotScale: 'MS',
+    fovDeg: 40 as unknown as Shot['fovDeg'],
+    visualStyle: 'ARRI Alexa 电影感大光圈',
+    cameraMovement: '缓慢推轨',
+    action: '镜头边推边摇跟随主角移动',
+  };
+  const lensViolations = validateLensGrammar(badLensShot2, badLensShot1, drama);
+  assert.ok(lensViolations.some((v) => v.kind === 'invalid_fov'));
+  assert.ok(lensViolations.some((v) => v.kind === 'vague_equipment'));
+  assert.ok(lensViolations.some((v) => v.kind === 'compound_movement'));
+  assert.ok(lensViolations.some((v) => v.kind === 'adjacent_same_scale'));
+});
 

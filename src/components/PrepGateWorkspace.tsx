@@ -12,15 +12,21 @@ import {
 } from 'lucide-react';
 import type {
   AIPrepProposal,
+  CharacterProfile,
   Project,
   RoutingTags,
   SkillCartridge,
+  StoryData,
   UnfreezeRecord,
   VisualConstitution,
   WorkspaceView,
 } from '../types/studio';
 import { PIPELINE_STAGES } from '../machine/pipelineManifest';
-import { evaluateGreenlightGate, calculateImpactScope } from '../machine/greenlightGate';
+import {
+  evaluateGreenlightGate,
+  evaluateWritersRoomGate,
+  calculateImpactScope,
+} from '../machine/greenlightGate';
 
 interface PrepGateWorkspaceProps {
   project: Project;
@@ -44,6 +50,8 @@ interface PrepGateWorkspaceProps {
   onSelectTone: (toneId: string) => void;
   onLockTone: () => void;
   onUpdateVisualConstitution: (patch: Partial<VisualConstitution>) => void;
+  onUpdateStory?: (patch: Partial<StoryData>) => void;
+  onUpdateCharacterProfile?: (profileId: string, patch: Partial<CharacterProfile>) => void;
   onLockVisualConstitution: () => void;
   onToggleKeyDecision: (decisionId: string) => void;
   onAddKeyDecision: (topic: string, decision: string, rationale: string) => void;
@@ -72,6 +80,8 @@ export function PrepGateWorkspace({
   onSelectTone,
   onLockTone,
   onUpdateVisualConstitution,
+  onUpdateStory,
+  onUpdateCharacterProfile,
   onLockVisualConstitution,
   onToggleKeyDecision,
   onAddKeyDecision,
@@ -107,8 +117,11 @@ export function PrepGateWorkspace({
   const [newDecTopic, setNewDecTopic] = useState('');
   const [newDecContent, setNewDecContent] = useState('');
   const [newDecRationale, setNewDecRationale] = useState('');
+  const [newWhiteSpaceItem, setNewWhiteSpaceItem] = useState('');
+  const [newWhiteSpaceReason, setNewWhiteSpaceReason] = useState('');
 
   const gate = evaluateGreenlightGate(project);
+  const writersGate = evaluateWritersRoomGate(project);
   const projectSchemaFields = (cartridge?.schema.fields ?? []).filter((f) => f.level === 'project');
   const vc = project.visualConstitution;
 
@@ -374,7 +387,7 @@ export function PrepGateWorkspace({
                 </label>
               )}
 
-              {aiProposal.visualConstitutionDraft && (
+              {(aiProposal.visualConstitutionDraft || aiProposal.literaryScriptDraft) && (
                 <label className="flex items-start gap-2 p-3 bg-white border border-zinc-200 rounded-md cursor-pointer">
                   <input
                     type="checkbox"
@@ -385,17 +398,27 @@ export function PrepGateWorkspace({
                   />
                   <div className="space-y-0.5">
                     <div className="font-semibold text-zinc-900">
-                      视觉宪法初稿与项目扩展字段
+                      编剧定版稿、意象留白与视觉宪法
                       {project.visualConstitution.locked ? '（宪法已锁定，需先解冻）' : ''}
                     </div>
+                    {aiProposal.themeOneLiner && (
+                      <div className="text-[11px] text-zinc-700">
+                        主题：{aiProposal.themeOneLiner}
+                      </div>
+                    )}
                     <div className="text-[11px] text-zinc-600">
-                      光比 {aiProposal.visualConstitutionDraft.lightingRatio || '-'} · 色温{' '}
-                      {aiProposal.visualConstitutionDraft.colorTempSpec || '-'} · 焦段{' '}
-                      {aiProposal.visualConstitutionDraft.focalLengthSpec || '-'}
+                      定版稿 {aiProposal.literaryScriptDraft?.length ?? 0} 字 · 意象「
+                      {aiProposal.imagerySystemDraft?.systemName || '-'}」· 留白{' '}
+                      {aiProposal.whiteSpaceDraft?.length ?? 0} 项 · 增删理由{' '}
+                      {aiProposal.adaptationLogDraft?.length ?? 0} 条
                     </div>
-                    <div className="text-[11px] text-zinc-500 line-clamp-2">
-                      {aiProposal.visualConstitutionDraft.colorScript}
-                    </div>
+                    {aiProposal.visualConstitutionDraft && (
+                      <div className="text-[11px] text-zinc-500 line-clamp-2">
+                        光比 {aiProposal.visualConstitutionDraft.lightingRatio || '-'} · 色温{' '}
+                        {aiProposal.visualConstitutionDraft.colorTempSpec || '-'} ·{' '}
+                        {aiProposal.visualConstitutionDraft.colorScript}
+                      </div>
+                    )}
                   </div>
                 </label>
               )}
@@ -810,6 +833,201 @@ export function PrepGateWorkspace({
       </section>
       )}
 
+      {/* 3b. Writers' Room Taste Gate & Finalized Literary Artifacts (W1-W4 / P1) */}
+      <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-[14px] font-semibold text-zinc-900">
+              编剧部定版工坊与品味四门（W1–W4 / P1）
+            </h2>
+            <p className="text-[12px] text-zinc-500 mt-0.5">
+              以创作种子产出文学剧本定版稿、单一意象体系与留白清单；增删须附指向主题的理由，品味四门全绿才可定稿。
+            </p>
+          </div>
+          <span
+            className={`text-[12px] font-medium px-2.5 py-1 rounded border ${
+              writersGate.passed
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
+            }`}
+          >
+            {writersGate.passed ? '品味门全绿通过' : `尚有 ${writersGate.blockers.length} 项待补`}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          {writersGate.checks.map((ck) => (
+            <div
+              key={ck.key}
+              className={`rounded-md border px-3 py-2 text-[11px] ${
+                ck.passed
+                  ? 'border-emerald-200 bg-emerald-50/50 text-emerald-900'
+                  : 'border-amber-200 bg-amber-50/70 text-amber-900'
+              }`}
+            >
+              <div className="font-semibold">{ck.label}</div>
+              <div className="mt-0.5 opacity-90">{ck.detail}</div>
+            </div>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+              W3① 一句话核心主题（≤120字）
+            </label>
+            <input
+              type="text"
+              disabled={vc.locked}
+              value={project.story.themeOneLiner ?? vc.coreTheme}
+              onChange={(e) => {
+                onUpdateStory?.({ themeOneLiner: e.target.value, themeStatement: e.target.value });
+                onUpdateVisualConstitution({ coreTheme: e.target.value });
+              }}
+              placeholder="用一句话说清本片真正想表达的核心主题…"
+              className="w-full h-9 px-3 text-[12px] border border-zinc-200 rounded-md disabled:bg-zinc-50"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+              W3② 单一核心意象体系名称与核心意象（斜杠分隔）
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                disabled={vc.locked}
+                value={project.story.imagerySystem?.systemName ?? ''}
+                onChange={(e) =>
+                  onUpdateStory?.({
+                    imagerySystem: {
+                      systemName: e.target.value,
+                      coreMotifs: project.story.imagerySystem?.coreMotifs ?? [],
+                      conflictFreeNote: project.story.imagerySystem?.conflictFreeNote ?? '',
+                    },
+                  })
+                }
+                placeholder="体系名（如：模拟磁带时间孤岛）"
+                className="h-9 px-2.5 text-[12px] border border-zinc-200 rounded-md disabled:bg-zinc-50"
+              />
+              <input
+                type="text"
+                disabled={vc.locked}
+                value={(project.story.imagerySystem?.coreMotifs ?? []).join(' / ')}
+                onChange={(e) =>
+                  onUpdateStory?.({
+                    imagerySystem: {
+                      systemName: project.story.imagerySystem?.systemName ?? '',
+                      coreMotifs: e.target.value
+                        .split(/[/、,，]/)
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                      conflictFreeNote:
+                        project.story.imagerySystem?.conflictFreeNote || '全片统一物理意象体系',
+                    },
+                  })
+                }
+                placeholder="意象1 / 意象2"
+                className="h-9 px-2.5 text-[12px] border border-zinc-200 rounded-md disabled:bg-zinc-50"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+            W1 文学剧本定版稿（下游拆场唯一文本定版）
+          </label>
+          <textarea
+            rows={4}
+            disabled={vc.locked}
+            value={project.story.literaryScript ?? ''}
+            onChange={(e) => onUpdateStory?.({ literaryScript: e.target.value })}
+            placeholder="编剧部产出的完整文学剧本定版稿（可由 AI 筹备解析从一句话种子扩写定稿）…"
+            className="w-full p-2.5 text-[12px] border border-zinc-200 rounded-md disabled:bg-zinc-50 leading-relaxed"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="border border-zinc-200 rounded-md p-3 space-y-2">
+            <div className="text-[12px] font-semibold text-zinc-900">
+              W3④ 留白清单（本可解释、决定不解释）
+            </div>
+            {(project.story.whiteSpaceList ?? []).map((ws) => (
+              <div key={ws.id} className="text-[11px] bg-zinc-50 border border-zinc-200 rounded p-2">
+                <div className="font-medium text-zinc-900">{ws.item}</div>
+                <div className="text-zinc-500 mt-0.5">不解释理由：{ws.deliberateReason}</div>
+              </div>
+            ))}
+            {!vc.locked && (
+              <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                <input
+                  type="text"
+                  value={newWhiteSpaceItem}
+                  onChange={(e) => setNewWhiteSpaceItem(e.target.value)}
+                  placeholder="留白设定（本可解释的事）"
+                  className="flex-1 h-8 px-2 text-[11px] border border-zinc-200 rounded"
+                />
+                <input
+                  type="text"
+                  value={newWhiteSpaceReason}
+                  onChange={(e) => setNewWhiteSpaceReason(e.target.value)}
+                  placeholder="决定不解释的理由"
+                  className="flex-1 h-8 px-2 text-[11px] border border-zinc-200 rounded"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!newWhiteSpaceItem.trim() || !newWhiteSpaceReason.trim()) return;
+                    onUpdateStory?.({
+                      whiteSpaceList: [
+                        ...(project.story.whiteSpaceList ?? []),
+                        {
+                          id: `ws-${Date.now().toString(36)}`,
+                          item: newWhiteSpaceItem.trim(),
+                          deliberateReason: newWhiteSpaceReason.trim(),
+                        },
+                      ],
+                    });
+                    setNewWhiteSpaceItem('');
+                    setNewWhiteSpaceReason('');
+                  }}
+                  className="h-8 px-2.5 text-[11px] font-medium bg-zinc-900 text-white rounded shrink-0"
+                >
+                  添加留白
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="border border-zinc-200 rounded-md p-3 space-y-2">
+            <div className="text-[12px] font-semibold text-zinc-900">
+              W2 编剧增删改写记录（每条须附主题理由）
+            </div>
+            {(project.story.adaptationLog ?? []).length === 0 ? (
+              <div className="text-[11px] text-zinc-500">暂无相对于种子的增删改写登记。</div>
+            ) : (
+              (project.story.adaptationLog ?? []).map((entry) => (
+                <div
+                  key={entry.id}
+                  className={`text-[11px] rounded p-2 border ${
+                    entry.themeRationale.trim()
+                      ? 'bg-zinc-50 border-zinc-200'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  <div className="font-medium">
+                    [{entry.changeType}] {entry.target}：{entry.detail}
+                  </div>
+                  <div className="mt-0.5 opacity-80">
+                    主题理由：{entry.themeRationale.trim() || '⚠ 缺失主题理由（W2 退回项）'}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* 4. Visual Constitution & Cartridge Project Schema Extensions */}
       <section className="bg-white border border-zinc-200 rounded-lg p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -933,6 +1151,100 @@ export function PrepGateWorkspace({
           </div>
         </div>
 
+        {/* D2 Global Craft Locks Table */}
+        <div className="pt-4 border-t border-zinc-200 space-y-3">
+          <div className="text-[12px] font-semibold text-zinc-900">
+            D2 全局工艺锁定表（音乐 / 光位基线 / 色温配额，全片锁定后修饰层仅引用）
+          </div>
+          {(() => {
+            const locks = vc.globalLocks ?? {
+              musicPolicy: 'none_na' as const,
+              musicDefaultCue: 'N/A',
+              lightingBaseline: vc.lightingRules,
+              colorTempQuota: vc.colorTempSpec.match(/\d{4,5}K/gi) ?? [],
+            };
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    全片音乐策略（musicPolicy / defaultCue）
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      disabled={vc.locked}
+                      value={locks.musicPolicy}
+                      onChange={(e) => {
+                        const nextPolicy = e.target.value as typeof locks.musicPolicy;
+                        onUpdateVisualConstitution({
+                          globalLocks: {
+                            ...locks,
+                            musicPolicy: nextPolicy,
+                            musicDefaultCue:
+                              nextPolicy === 'none_na' ? 'N/A' : locks.musicDefaultCue || '克制环境铺垫',
+                          },
+                        });
+                      }}
+                      className="h-9 px-2 text-[12px] bg-white border border-zinc-200 rounded-md disabled:bg-zinc-50"
+                    >
+                      <option value="none_na">全片 N/A 无配乐</option>
+                      <option value="scene_arc">按场次锁定弧线</option>
+                      <option value="diegetic_only">仅场内实景声</option>
+                    </select>
+                    <input
+                      type="text"
+                      disabled={vc.locked}
+                      value={locks.musicDefaultCue}
+                      onChange={(e) =>
+                        onUpdateVisualConstitution({
+                          globalLocks: { ...locks, musicDefaultCue: e.target.value },
+                        })
+                      }
+                      className="h-9 px-2.5 text-[12px] font-mono border border-zinc-200 rounded-md disabled:bg-zinc-50"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    光位基线锁定（lightingBaseline）
+                  </label>
+                  <input
+                    type="text"
+                    disabled={vc.locked}
+                    value={locks.lightingBaseline}
+                    onChange={(e) =>
+                      onUpdateVisualConstitution({
+                        globalLocks: { ...locks, lightingBaseline: e.target.value },
+                      })
+                    }
+                    className="w-full h-9 px-2.5 text-[12px] border border-zinc-200 rounded-md disabled:bg-zinc-50"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    允许色温配额（如 2800K / 5600K）
+                  </label>
+                  <input
+                    type="text"
+                    disabled={vc.locked}
+                    value={locks.colorTempQuota.join(' / ')}
+                    onChange={(e) =>
+                      onUpdateVisualConstitution({
+                        globalLocks: {
+                          ...locks,
+                          colorTempQuota: (e.target.value.match(/\d{4,5}K/gi) ?? []).map((t) =>
+                            t.toUpperCase()
+                          ),
+                        },
+                      })
+                    }
+                    className="w-full h-9 px-2.5 text-[12px] font-mono border border-zinc-200 rounded-md disabled:bg-zinc-50"
+                  />
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+
         {/* Dynamic Project-level Cartridge Schema Fields */}
         {cartridge && projectSchemaFields.length > 0 && (
           <div className="pt-4 border-t border-zinc-200 space-y-3">
@@ -1042,7 +1354,7 @@ export function PrepGateWorkspace({
 
           <div className="space-y-3">
             <div className="text-[12px] font-semibold text-zinc-900">
-              人物档案（严格从给定剧情提取，缺项留空）
+              人物小传（W4/P1：必填无用细节与四维表演基线；未给定履历留空）
             </div>
             {project.characterProfiles.length === 0 ? (
               <div className="border border-dashed border-zinc-200 rounded-md p-6 text-center text-[12px] text-zinc-500">
@@ -1051,14 +1363,68 @@ export function PrepGateWorkspace({
             ) : (
               <div className="space-y-2.5">
                 {project.characterProfiles.map((cp) => (
-                  <div key={cp.id} className="border border-zinc-200 rounded-md p-3 space-y-1">
+                  <div key={cp.id} className="border border-zinc-200 rounded-md p-3 space-y-1.5">
                     <div className="flex items-center justify-between">
                       <span className="text-[13px] font-semibold text-zinc-900">{cp.name}</span>
                       <span className="text-[11px] text-zinc-500">{cp.roleSummary}</span>
                     </div>
                     <div className="text-[12px] text-zinc-700">
                       <span className="text-zinc-400">动机：</span>
-                      {cp.motivationFromScript || '（原文未写，留空）'}
+                      {cp.motivationFromScript || '（种子未写，留空）'}
+                    </div>
+                    <div className="text-[11px] text-zinc-700">
+                      <span className="text-zinc-500 font-medium">无用细节（W3③）：</span>
+                      {onUpdateCharacterProfile && !vc.locked ? (
+                        <input
+                          type="text"
+                          value={cp.uselessDetail ?? ''}
+                          onChange={(e) =>
+                            onUpdateCharacterProfile(cp.id, { uselessDetail: e.target.value })
+                          }
+                          placeholder="写一处与剧情无关的人性细节…"
+                          className="mt-1 w-full h-7 px-2 text-[11px] border border-zinc-200 rounded"
+                        />
+                      ) : (
+                        cp.uselessDetail || '（待补全无用细节）'
+                      )}
+                    </div>
+                    <div className="text-[11px] text-zinc-700 bg-zinc-50 border border-zinc-200 rounded p-2 space-y-1">
+                      <div className="font-medium text-zinc-800">表演基线（P1）：</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            ['rhythm', '节奏'],
+                            ['voiceTexture', '声线质地'],
+                            ['habitualAction', '习惯动作'],
+                            ['emotionExternalization', '情绪外化方式'],
+                          ] as const
+                        ).map(([pbKey, pbLabel]) => {
+                          const currentPb = cp.performanceBaseline ?? {
+                            rhythm: '',
+                            voiceTexture: '',
+                            habitualAction: '',
+                            emotionExternalization: '',
+                          };
+                          return onUpdateCharacterProfile && !vc.locked ? (
+                            <input
+                              key={pbKey}
+                              type="text"
+                              value={currentPb[pbKey]}
+                              onChange={(e) =>
+                                onUpdateCharacterProfile(cp.id, {
+                                  performanceBaseline: { ...currentPb, [pbKey]: e.target.value },
+                                })
+                              }
+                              placeholder={`${pbLabel}（必填）`}
+                              className="h-7 px-2 text-[11px] bg-white border border-zinc-200 rounded"
+                            />
+                          ) : (
+                            <div key={pbKey}>
+                              {pbLabel}：{currentPb[pbKey] || '待补'}
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                     {(cp.want || cp.need || cp.arc || cp.contradiction) && (
                       <div className="text-[11px] text-zinc-600 space-y-0.5 pt-0.5">
@@ -1070,7 +1436,7 @@ export function PrepGateWorkspace({
                     )}
                     <div className="text-[12px] text-zinc-700">
                       <span className="text-zinc-400">视觉锚点：</span>
-                      {cp.visualAnchorFromScript || '（原文未写，留空）'}
+                      {cp.visualAnchorFromScript || '（种子未写，留空）'}
                     </div>
                     <div className="text-[11px] text-zinc-400">出处引文：{cp.sourceQuote}</div>
                   </div>

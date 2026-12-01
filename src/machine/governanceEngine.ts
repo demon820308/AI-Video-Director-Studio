@@ -20,13 +20,42 @@ import {
   HOMOGRAPH_RISK_REGEX,
   LIP_PRESS_REGEX,
   NON_DIALOGUE_QUOTE_REGEX,
+  compileMinimaxH3Prompt,
   compileShotPrompt,
   computeDeterministicHash,
   deriveNegativeConstraints,
+  detectClicheImageryHits,
   getActivePromptVersion,
   isCharacterTurnaroundAssetType,
   isPromptStale,
+  resolveGlobalCraftLocks,
+  resolveShotFovDeg,
+  resolveShotMusicCue,
+  validateGlobalCraftLocks,
+  validateH3PromptCompliance,
+  validateLensGrammar,
+  validateShotPerformanceCraft,
 } from './compileEngine';
+import { evaluateWritersRoomGate } from './greenlightGate';
+import {
+  evaluateAssetImageLockGate,
+  formatLocationSpatialBaseline,
+  validateAssetGranularity,
+  validateSceneSpatialInheritance,
+  verifyDownstreamVisualProvenance,
+} from './assetVisionEngine';
+import {
+  applyStructureLockToEpisode,
+  computeLockedEpisodeStructurePlan,
+  detectExpositionVetoViolations,
+  markStateLineAsDesignWhiteSpace,
+  pruneExpositionDialogueInSceneSegment,
+  reconcileEpisodeStructureDuration,
+  resolveDefaultShotLedgerRefs,
+  syncEpisodeStateLedger,
+  validateStateLedgerCompliance,
+  verifyLiteraryScriptFidelity,
+} from './structureEngine';
 import { detectStylePlaybookColorConflict } from './stylePlaybooks';
 
 export interface ArtifactValidationError {
@@ -111,6 +140,12 @@ export function validateStageArtifact(
     if (!project.visualConstitution.locked) {
       errors.push({ fieldPath: 'visualConstitution.locked', message: '视觉宪法尚未人工定稿锁定' });
     }
+    const writersGate = evaluateWritersRoomGate(project);
+    for (const item of writersGate.checks) {
+      if (!item.passed) {
+        errors.push({ fieldPath: `writersRoom.${item.key}`, message: `${item.label}：${item.detail}` });
+      }
+    }
   } else if (stageId === 'asset_production') {
     if (project.assets.length === 0) {
       errors.push({ fieldPath: 'project.assets', message: '至少需要 1 项已建档资产' });
@@ -121,10 +156,28 @@ export function validateStageArtifact(
       if (!VALID_ASSET_TYPES.has(a.type)) {
         errors.push({ fieldPath: `assets[${idx}].type`, message: `资产类型非法「${String(a.type)}」` });
       }
+      if (a.status === '已定版') {
+        const imgGate = evaluateAssetImageLockGate(a);
+        if (!imgGate.passed) {
+          errors.push({
+            fieldPath: `assets[${idx}].imageAudit`,
+            message: `${a.code}「${a.name}」未过图定版门：${imgGate.blockers.join('；')}`,
+          });
+        }
+      }
     });
+    for (const granIssue of validateAssetGranularity(project, project.pinnedCartridgeSnapshot ?? null)) {
+      errors.push({
+        fieldPath: `assets.${granIssue.assetCode}.granularityBasis`,
+        message: granIssue.detail,
+      });
+    }
   } else if (stageId === 'episode_intake_breakdown' && episode) {
-    if (!episode.inputScript.trim() && !project.synopsis.trim()) {
-      errors.push({ fieldPath: `${episode.id}.inputScript`, message: '本集输入剧情不能为空' });
+    if (!project.story?.literaryScript?.trim()) {
+      errors.push({
+        fieldPath: 'story.literaryScript',
+        message: '缺少编剧部文学剧本定版稿（story.literaryScript），S1 拆场仅对编剧定版稿负责',
+      });
     }
     if (!episode.castConfirmed) {
       errors.push({ fieldPath: `${episode.id}.castConfirmed`, message: '本集出场表尚未人工确认' });
@@ -139,6 +192,51 @@ export function validateStageArtifact(
         errors.push({ fieldPath: `${episode.id}.scenes[${idx}].intExt`, message: `内外景取值非法「${String(sc.intExt)}」` });
       }
     });
+    for (const spIssue of validateSceneSpatialInheritance(project, episode)) {
+      errors.push({
+        fieldPath:
+          spIssue.kind === 'unbound'
+            ? `${episode.id}.scenes.${spIssue.sceneId}.locationAssetId`
+            : `${episode.id}.scenes.${spIssue.sceneId}.spatialLayout`,
+        message: spIssue.detail,
+      });
+    }
+    // S1: Literary script structure & zero out-of-script entities
+    for (const s1Issue of verifyLiteraryScriptFidelity(project, episode)) {
+      if (s1Issue.targetType === 'shot') continue;
+      errors.push({ fieldPath: s1Issue.fieldPath, message: s1Issue.detail });
+    }
+    // S3: Structural duration/ratio/twist lock required at scene breakdown exit
+    if (episode.scenes.length > 0 && !episode.structureLock?.locked) {
+      errors.push({
+        fieldPath: `${episode.id}.structureLock`,
+        message: '结构层尚未按卡带预算与目标时长算定并锁定场配比与反转落点（S3）',
+      });
+    } else if (episode.structureLock?.locked) {
+      const recon = reconcileEpisodeStructureDuration(
+        project,
+        episode,
+        project.pinnedCartridgeSnapshot ?? null
+      );
+      if (!recon.twistAnchorMatched && recon.twistAnchorDetail) {
+        errors.push({
+          fieldPath: `${episode.id}.typeExtensions.twistAnchor`,
+          message: recon.twistAnchorDetail,
+        });
+      }
+    }
+    // S2 & S4: Critical ledger defects (never reject valid S4 designWhiteSpace)
+    for (const s2Issue of validateStateLedgerCompliance(project, episode)) {
+      if (s2Issue.severity === 'critical' && s2Issue.targetType !== 'shot') {
+        errors.push({ fieldPath: s2Issue.fieldPath, message: s2Issue.detail });
+      }
+    }
+    // S5: Exposition veto in scenes
+    for (const s5Err of detectExpositionVetoViolations(project, episode)) {
+      if (s5Err.targetType === 'scene') {
+        errors.push({ fieldPath: s5Err.fieldPath, message: s5Err.detail });
+      }
+    }
   } else if (stageId === 'director_storyboard' && episode) {
     const sceneIds = new Set(episode.scenes.map((s) => s.id));
     const assetIds = new Set(project.assets.map((a) => a.id));
@@ -186,17 +284,118 @@ export function validateStageArtifact(
         }
       }
       if (shot.assetStates) {
-        for (const stateKey of Object.keys(shot.assetStates)) {
+        for (const [stateKey, stateVal] of Object.entries(shot.assetStates)) {
           if (!assetIds.has(stateKey) && !assetNames.has(stateKey)) {
             errors.push({
               fieldPath: `${episode.id}.shots.${shot.code}.assetStates.${stateKey}`,
               message: `assetStates 引用了不存在的资产「${stateKey}」`,
             });
+            continue;
+          }
+          const matchedAsset = project.assets.find(
+            (a) => a.id === stateKey || a.name === stateKey
+          );
+          if (matchedAsset) {
+            const registered = (matchedAsset.stateVariants ?? []).some(
+              (v) => v.stateName.trim() === String(stateVal).trim()
+            );
+            if (!registered) {
+              errors.push({
+                fieldPath: `${episode.id}.shots.${shot.code}.assetStates.${stateKey}`,
+                message: `资产「${matchedAsset.code} ${matchedAsset.name}」引用的状态「${stateVal}」未在资产层状态变体表（A4）中登记`,
+              });
+            }
           }
         }
       }
     }
+    for (const provErr of verifyDownstreamVisualProvenance(project, episode)) {
+      errors.push({
+        fieldPath: provErr.fieldPath,
+        message: provErr.detail,
+      });
+    }
+    // S1: Out-of-script elements in shots
+    for (const s1Issue of verifyLiteraryScriptFidelity(project, episode)) {
+      if (s1Issue.targetType === 'shot') {
+        errors.push({ fieldPath: s1Issue.fieldPath, message: s1Issue.detail });
+      }
+    }
+    // S2 & S4: Shot ledger refs, location alignment & valid white-space exemption
+    for (const s2Issue of validateStateLedgerCompliance(project, episode)) {
+      if (s2Issue.severity === 'critical') {
+        errors.push({ fieldPath: s2Issue.fieldPath, message: s2Issue.detail });
+      }
+    }
+    // S3: ±5% Total Duration Reconciliation & Twist Anchor Alignment when Structure Lock is active
+    if (episode.structureLock?.locked && episode.shots.length > 0) {
+      const recon = reconcileEpisodeStructureDuration(
+        project,
+        episode,
+        project.pinnedCartridgeSnapshot ?? null
+      );
+      if (!recon.withinTolerance) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.durationSec`,
+          message: `S3 总时长对账不通过：实际累计 ${recon.totalActualSec}s 与锁定目标 ${recon.totalTargetSec}s 偏差 ${recon.signedDeviationPct}%（超出 ±${recon.tolerancePct}% 阈值）`,
+        });
+      }
+      if (!recon.twistAnchorMatched && recon.twistAnchorDetail) {
+        errors.push({
+          fieldPath: `${episode.id}.typeExtensions.twistAnchor`,
+          message: recon.twistAnchorDetail,
+        });
+      }
+    }
+    // S5: Exposition veto in shot dialogue
+    for (const s5Err of detectExpositionVetoViolations(project, episode)) {
+      if (s5Err.targetType === 'shot') {
+        errors.push({ fieldPath: s5Err.fieldPath, message: s5Err.detail });
+      }
+    }
+    // Batch 3 (P2/P3 + D2 + D3 + D4) Storyboard Craft Exit Gate
+    const activeCartridge = project.pinnedCartridgeSnapshot ?? null;
+    const bySceneShots = new Map<string, Shot[]>();
+    for (const sh of episode.shots) {
+      const arr = bySceneShots.get(sh.sceneId) ?? [];
+      arr.push(sh);
+      bySceneShots.set(sh.sceneId, arr);
+    }
+    const prevShotById = new Map<string, Shot>();
+    for (const list of bySceneShots.values()) {
+      const sorted = [...list].sort((a, b) => a.order - b.order);
+      for (let i = 1; i < sorted.length; i += 1) {
+        prevShotById.set(sorted[i].id, sorted[i - 1]);
+      }
+    }
+    for (const shot of episode.shots) {
+      for (const pvErr of validateShotPerformanceCraft(project, shot)) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.performanceBeat`,
+          message: pvErr.message,
+        });
+      }
+      for (const glErr of validateGlobalCraftLocks(project, episode, shot, activeCartridge)) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.${glErr.kind === 'music_drift' ? 'audioNotes' : 'lighting'}`,
+          message: glErr.message,
+        });
+      }
+      for (const clHit of detectClicheImageryHits(project, shot, activeCartridge)) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.${clHit.fieldLocation}`,
+          message: `D3 俗套意象黑名单拦截：镜头 ${shot.code} 命中「${clHit.matchedTerm}」——${clHit.imageryReplacementHint}`,
+        });
+      }
+      for (const lensErr of validateLensGrammar(shot, prevShotById.get(shot.id), activeCartridge)) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.${lensErr.kind === 'invalid_fov' ? 'fovDeg' : lensErr.kind === 'adjacent_same_scale' ? 'shotScale' : 'cameraMovement'}`,
+          message: lensErr.message,
+        });
+      }
+    }
   } else if (stageId === 'prompt_compile_adapt' && episode) {
+    const activeCartridge = project.pinnedCartridgeSnapshot ?? null;
     for (const shot of episode.shots) {
       if (!Array.isArray(shot.promptVersions) || shot.promptVersions.length === 0) {
         errors.push({
@@ -219,6 +418,50 @@ export function validateStageArtifact(
           });
         }
       });
+
+      // Batch 3 Craft Exit Gate (D1/D2/D3/D4 + P2/P3)
+      const staleCheck = isPromptStale(project, episode, shot, activeCartridge);
+      if (staleCheck.stale) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.promptVersions`,
+          message: `D1 拦截：镜头 ${shot.code} Prompt 哈希已失步（${staleCheck.promptHash} ≠ ${staleCheck.currentHash}），请先重编译同步。`,
+        });
+      }
+      for (const pvErr of validateShotPerformanceCraft(project, shot)) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.performanceBeat`,
+          message: pvErr.message,
+        });
+      }
+      for (const glErr of validateGlobalCraftLocks(project, episode, shot, activeCartridge)) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.promptVersions`,
+          message: glErr.message,
+        });
+      }
+      for (const clHit of detectClicheImageryHits(project, shot, activeCartridge)) {
+        errors.push({
+          fieldPath: `${episode.id}.shots.${shot.code}.promptVersions`,
+          message: `D3 俗套意象黑名单拦截：镜头 ${shot.code} 成词命中「${clHit.matchedTerm}」——${clHit.imageryReplacementHint}`,
+        });
+      }
+      const activePv = getActivePromptVersion(shot);
+      const h3Prompt = activePv?.providerPromptsEn?.minimax_h3?.prompt?.trim();
+      if (h3Prompt || project.preferredProviderId === 'minimax_h3') {
+        if (!h3Prompt) {
+          errors.push({
+            fieldPath: `${episode.id}.shots.${shot.code}.promptVersions.minimax_h3`,
+            message: `D1 拦截：镜头 ${shot.code} 缺少纯英文 MiniMax H3 确定性编译输出。`,
+          });
+        } else {
+          for (const h3Err of validateH3PromptCompliance(project, episode, shot, h3Prompt, activeCartridge)) {
+            errors.push({
+              fieldPath: `${episode.id}.shots.${shot.code}.promptVersions.minimax_h3`,
+              message: h3Err.message,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -567,7 +810,14 @@ export function runGovernanceQA(
             if (rule.checkType === 'action_continuity_break') {
               const prevRemoved = /摘下耳机|放下耳机/.test(`${prev.action} ${prev.outPoint}`);
               const currWearing = /戴着耳机|耳机罩在耳/.test(`${curr.action} ${curr.inPoint}`);
-              if (prevRemoved && currWearing) {
+              const hasWhiteSpaceExemption = (ep.stateLedger ?? []).some(
+                (entry) =>
+                  entry.designWhiteSpace &&
+                  Boolean(entry.designWhiteSpaceReason?.trim()) &&
+                  (curr.linkedAssetIds.includes(entry.subjectId) ||
+                    entry.subjectLabel.includes('耳机'))
+              );
+              if (prevRemoved && currWearing && !hasWhiteSpaceExemption) {
                 pushIssue({
                   id: `qa-action-${ep.id}-${curr.id}`,
                   ruleId: rule.id,
@@ -803,6 +1053,104 @@ export function runGovernanceQA(
               evidence: reasons.join('；'),
               suggestedFix: '统一景别与动作尺度、保证每镜单一核心运镜，或按文戏≤3/打斗≤5 并发事件拆镜减负。',
             });
+          }
+        }
+      }
+
+      if (rule.checkType === 'cliche_imagery_blacklist') {
+        for (const shot of ep.shots) {
+          for (const hit of detectClicheImageryHits(project, shot, cartridge)) {
+            pushIssue({
+              id: `qa-cliche-${ep.id}-${shot.id}-${hit.entry.id}`,
+              ruleId: rule.id,
+              source: 'cartridge_rule',
+              category: rule.category,
+              severity: rule.severity,
+              title: `${ep.id} ${shot.code} 命中俗套意象黑名单「${hit.matchedTerm}」`,
+              fieldPath: `${ep.id}.shots.${shot.code}.${hit.fieldLocation}`,
+              targetType: 'shot',
+              targetId: shot.id,
+              episodeId: ep.id,
+              targetLabel: `${ep.id} / ${shot.code}`,
+              evidence: `字段 ${hit.fieldLocation} 命中黑名单词「${hit.entry.term}」（匹配文本：${hit.matchedTerm}）。`,
+              suggestedFix: hit.imageryReplacementHint,
+            });
+          }
+        }
+      }
+
+      if (rule.checkType === 'performance_craft_gate') {
+        for (const shot of ep.shots) {
+          for (const pvErr of validateShotPerformanceCraft(project, shot)) {
+            pushIssue({
+              id: `qa-perf-rule-${ep.id}-${shot.id}-${pvErr.code}`,
+              ruleId: rule.id,
+              source: 'cartridge_rule',
+              category: rule.category,
+              severity: rule.severity,
+              title: pvErr.message,
+              fieldPath: `${ep.id}.shots.${shot.code}.performanceBeat`,
+              targetType: 'shot',
+              targetId: shot.id,
+              episodeId: ep.id,
+              targetLabel: `${ep.id} / ${shot.code}`,
+              evidence: pvErr.message,
+              suggestedFix: '返回拆镜层先补齐结构化表演节拍（肌肉动作链 + 眼任务 + 呼吸）并溯源至 P1 表演基线。',
+            });
+          }
+        }
+      }
+
+      if (rule.checkType === 'global_craft_lock_drift') {
+        for (const shot of ep.shots) {
+          for (const glErr of validateGlobalCraftLocks(project, ep, shot, cartridge)) {
+            pushIssue({
+              id: `qa-lock-rule-${ep.id}-${shot.id}-${glErr.kind}`,
+              ruleId: rule.id,
+              source: 'cartridge_rule',
+              category: rule.category,
+              severity: rule.severity,
+              title: glErr.message,
+              fieldPath: `${ep.id}.shots.${shot.code}.${glErr.kind === 'music_drift' ? 'audioNotes' : 'lighting'}`,
+              targetType: 'shot',
+              targetId: shot.id,
+              episodeId: ep.id,
+              targetLabel: `${ep.id} / ${shot.code}`,
+              evidence: glErr.message,
+              suggestedFix: '将本镜音乐/光位/色温对齐编剧层与结构层锁定的全局锁定表。',
+            });
+          }
+        }
+      }
+
+      if (rule.checkType === 'lens_grammar_template') {
+        const byScene = new Map<string, Shot[]>();
+        for (const sh of ep.shots) {
+          const arr = byScene.get(sh.sceneId) ?? [];
+          arr.push(sh);
+          byScene.set(sh.sceneId, arr);
+        }
+        for (const list of byScene.values()) {
+          const sorted = [...list].sort((a, b) => a.order - b.order);
+          for (let i = 0; i < sorted.length; i += 1) {
+            const prev = i > 0 ? sorted[i - 1] : undefined;
+            for (const lensErr of validateLensGrammar(sorted[i], prev, cartridge)) {
+              pushIssue({
+                id: `qa-lens-rule-${ep.id}-${sorted[i].id}-${lensErr.kind}`,
+                ruleId: rule.id,
+                source: 'cartridge_rule',
+                category: rule.category,
+                severity: rule.severity,
+                title: lensErr.message,
+                fieldPath: `${ep.id}.shots.${sorted[i].code}.shotScale`,
+                targetType: 'shot',
+                targetId: sorted[i].id,
+                episodeId: ep.id,
+                targetLabel: `${ep.id} / ${sorted[i].code}`,
+                evidence: lensErr.message,
+                suggestedFix: '使用离散 FOV（84°/63°/47°/29°/18°/12°）、拉开相邻镜景别阶梯并保持单镜单运镜。',
+              });
+            }
           }
         }
       }
@@ -1083,6 +1431,503 @@ export function runGovernanceQA(
     }
   }
 
+  // Batch 1.5 (A1/A2/A4/A5/A6) Asset Vision & Spatial Governance Rules
+  for (const asset of project.assets) {
+    const hasImg = Boolean(asset.referenceImageUrl?.trim() || asset.referenceStorageKey?.trim());
+    if (asset.status === '已定版' || asset.imageAudit?.status === 'rejected' || hasImg) {
+      const gate = evaluateAssetImageLockGate(asset);
+      if (!gate.passed) {
+        const isCritical = asset.status === '已定版' || asset.imageAudit?.status === 'rejected';
+        pushIssue({
+          id: `qa-asset-img-gate-${asset.id}`,
+          ruleId: 'machine-asset-image-gate',
+          source: 'rule_engine',
+          category: '资产图定版门与视觉事实表（A1/A2）',
+          severity: isCritical ? 'critical' : 'warning',
+          title: `资产 ${asset.code}「${asset.name}」未通过图实对账或视觉事实表校验`,
+          fieldPath: `assets.${asset.code}.imageAudit`,
+          targetType: 'asset',
+          targetId: asset.id,
+          targetLabel: `${asset.code} · ${asset.name}`,
+          evidence: gate.blockers.join('；'),
+          suggestedFix: '前往「资产档案中心」重新对账、重绘参考图或按图实测同步文字规格并补全视觉事实表。',
+        });
+      }
+    }
+  }
+
+  for (const granIssue of validateAssetGranularity(project, cartridge)) {
+    pushIssue({
+      id: `qa-gran-${granIssue.id}`,
+      ruleId: 'machine-asset-granularity',
+      source: 'rule_engine',
+      category: '资产粒度判据校验（A6）',
+      severity: 'warning',
+      title: `资产 ${granIssue.assetCode}「${granIssue.assetName}」粒度不合卡带判据`,
+      fieldPath: `assets.${granIssue.assetCode}.granularityBasis`,
+      targetType: 'asset',
+      targetId: granIssue.assetId,
+      targetLabel: `${granIssue.assetCode} · ${granIssue.assetName}`,
+      evidence: granIssue.detail,
+      suggestedFix: '在资产档案中心声明独立成档判据（能独立发生状态变化/能被独立绑定），或将该项折入母资产 subParts。',
+    });
+  }
+
+  for (const spIssue of validateSceneSpatialInheritance(project)) {
+    const loc = spIssue.locationAssetId
+      ? project.assets.find((a) => a.id === spIssue.locationAssetId)
+      : undefined;
+    pushIssue({
+      id: `qa-sp-${spIssue.id}`,
+      ruleId:
+        spIssue.kind === 'unbound' ? 'machine-scene-location-unbound' : 'machine-scene-spatial-drift',
+      source: 'rule_engine',
+      category: '场景平面一次定版与绑定（A5）',
+      severity: 'critical',
+      title:
+        spIssue.kind === 'unbound'
+          ? `${spIssue.episodeId} 场次 ${spIssue.sceneId} 场景资产绑定为空`
+          : `${spIssue.episodeId} 场次 ${spIssue.sceneId} 空间基准偏离定版场景（A5）`,
+      fieldPath:
+        spIssue.kind === 'unbound'
+          ? `${spIssue.episodeId}.scenes.${spIssue.sceneId}.locationAssetId`
+          : `${spIssue.episodeId}.scenes.${spIssue.sceneId}.spatialLayout`,
+      targetType: 'scene',
+      targetId: spIssue.sceneId,
+      episodeId: spIssue.episodeId,
+      targetLabel: `${spIssue.episodeId} / ${spIssue.sceneId} · ${spIssue.sceneTitle}`,
+      evidence: spIssue.detail,
+      suggestedFix:
+        loc?.visualFacts?.locationFacts
+          ? `直接继承 ${loc.code} 定版平面基准：${formatLocationSpatialBaseline(loc)}`
+          : '在分集统筹中选择有效已定版场景资产并继承其一次定版平面关系。',
+      ...(loc?.visualFacts?.locationFacts && spIssue.kind === 'spatial_drift'
+        ? {
+            fixPayload: {
+              type: 'inherit_scene_spatial_baseline',
+              targetId: spIssue.sceneId,
+              episodeId: spIssue.episodeId,
+              patchSummary: `重置 ${spIssue.sceneId} 空间布局以直接继承 ${loc.code} 定版基准`,
+              value: formatLocationSpatialBaseline(loc),
+            },
+          }
+        : {}),
+    });
+  }
+
+  for (const ep of project.episodes) {
+    for (const shot of ep.shots) {
+      if (!shot.assetStates) continue;
+      for (const [stateKey, stateName] of Object.entries(shot.assetStates)) {
+        const matchedAsset = project.assets.find((a) => a.id === stateKey || a.name === stateKey);
+        if (!matchedAsset) continue;
+        const isRegistered = (matchedAsset.stateVariants ?? []).some(
+          (v) => v.stateName.trim() === String(stateName).trim()
+        );
+        if (!isRegistered) {
+          pushIssue({
+            id: `qa-state-var-${ep.id}-${shot.id}-${matchedAsset.id}`,
+            ruleId: 'machine-unregistered-asset-state',
+            source: 'rule_engine',
+            category: '资产状态变体表合规（A4）',
+            severity: 'critical',
+            title: `${ep.id} ${shot.code} 引用了未在资产层登记的状态「${stateName}」`,
+            fieldPath: `${ep.id}.shots.${shot.code}.assetStates.${stateKey}`,
+            targetType: 'shot',
+            targetId: shot.id,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${shot.code}`,
+            evidence: `资产 ${matchedAsset.code}「${matchedAsset.name}」的合法状态变体表中不包含「${stateName}」（当前已登记：${
+              (matchedAsset.stateVariants ?? []).map((v) => v.stateName).join('、') || '空'
+            }）。`,
+            suggestedFix: `移除表外状态引用，或返回资产中心为 ${matchedAsset.code} 补登记「${stateName}」后再引用。`,
+            fixPayload: {
+              type: 'clear_unregistered_asset_state',
+              targetId: shot.id,
+              episodeId: ep.id,
+              patchSummary: `清除 ${shot.code} 对 ${matchedAsset.code} 的表外状态「${stateName}」`,
+              value: stateKey,
+            },
+          });
+        }
+      }
+    }
+  }
+
+  for (const prov of verifyDownstreamVisualProvenance(project)) {
+    pushIssue({
+      id: `qa-${prov.id}`,
+      ruleId: 'machine-visual-provenance-ungrounded',
+      source: 'rule_engine',
+      category: '视觉事实表出处核验（A2）',
+      severity: 'critical',
+      title: `${prov.targetLabel} 出现事实表外${prov.category}描写「${prov.ungroundedTerm}」`,
+      fieldPath: prov.fieldPath,
+      targetType: prov.targetType,
+      targetId: prov.targetId,
+      episodeId: prov.episodeId,
+      targetLabel: prov.targetLabel,
+      evidence: prov.detail,
+      suggestedFix: `将「${prov.ungroundedTerm}」改写为已定版资产视觉事实表中的实测描述，或回资产层核验更新事实表/状态变体表。`,
+    });
+  }
+
+  // Batch 2 (S1-S5) Structural Discipline Governance QA
+  for (const ep of project.episodes) {
+    if (ep.scenes.length > 0 && !project.story?.literaryScript?.trim()) {
+      pushIssue({
+        id: `qa-s1-no-script-${ep.id}`,
+        ruleId: 'machine-s1-missing-literary-script',
+        source: 'rule_engine',
+        category: 'S1 拆场忠实定版稿',
+        severity: 'warning',
+        title: `${ep.id} 尚未绑定编剧定版稿（story.literaryScript）`,
+        fieldPath: 'story.literaryScript',
+        targetType: 'episode',
+        targetId: ep.id,
+        episodeId: ep.id,
+        targetLabel: `${ep.id} · ${ep.title}`,
+        evidence: 'S1 要求拆场只对编剧定版稿负责；当前项目缺少定版稿，无法核对场次结构与原文外元素。',
+        suggestedFix: '前往「筹备期与编剧部」产出并锁定文学剧本定版稿。',
+      });
+    }
+
+    for (const s1Issue of verifyLiteraryScriptFidelity(project, ep)) {
+      pushIssue({
+        id: `qa-${s1Issue.id}`,
+        ruleId:
+          s1Issue.kind === 'scene_structure_mismatch'
+            ? 'machine-s1-scene-structure-mismatch'
+            : 'machine-s1-out-of-script-element',
+        source: 'rule_engine',
+        category: 'S1 拆场忠实定版稿',
+        severity: 'critical',
+        title: s1Issue.detail,
+        fieldPath: s1Issue.fieldPath,
+        targetType: s1Issue.targetType,
+        targetId: s1Issue.targetId,
+        episodeId: ep.id,
+        targetLabel: s1Issue.targetLabel,
+        evidence: 'S1 判据：编剧定版稿中没有的情节、场景、道具、台词，拆场与拆镜不得新增。',
+        suggestedFix: s1Issue.suggestedFix,
+      });
+    }
+
+    for (const s2Issue of validateStateLedgerCompliance(project, ep)) {
+      const ruleId =
+        s2Issue.kind === 'unclosed_state_line'
+          ? 'machine-s2-unclosed-state-line'
+          : s2Issue.kind === 'whitespace_missing_reason'
+          ? 'machine-s4-whitespace-missing-reason'
+          : s2Issue.kind === 'shot_location_mismatch'
+          ? 'machine-s2-shot-location-mismatch'
+          : s2Issue.kind === 'location_mismatch'
+          ? 'machine-s2-ledger-location-mismatch'
+          : s2Issue.kind === 'state_unregistered'
+          ? 'machine-s2-ledger-state-unregistered'
+          : s2Issue.kind === 'unknown_ledger_ref'
+          ? 'machine-s2-unknown-ledger-ref'
+          : s2Issue.kind === 'shot_missing_ledger_ref'
+          ? 'machine-s2-shot-missing-ledger-ref'
+          : 'machine-s2-ledger-missing-provenance';
+
+      pushIssue({
+        id: `qa-${s2Issue.id}`,
+        ruleId,
+        source: 'rule_engine',
+        category:
+          s2Issue.kind === 'unclosed_state_line' || s2Issue.kind === 'whitespace_missing_reason'
+            ? 'S2/S4 状态线台账与设计留白'
+            : 'S2 状态线台账约束',
+        severity: s2Issue.severity,
+        title: s2Issue.detail,
+        fieldPath: s2Issue.fieldPath,
+        targetType: s2Issue.targetType,
+        targetId: s2Issue.targetId,
+        episodeId: ep.id,
+        targetLabel: s2Issue.targetLabel,
+        evidence: s2Issue.detail,
+        suggestedFix: s2Issue.suggestedFix,
+        ...(s2Issue.kind === 'unclosed_state_line' && s2Issue.ledgerEntryId
+          ? {
+              fixPayload: {
+                type: 'register_design_whitespace',
+                targetId: s2Issue.ledgerEntryId,
+                episodeId: ep.id,
+                patchSummary: '显式登记为 S4「设计留白」',
+                value: 'S4 设计留白：刻意保留未闭环线索以维持余韵与悬念',
+              },
+            }
+          : s2Issue.kind === 'shot_missing_ledger_ref' || s2Issue.kind === 'unknown_ledger_ref'
+          ? {
+              fixPayload: {
+                type: 'sync_shot_state_ledger_refs',
+                targetId: s2Issue.targetId,
+                episodeId: ep.id,
+                patchSummary: '自动同步本镜状态线台账引用',
+              },
+            }
+          : {}),
+      });
+    }
+
+    if (ep.scenes.length > 0 && !ep.structureLock?.locked) {
+      pushIssue({
+        id: `qa-s3-unlocked-${ep.id}`,
+        ruleId: 'machine-s3-structure-unlocked',
+        source: 'rule_engine',
+        category: 'S3 时长与反转落点锁定',
+        severity: 'warning',
+        title: `${ep.id} 尚未锁定结构层时长配比与反转落点（S3）`,
+        fieldPath: `${ep.id}.structureLock`,
+        targetType: 'episode',
+        targetId: ep.id,
+        episodeId: ep.id,
+        targetLabel: `${ep.id} · ${ep.title}`,
+        evidence: '未锁定结构预算时下游拆镜容易出现总时长漂移与反转错位。',
+        suggestedFix: '按卡带 budget 与 targetDurationSec 一次算定并锁定总时长、各场配比与反转落点。',
+        fixPayload: {
+          type: 'lock_episode_structure',
+          targetId: ep.id,
+          episodeId: ep.id,
+          patchSummary: '按卡带预算算定并锁定 S3 结构配比',
+        },
+      });
+    } else if (ep.structureLock?.locked) {
+      const recon = reconcileEpisodeStructureDuration(project, ep, cartridge);
+      if (ep.shots.length > 0 && !recon.withinTolerance) {
+        pushIssue({
+          id: `qa-s3-dur-${ep.id}`,
+          ruleId: 'machine-s3-duration-reconciliation',
+          source: 'rule_engine',
+          category: 'S3 总时长 ±5% 对账拦截',
+          severity: 'critical',
+          title: `${ep.id} 拆镜交卷总时长（${recon.totalActualSec}s）偏离锁定值（${recon.totalTargetSec}s）达 ${recon.signedDeviationPct}%`,
+          fieldPath: `${ep.id}.shots.durationSec`,
+          targetType: 'episode',
+          targetId: ep.id,
+          episodeId: ep.id,
+          targetLabel: `${ep.id} · 共 ${ep.shots.length} 镜`,
+          evidence: `结构层 S3 对账要求偏差 ≤ ±${recon.tolerancePct}%（允许区间 ${Math.round(
+            recon.totalTargetSec * (1 - recon.tolerancePct / 100)
+          )}s–${Math.round(recon.totalTargetSec * (1 + recon.tolerancePct / 100))}s），当前偏差 ${
+            recon.signedDeviationPct
+          }% 必须打回修订。`,
+          suggestedFix: '增减镜头或微调单镜时长，使全集累计时长收敛至锁定总时长的 ±5% 区间内。',
+        });
+      }
+      if (!recon.twistAnchorMatched && recon.twistAnchorDetail) {
+        pushIssue({
+          id: `qa-s3-twist-${ep.id}`,
+          ruleId: 'machine-s3-twist-anchor-mismatch',
+          source: 'rule_engine',
+          category: 'S3 反转落点对齐',
+          severity: 'critical',
+          title: `${ep.id} 反转锚点落点偏离结构层锁定值`,
+          fieldPath: `${ep.id}.typeExtensions.twistAnchor`,
+          targetType: 'episode',
+          targetId: ep.id,
+          episodeId: ep.id,
+          targetLabel: `${ep.id} · 反转落点`,
+          evidence: recon.twistAnchorDetail,
+          suggestedFix: `将反转锚点时间及对应场次时长调整回锁定值 ${ep.structureLock.twistAnchorLabel}。`,
+        });
+      }
+      for (const drift of recon.sceneDrifts) {
+        pushIssue({
+          id: `qa-s3-scdrift-${ep.id}-${drift.sceneId}`,
+          ruleId: 'machine-s3-scene-allocation-drift',
+          source: 'rule_engine',
+          category: 'S3 分场时长配比偏差',
+          severity: 'warning',
+          title: `${ep.id} ${drift.sceneId} 实际时长（${drift.actualSec}s）偏离锁定配比（${drift.allocatedSec}s）${drift.deviationPct}%`,
+          fieldPath: `${ep.id}.scenes.${drift.sceneId}.allocatedDurationSec`,
+          targetType: 'scene',
+          targetId: drift.sceneId,
+          episodeId: ep.id,
+          targetLabel: `${ep.id} / ${drift.sceneId} · ${drift.sceneTitle}`,
+          evidence: `结构层为本场锁定 ${drift.allocatedSec}s，当前分镜累计 ${drift.actualSec}s。`,
+          suggestedFix: `调整 ${drift.sceneId} 镜头时长使其贴近锁定配比 ${drift.allocatedSec}s。`,
+        });
+      }
+    }
+
+    for (const s5Issue of detectExpositionVetoViolations(project, ep)) {
+      pushIssue({
+        id: `qa-${s5Issue.id}`,
+        ruleId: 'machine-s5-exposition-veto',
+        source: 'rule_engine',
+        category: 'S5 解说否决',
+        severity: 'critical',
+        title: s5Issue.detail,
+        fieldPath: s5Issue.fieldPath,
+        targetType: s5Issue.targetType,
+        targetId: s5Issue.targetId,
+        episodeId: ep.id,
+        targetLabel: s5Issue.targetLabel,
+        evidence: `声画实证上下文：${s5Issue.audiovisualEvidence}`,
+        suggestedFix: '对白只许漏、不许讲全——删除该句已被声画实证的复述对白，保留画面与声音呈示。',
+        fixPayload: {
+          type: 'strip_exposition_dialogue',
+          targetId: s5Issue.targetId,
+          episodeId: ep.id,
+          patchSummary: `依 S5 删除冗余复述对白（${s5Issue.targetType === 'scene' ? '场次' : '镜头'}）`,
+          value: s5Issue.targetType,
+        },
+      });
+    }
+
+    // Batch 3 (D1–D4 & P2/P3) Machine-Level Craft & Performance Exit Gate QA
+    const hasPerfRule = Boolean(cartridge?.qaRules.some((r) => r.checkType === 'performance_craft_gate'));
+    const hasLockRule = Boolean(cartridge?.qaRules.some((r) => r.checkType === 'global_craft_lock_drift'));
+    const hasClicheRule = Boolean(cartridge?.qaRules.some((r) => r.checkType === 'cliche_imagery_blacklist'));
+    const hasLensRule = Boolean(cartridge?.qaRules.some((r) => r.checkType === 'lens_grammar_template'));
+
+    const bySceneShots = new Map<string, Shot[]>();
+    for (const sh of ep.shots) {
+      const list = bySceneShots.get(sh.sceneId) ?? [];
+      list.push(sh);
+      bySceneShots.set(sh.sceneId, list);
+    }
+    const prevShotMap = new Map<string, Shot>();
+    for (const list of bySceneShots.values()) {
+      const sorted = [...list].sort((a, b) => a.order - b.order);
+      for (let i = 1; i < sorted.length; i += 1) {
+        prevShotMap.set(sorted[i].id, sorted[i - 1]);
+      }
+    }
+
+    for (const shot of ep.shots) {
+      if (!hasPerfRule) {
+        for (const pvErr of validateShotPerformanceCraft(project, shot)) {
+          const ruleId =
+            pvErr.code === 'p2_pure_adjective'
+              ? 'machine-p2-pure-adjective'
+              : pvErr.code === 'p3_missing_three_piece'
+              ? 'machine-p3-performance-unexpanded'
+              : pvErr.code === 'p3_abstract_emotion_leak'
+              ? 'machine-p3-abstract-emotion-leak'
+              : 'machine-p3-p1-traceability';
+          pushIssue({
+            id: `qa-${pvErr.code}-${ep.id}-${shot.id}`,
+            ruleId,
+            source: 'rule_engine',
+            category: 'P2/P3 表演节拍与三件套落词',
+            severity: 'critical',
+            title: pvErr.message,
+            fieldPath: `${ep.id}.shots.${shot.code}.performanceBeat`,
+            targetType: 'shot',
+            targetId: shot.id,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${shot.code}`,
+            evidence: pvErr.message,
+            suggestedFix: '在分镜表先定结构化表演节拍（肌肉动作链 + 眼任务 + 呼吸）并溯源至 P1 基线，禁用纯形容词。',
+          });
+        }
+      }
+
+      if (!hasLockRule) {
+        for (const glErr of validateGlobalCraftLocks(project, ep, shot, cartridge)) {
+          const ruleId =
+            glErr.kind === 'music_drift'
+              ? 'machine-d2-music-drift'
+              : glErr.kind === 'colortemp_drift'
+              ? 'machine-d2-colortemp-drift'
+              : 'machine-d2-lighting-drift';
+          pushIssue({
+            id: `qa-${glErr.kind}-${ep.id}-${shot.id}`,
+            ruleId,
+            source: 'rule_engine',
+            category: 'D2 全局锁定表（音乐/光位/色温）',
+            severity: 'critical',
+            title: glErr.message,
+            fieldPath: `${ep.id}.shots.${shot.code}.${glErr.kind === 'music_drift' ? 'audioNotes' : 'lighting'}`,
+            targetType: 'shot',
+            targetId: shot.id,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${shot.code}`,
+            evidence: glErr.message,
+            suggestedFix: '重置本镜音乐/色温/光位至项目视觉宪法与结构层全局锁定表。',
+            fixPayload: {
+              type: 'sync_shot_global_locks',
+              targetId: shot.id,
+              episodeId: ep.id,
+              patchSummary: `将 ${shot.code} 音乐/色温/光位回调至 D2 全局锁定表`,
+            },
+          });
+        }
+      }
+
+      if (!hasClicheRule) {
+        for (const hit of detectClicheImageryHits(project, shot, cartridge)) {
+          pushIssue({
+            id: `qa-d3-cliche-${ep.id}-${shot.id}-${hit.entry.id}`,
+            ruleId: 'machine-d3-cliche-blacklist',
+            source: 'rule_engine',
+            category: 'D3 俗套意象黑名单拦截',
+            severity: 'critical',
+            title: `${ep.id} ${shot.code} 命中俗套意象黑名单「${hit.matchedTerm}」`,
+            fieldPath: `${ep.id}.shots.${shot.code}.${hit.fieldLocation}`,
+            targetType: 'shot',
+            targetId: shot.id,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${shot.code}`,
+            evidence: `字段 ${hit.fieldLocation} 命中俗套意象「${hit.entry.term}」。`,
+            suggestedFix: hit.imageryReplacementHint,
+          });
+        }
+      }
+
+      if (!hasLensRule) {
+        for (const lensErr of validateLensGrammar(shot, prevShotMap.get(shot.id), cartridge)) {
+          pushIssue({
+            id: `qa-d4-lens-${ep.id}-${shot.id}-${lensErr.kind}`,
+            ruleId: 'machine-d4-lens-grammar',
+            source: 'rule_engine',
+            category: 'D4 镜头语言模板化',
+            severity: 'critical',
+            title: lensErr.message,
+            fieldPath: `${ep.id}.shots.${shot.code}.${lensErr.kind === 'invalid_fov' ? 'fovDeg' : 'shotScale'}`,
+            targetType: 'shot',
+            targetId: shot.id,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${shot.code}`,
+            evidence: lensErr.message,
+            suggestedFix: '切换至离散 FOV（84°/63°/47°/29°/18°/12°）、拉开景别阶梯、清理空泛器材词并保留单一运镜。',
+          });
+        }
+      }
+
+      const activePv = getActivePromptVersion(shot);
+      const h3Prompt = activePv?.providerPromptsEn?.minimax_h3?.prompt?.trim();
+      if (h3Prompt) {
+        for (const h3Err of validateH3PromptCompliance(project, ep, shot, h3Prompt, cartridge)) {
+          pushIssue({
+            id: `qa-d1-h3-${ep.id}-${shot.id}-${h3Err.kind}`,
+            ruleId: 'machine-d1-h3-template-drift',
+            source: 'rule_engine',
+            category: 'D1 H3 确定性编译同构校验',
+            severity: 'critical',
+            title: h3Err.message,
+            fieldPath: `${ep.id}.shots.${shot.code}.promptVersions.minimax_h3`,
+            targetType: 'prompt',
+            targetId: shot.id,
+            episodeId: ep.id,
+            targetLabel: `${ep.id} / ${shot.code}`,
+            evidence: h3Err.message,
+            suggestedFix: '运行确定性编译器重新注入 H3 模板结构、词内镜号 [Shot N] 与 D2 音乐锁定。',
+            fixPayload: {
+              type: 'recompile_prompt',
+              targetId: shot.id,
+              episodeId: ep.id,
+              patchSummary: `确定性重注入 ${shot.code} H3 模板与镜号`,
+            },
+          });
+        }
+      }
+    }
+  }
+
   for (const prev of project.qaIssues) {
     if (prev.source === 'ai_review' && prev.status !== 'resolved') {
       issues.push(prev);
@@ -1186,12 +2031,137 @@ export function applyConfirmedQAFix(
         sc.id === targetId ? { ...sc, declaredVariation: value } : sc
       ),
     }));
+  } else if (type === 'clear_unregistered_asset_state' && value) {
+    updated = mapEpisode((ep) => ({
+      ...ep,
+      shots: ep.shots.map((s) => {
+        if (s.id !== targetId || !s.assetStates) return s;
+        const nextStates = { ...s.assetStates };
+        delete nextStates[value];
+        return {
+          ...s,
+          assetStates: Object.keys(nextStates).length > 0 ? nextStates : undefined,
+        };
+      }),
+    }));
+  } else if (type === 'inherit_scene_spatial_baseline' && value) {
+    updated = mapEpisode((ep) => ({
+      ...ep,
+      scenes: ep.scenes.map((sc) =>
+        sc.id === targetId ? { ...sc, spatialLayout: value } : sc
+      ),
+    }));
+  } else if (type === 'lock_episode_structure') {
+    updated = mapEpisode((ep) => {
+      const lock = computeLockedEpisodeStructurePlan(updated, ep, cartridge, now);
+      const lockedEp = applyStructureLockToEpisode(ep, lock);
+      return {
+        ...lockedEp,
+        stateLedger: syncEpisodeStateLedger(updated, lockedEp),
+      };
+    });
+  } else if (type === 'register_design_whitespace' && value) {
+    updated = mapEpisode((ep) => ({
+      ...ep,
+      stateLedger: markStateLineAsDesignWhiteSpace(ep.stateLedger ?? [], targetId, value),
+    }));
+  } else if (type === 'strip_exposition_dialogue') {
+    updated = mapEpisode((ep) => {
+      if (value === 'scene') {
+        const nextVetoes = [...(ep.expositionVetoes ?? [])];
+        const nextScenes = ep.scenes.map((sc) => {
+          if (sc.id !== targetId) return sc;
+          const pruned = pruneExpositionDialogueInSceneSegment(
+            sc.id,
+            sc.scriptSegment,
+            `${sc.lightingNote} ${sc.spatialLayout}`
+          );
+          nextVetoes.push(...pruned.vetoes);
+          return { ...sc, scriptSegment: pruned.cleanedScriptSegment };
+        });
+        return { ...ep, scenes: nextScenes, expositionVetoes: nextVetoes };
+      }
+      return {
+        ...ep,
+        shots: ep.shots.map((sh) => {
+          if (sh.id !== targetId) return sh;
+          const prevDialogue = sh.dialogue?.trim() || '';
+          return {
+            ...sh,
+            dialogue: undefined,
+            continuityNotes: prevDialogue
+              ? `${sh.continuityNotes} [S5已删冗余对白：${prevDialogue}]`.trim()
+              : sh.continuityNotes,
+          };
+        }),
+      };
+    });
+  } else if (type === 'sync_shot_state_ledger_refs') {
+    updated = mapEpisode((ep) => {
+      const syncedLedger = ep.stateLedger?.length
+        ? ep.stateLedger
+        : syncEpisodeStateLedger(updated, ep);
+      const epWithLedger = { ...ep, stateLedger: syncedLedger };
+      return {
+        ...epWithLedger,
+        shots: ep.shots.map((sh) =>
+          sh.id === targetId
+            ? {
+                ...sh,
+                stateLedgerRefs: resolveDefaultShotLedgerRefs(
+                  epWithLedger,
+                  sh.sceneId,
+                  sh.linkedAssetIds
+                ),
+              }
+            : sh
+        ),
+      };
+    });
+  } else if (type === 'sync_shot_global_locks') {
+    updated = mapEpisode((ep) => {
+      const locks = resolveGlobalCraftLocks(updated, ep, cartridge);
+      const expectedMusic = resolveShotMusicCue(locks, ep.scenes[0]?.id ?? '');
+      return {
+        ...ep,
+        shots: ep.shots.map((s) => {
+          if (s.id !== targetId) return s;
+          const sceneCue = resolveShotMusicCue(locks, s.sceneId) || expectedMusic;
+          const scene = ep.scenes.find((sc) => sc.id === s.sceneId);
+          const cleanedAudio =
+            sceneCue.toUpperCase() === 'N/A' && s.audioNotes
+              ? s.audioNotes
+                  .replace(/(?:配乐|背景音乐|BGM|低鸣|弦乐|钢琴曲|合成器长音)/gi, '环境物理底噪')
+              : s.audioNotes;
+          const nextLighting =
+            scene?.lightingNote?.trim() || locks.lightingBaseline || s.lighting;
+          const nextFov = resolveShotFovDeg(s);
+          return {
+            ...s,
+            fovDeg: nextFov,
+            lighting: nextLighting,
+            ...(cleanedAudio !== undefined ? { audioNotes: cleanedAudio } : {}),
+          };
+        }),
+      };
+    });
   } else if (type === 'recompile_prompt') {
     updated = mapEpisode((ep) => ({
       ...ep,
       shots: ep.shots.map((s) => {
         if (s.id !== targetId) return s;
         const compiled = compileShotPrompt(updated, ep, s, cartridge);
+        const activePrev = getActivePromptVersion(s);
+        const prevH3 = activePrev?.providerPromptsEn?.minimax_h3?.prompt;
+        const nextH3 = prevH3
+          ? compileMinimaxH3Prompt({
+              project: updated,
+              episode: ep,
+              shot: s,
+              cartridge,
+              rawLlmH3Prompt: prevH3,
+            })
+          : undefined;
         const nextVer = s.promptVersions.reduce((m, pv) => Math.max(m, pv.version), 0) + 1;
         return {
           ...s,
@@ -1210,6 +2180,13 @@ export function applyConfirmedQAFix(
               masterPrompt: compiled.masterPrompt,
               negativeConstraints: compiled.negativeConstraints,
               continuityConstraints: compiled.continuityConstraints,
+              ...(nextH3
+                ? {
+                    providerPromptsEn: {
+                      minimax_h3: { prompt: nextH3, sourceHash: compiled.sourceHash },
+                    },
+                  }
+                : {}),
             },
           ],
         };

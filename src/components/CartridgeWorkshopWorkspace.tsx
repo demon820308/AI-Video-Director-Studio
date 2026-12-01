@@ -91,6 +91,10 @@ const QA_CHECK_TYPE_OPTIONS: { value: CartridgeQARuleSpec['checkType']; label: s
   { value: 'adjacent_scale_repeat', label: '相邻镜景别递进律 (adjacent_scale_repeat)' },
   { value: 'prompt_hygiene_risk', label: 'SD2.5 字面执行卫生检查 (prompt_hygiene_risk)' },
   { value: 'physics_density_overload', label: '物理自洽与密度预算 (physics_density_overload)' },
+  { value: 'cliche_imagery_blacklist', label: 'D3 俗套意象黑名单 (cliche_imagery_blacklist)' },
+  { value: 'performance_craft_gate', label: 'P2/P3 表演节拍与三件套 (performance_craft_gate)' },
+  { value: 'global_craft_lock_drift', label: 'D2 全局音乐/光位/色温锁定 (global_craft_lock_drift)' },
+  { value: 'lens_grammar_template', label: 'D4 离散FOV与单运镜语法 (lens_grammar_template)' },
 ];
 
 export function CartridgeWorkshopWorkspace({
@@ -1020,6 +1024,106 @@ export function CartridgeWorkshopWorkspace({
                     </div>
                   ))}
                 </div>
+
+                {/* A6 Asset Granularity Criterion in Cartridge Schema */}
+                <div className="mt-4 pt-4 border-t border-zinc-200 space-y-3">
+                  <div className="font-semibold text-zinc-900">
+                    资产粒度判据（A6 · 写入卡带规格与资产校验）
+                  </div>
+                  <p className="text-[11px] text-zinc-500">
+                    规范何种主体必须独立成档（能独立发生状态变化或能被镜头独立绑定），何种必须折入母资产属性或子部件（subParts）。
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                    <div className="sm:col-span-9">
+                      <label className="block text-[10px] text-zinc-500 mb-1">独立成档判据规则（standaloneRule）</label>
+                      <input
+                        type="text"
+                        disabled={isOfficial}
+                        value={selectedCartridge.assetGranularity?.standaloneRule ?? ''}
+                        onChange={(e) =>
+                          updateSelectedUserCartridge((c) => ({
+                            ...c,
+                            assetGranularity: {
+                              standaloneRule: e.target.value,
+                              standaloneExamples: c.assetGranularity?.standaloneExamples ?? ['主要角色（CHR）', '独立场地（LOC）'],
+                              subPartExamples: c.assetGranularity?.subPartExamples ?? ['服饰固定配件', '固定陈设'],
+                              maxStandaloneProps: c.assetGranularity?.maxStandaloneProps ?? 6,
+                            },
+                          }))
+                        }
+                        className="w-full h-8 px-2.5 text-[11px] border border-zinc-200 rounded disabled:bg-zinc-50"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-[10px] text-zinc-500 mb-1">独立道具上限（maxStandaloneProps）</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        disabled={isOfficial}
+                        value={selectedCartridge.assetGranularity?.maxStandaloneProps ?? 6}
+                        onChange={(e) =>
+                          updateSelectedUserCartridge((c) => ({
+                            ...c,
+                            assetGranularity: {
+                              standaloneRule: c.assetGranularity?.standaloneRule ?? '',
+                              standaloneExamples: c.assetGranularity?.standaloneExamples ?? ['主要角色（CHR）'],
+                              subPartExamples: c.assetGranularity?.subPartExamples ?? ['附属配件'],
+                              maxStandaloneProps: Math.max(1, Number(e.target.value) || 6),
+                            },
+                          }))
+                        }
+                        className="w-full h-8 px-2.5 text-[11px] border border-zinc-200 rounded disabled:bg-zinc-50"
+                      />
+                    </div>
+                    <div className="sm:col-span-6">
+                      <label className="block text-[10px] text-zinc-500 mb-1">独立成档示例（逗号分隔）</label>
+                      <input
+                        type="text"
+                        disabled={isOfficial}
+                        value={(selectedCartridge.assetGranularity?.standaloneExamples ?? []).join('，')}
+                        onChange={(e) =>
+                          updateSelectedUserCartridge((c) => ({
+                            ...c,
+                            assetGranularity: {
+                              standaloneRule: c.assetGranularity?.standaloneRule ?? '',
+                              standaloneExamples: e.target.value
+                                .split(/[，,、]+/)
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                              subPartExamples: c.assetGranularity?.subPartExamples ?? ['附属配件'],
+                              maxStandaloneProps: c.assetGranularity?.maxStandaloneProps ?? 6,
+                            },
+                          }))
+                        }
+                        className="w-full h-8 px-2.5 text-[11px] border border-zinc-200 rounded disabled:bg-zinc-50"
+                      />
+                    </div>
+                    <div className="sm:col-span-6">
+                      <label className="block text-[10px] text-zinc-500 mb-1">折入母资产/子部件示例（逗号分隔）</label>
+                      <input
+                        type="text"
+                        disabled={isOfficial}
+                        value={(selectedCartridge.assetGranularity?.subPartExamples ?? []).join('，')}
+                        onChange={(e) =>
+                          updateSelectedUserCartridge((c) => ({
+                            ...c,
+                            assetGranularity: {
+                              standaloneRule: c.assetGranularity?.standaloneRule ?? '',
+                              standaloneExamples: c.assetGranularity?.standaloneExamples ?? ['主要角色（CHR）'],
+                              subPartExamples: e.target.value
+                                .split(/[，,、]+/)
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                              maxStandaloneProps: c.assetGranularity?.maxStandaloneProps ?? 6,
+                            },
+                          }))
+                        }
+                        className="w-full h-8 px-2.5 text-[11px] border border-zinc-200 rounded disabled:bg-zinc-50"
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -1348,6 +1452,117 @@ export function CartridgeWorkshopWorkspace({
                       )}
                     </div>
                   ))}
+                </div>
+
+                {/* D3 Extensible Cliche Imagery Blacklist */}
+                <div className="pt-4 border-t border-zinc-200 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[12px] font-semibold text-zinc-900">
+                        D3 俗套意象黑名单（{(selectedCartridge.clicheImageryBlacklist ?? []).length} 项）
+                      </div>
+                      <div className="text-[11px] text-zinc-500">
+                        编译/QA 命中下列意象将直接打回该镜，要求以本片已建立的 imagerySystem 内部解决。
+                      </div>
+                    </div>
+                    {!isOfficial && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSelectedUserCartridge((c) => ({
+                            ...c,
+                            clicheImageryBlacklist: [
+                              ...(c.clicheImageryBlacklist ?? []),
+                              {
+                                id: `cliche-${(c.clicheImageryBlacklist ?? []).length + 1}`,
+                                term: '新增俗套意象',
+                                aliases: [],
+                                reason: '禁止替代本片核心视觉意象收束',
+                              },
+                            ],
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 h-7 px-2.5 bg-zinc-900 text-white rounded text-[11px]"
+                      >
+                        <Plus className="w-3 h-3" />
+                        新增黑名单词条
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-2">
+                    {(selectedCartridge.clicheImageryBlacklist ?? []).map((entry, idx) => (
+                      <div
+                        key={`${entry.id}-${idx}`}
+                        className="border border-zinc-200 rounded-md p-2.5 grid grid-cols-1 sm:grid-cols-12 gap-2"
+                      >
+                        <input
+                          type="text"
+                          disabled={isOfficial}
+                          value={entry.term}
+                          onChange={(e) =>
+                            updateSelectedUserCartridge((c) => {
+                              const next = [...(c.clicheImageryBlacklist ?? [])];
+                              next[idx] = { ...next[idx], term: e.target.value };
+                              return { ...c, clicheImageryBlacklist: next };
+                            })
+                          }
+                          placeholder="禁用意象词"
+                          className="sm:col-span-3 h-8 px-2 text-[11px] border border-zinc-200 rounded disabled:bg-zinc-50"
+                        />
+                        <input
+                          type="text"
+                          disabled={isOfficial}
+                          value={(entry.aliases ?? []).join(', ')}
+                          onChange={(e) =>
+                            updateSelectedUserCartridge((c) => {
+                              const next = [...(c.clicheImageryBlacklist ?? [])];
+                              next[idx] = {
+                                ...next[idx],
+                                aliases: e.target.value
+                                  .split(/[，,]+/)
+                                  .map((s) => s.trim())
+                                  .filter(Boolean),
+                              };
+                              return { ...c, clicheImageryBlacklist: next };
+                            })
+                          }
+                          placeholder="同义变体（逗号分隔）"
+                          className="sm:col-span-4 h-8 px-2 text-[11px] border border-zinc-200 rounded disabled:bg-zinc-50"
+                        />
+                        <input
+                          type="text"
+                          disabled={isOfficial}
+                          value={entry.reason}
+                          onChange={(e) =>
+                            updateSelectedUserCartridge((c) => {
+                              const next = [...(c.clicheImageryBlacklist ?? [])];
+                              next[idx] = { ...next[idx], reason: e.target.value };
+                              return { ...c, clicheImageryBlacklist: next };
+                            })
+                          }
+                          placeholder="打回说明"
+                          className="sm:col-span-4 h-8 px-2 text-[11px] border border-zinc-200 rounded disabled:bg-zinc-50"
+                        />
+                        {!isOfficial && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateSelectedUserCartridge((c) => ({
+                                ...c,
+                                clicheImageryBlacklist: (c.clicheImageryBlacklist ?? []).filter(
+                                  (_, i) => i !== idx
+                                ),
+                              }))
+                            }
+                            aria-label="删除黑名单词条"
+                            className="sm:col-span-1 p-1 text-zinc-400 hover:text-red-600 justify-self-end"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}

@@ -5,9 +5,11 @@ import {
   callStructuredLlmJson,
   DEFAULT_STAGE_TIMEOUT_MS,
   extractJsonObject,
+  isVisionRejectionError,
   MIN_STAGE_ANTHROPIC_MAX_TOKENS,
   MissingApiKeyError,
   resolveStageLlmOptions,
+  sanitizeIncomingImages,
   validateSchemaRequiredFields,
 } from './llmGateway';
 import { createServerApp } from '../server';
@@ -145,5 +147,47 @@ test('G6: MissingApiKeyError names missing config key and exact UI settings entr
     if (prevAnthropicKey !== undefined) {
       process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
     }
+  }
+});
+
+test('A1/A3: sanitizeIncomingImages validates MIME/base64/cap and /api/assets/inspect enforces auth & image presence', async () => {
+  const sanitized = sanitizeIncomingImages([
+    { label: 'CHR-01', mimeType: 'image/jpg', base64: 'data:image/jpeg;base64,QUJD' },
+    { label: 'BAD', mimeType: 'text/plain', base64: 'QUJD' },
+    { label: 'IMG-2', mimeType: 'image/png', base64: 'REVG' },
+    { label: 'IMG-3', mimeType: 'image/webp', base64: 'R0hJ' },
+    { label: 'IMG-4', mimeType: 'image/png', base64: 'SktM' },
+    { label: 'IMG-5-OVER-CAP', mimeType: 'image/png', base64: 'TU5P' },
+  ]);
+  assert.equal(sanitized.length, 4);
+  assert.equal(sanitized[0].mimeType, 'image/jpeg');
+  assert.equal(sanitized[0].base64, 'QUJD');
+  assert.equal(isVisionRejectionError('Model does not support image_url input'), true);
+
+  const { app, apiToken } = createServerApp({ apiToken: 'test-inspect-token', host: '127.0.0.1' });
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const addr = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const unauth = await fetch(`${baseUrl}/api/assets/inspect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ asset: { id: 'a1' } }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const noImages = await fetch(`${baseUrl}/api/assets/inspect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-avds-token': apiToken },
+      body: JSON.stringify({ asset: { id: 'a1', code: 'CHR-01', name: '林深', type: 'character' }, images: [] }),
+    });
+    assert.equal(noImages.status, 400);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
   }
 });

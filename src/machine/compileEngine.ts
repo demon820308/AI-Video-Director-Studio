@@ -1,14 +1,20 @@
 import type {
   Asset,
+  ClicheBlacklistEntry,
+  DiscreteFovDeg,
   Episode,
+  GlobalCraftLocks,
   MockGenerationJob,
+  PerformanceBeat,
   Project,
   PromptVersion,
   ProviderAdapterConfig,
   Shot,
+  ShotScale,
   SkillCartridge,
 } from '../types/studio';
 import { resolveCartridgeSoul } from '../packages/baseSouls';
+import { getEffectiveAssetVisualDescription } from './assetVisionEngine';
 
 export interface CompiledPromptOutput {
   masterPrompt: string;
@@ -127,8 +133,8 @@ export function synthesizeAssetImagePrompt(
 }
 
 export function getLinkedAssets(project: Project, shot: Shot): Asset[] {
-  return shot.linkedAssetIds
-    .map((id) => project.assets.find((a) => a.id === id))
+  return (shot.linkedAssetIds ?? [])
+    .map((id) => (project.assets ?? []).find((a) => a.id === id))
     .filter((a): a is Asset => Boolean(a));
 }
 
@@ -186,8 +192,573 @@ export function deriveNegativeConstraints(
   };
 }
 
+export const DISCRETE_FOV_DEGREES = [84, 63, 47, 29, 18, 12] as const;
+
+export const SHOT_SCALE_TO_FOV: Record<ShotScale, DiscreteFovDeg> = {
+  EWS: 84,
+  WS: 63,
+  MS: 47,
+  MCU: 29,
+  CU: 18,
+  ECU: 12,
+};
+
+const VALID_FOV_SET = new Set<number>(DISCRETE_FOV_DEGREES);
+const ALLOWED_FOV_BY_SCALE: Record<ShotScale, DiscreteFovDeg[]> = {
+  EWS: [84],
+  WS: [84, 63],
+  MS: [63, 47],
+  MCU: [47, 29],
+  CU: [29, 18],
+  ECU: [18, 12],
+};
+
+export function resolveShotFovDeg(shot: Pick<Shot, 'shotScale' | 'fovDeg'>): DiscreteFovDeg {
+  if (typeof shot.fovDeg === 'number' && VALID_FOV_SET.has(shot.fovDeg)) {
+    return shot.fovDeg as DiscreteFovDeg;
+  }
+  return SHOT_SCALE_TO_FOV[shot.shotScale] ?? 47;
+}
+
+export function resolveShotOrderIndex(
+  project: Project,
+  episode: Episode | undefined,
+  shot: Shot
+): number {
+  const ep = episode ?? (project.episodes ?? []).find((e) => e.shots.some((s) => s.id === shot.id));
+  if (!ep) return Math.max(1, shot.order || 1);
+  const sorted = [...ep.shots].sort((a, b) => a.order - b.order);
+  const idx = sorted.findIndex((s) => s.id === shot.id);
+  return idx >= 0 ? idx + 1 : Math.max(1, shot.order || 1);
+}
+
+// ---------- Batch 3 P2/P3 Performance Craft & D2/D3/D4 Deterministic Rules ----------
+
+const ABSTRACT_EMOTION_TOKENS = [
+  '悲伤',
+  '哀伤',
+  '伤心',
+  '难过',
+  '克制',
+  '紧张',
+  '焦虑',
+  '犹豫',
+  '愤怒',
+  '暴怒',
+  '平静',
+  '冷静',
+  '惊愕',
+  '震惊',
+  '恐惧',
+  '害怕',
+  '慌张',
+  '冷漠',
+  '痛苦',
+  '绝望',
+  '期待',
+  '怀疑',
+  '欣慰',
+  '委屈',
+  '无奈',
+  '沉重',
+  '疲惫',
+  '专注',
+  '警觉',
+  '戒备',
+  '笃定',
+  '沉静',
+  '凌厉',
+  '果断',
+  '稳定',
+  '悬疑',
+  '压迫',
+  '决绝',
+  '自然',
+  'sad',
+  'sadness',
+  'restrained',
+  'restraint',
+  'tense',
+  'tension',
+  'nervous',
+  'calm',
+  'angry',
+  'anger',
+  'hesitant',
+  'anxious',
+  'anxiety',
+  'sorrow',
+  'melancholy',
+  'stoic',
+  'dramatic',
+];
+
+const ABSTRACT_EMOTION_CN_REGEX =
+  /(?:悲伤|哀伤|伤心|难过|克制|紧张|焦虑|犹豫|愤怒|暴怒|平静|冷静|惊愕|震惊|恐惧|害怕|慌张|冷漠|痛苦|绝望|期待|怀疑|欣慰|委屈|无奈|沉重|疲惫|专注|警觉|戒备|笃定|沉静|凌厉|果断|悬疑|压迫|决绝)/;
+const ABSTRACT_EMOTION_EN_REGEX =
+  /\b(sad|sadness|restrained|restraint|tense|tension|nervous|nervousness|calm|calmly|angry|anger|hesitant|hesitation|anxious|anxiety|sorrow|melancholy|stoic|shocked|desperate)\b/i;
+
+const MUSCLE_BODY_REGEX =
+  /指节|手指|拇指|食指|中指|手掌|手背|手腕|手|前臂|肩|颈|喉结|喉|吞咽|咬肌|下颌|下巴|牙|眉|唇|嘴角|嘴唇|脸颊|额|脊背|背|胸口|胸|脚|脚步|迈步|站起|坐|俯身|前倾|侧身|转头|仰头|低头|抬|按|握|抓|捏|敲|摩挲|推|拉|拨|停|顿|僵|颤|收紧|垂落|松开|finger|hand|thumb|knuckle|wrist|shoulder|neck|throat|swallow|jaw|chin|brow|lip|mouth|chest|back|foot|step|grip|press|tap|freeze|stiffen|lean|turn/i;
+const BREATH_REGEX =
+  /呼吸|吸气|呼气|屏息|屏气|喘|气声|换气|胸腔|吐气|叹气|气息|breath|breathing|inhale|exhale|sigh|pant/i;
+const EYE_TASK_REGEX =
+  /视线|目光|眼|瞳孔|注视|盯|瞥|凝视|望向|看|垂眸|抬眸|眨|眼睑|余光|gaze|eye|eyeline|glance|blink|stare|look/i;
+
+export const VAGUE_CAMERA_BUZZWORD_REGEX =
+  /(?:电影感|电影级|大片感|史诗感|氛围感拉满|高级质感|大师级运镜|高端摄影机|专业摄影机|专业电影机|ARRI\s*Alexa|RED\s*(?:V-Raptor|Komodo)|Sony\s*Venice|cinematic(?:\s+(?:look|feel|shot|quality))?|8K\s*UHD|4K\s*RAW|ultra[\s-]*realistic|masterpiece)/i;
+export const COMPOUND_CAMERA_MOVE_REGEX =
+  /(?:边推边摇|边摇边推|边推边拉|推轨兼横摇|推拉结合|先推后摇|先摇后拉|先俯拍再拉远|复合运镜|环绕兼推|push[\s-]*in\s+and\s+pan|pan\s+while\s+(?:pushing|tilting|dolly)|dolly\s+and\s+tilt|zoom\s+and\s+pan)/i;
+
+const NON_CHAR_SHOT_REGEX = /(?:无人物|纯物象|纯道具特写|空镜|no\s+character|no\s+person|empty\s+room)/i;
+const MUSIC_DRIFT_REGEX =
+  /(?:配乐|背景音乐|BGM|低鸣|弦乐|钢琴曲|大提琴|合成器长音|交响|鼓点|旋律|score|soundtrack|bgm|background\s+music|low\s+drone|synth\s+pad|strings)/i;
+const MUSIC_NEGATION_REGEX =
+  /(?:无配乐|无背景音乐|无\s*BGM|禁用配乐|零配乐|no\s+music|no\s+score|non_diegetic_music:\s*N\/A)/i;
+
+export function formatPerformanceFromBeat(beat: PerformanceBeat): string {
+  return [
+    `动作链：${beat.actionChain.trim()}`,
+    `眼任务：${beat.eyeTask.trim()}`,
+    `呼吸：${beat.breath.trim()}`,
+  ].join('；');
+}
+
+export function isCharacterShot(project: Project, shot: Shot): boolean {
+  const linked = getLinkedAssets(project, shot);
+  if (linked.some((a) => a.type === 'character' || a.type === 'wardrobe')) {
+    return true;
+  }
+  const combined = `${shot.performance} ${shot.performanceBeat?.actionChain ?? ''} ${shot.composition} ${shot.subjectPlacement}`;
+  if (NON_CHAR_SHOT_REGEX.test(combined)) {
+    return false;
+  }
+  return (project.characterProfiles ?? []).some(
+    (cp) => cp.name.trim() && `${shot.action} ${shot.performance} ${shot.title}`.includes(cp.name.trim())
+  );
+}
+
+export function isPureAdjectivePerformance(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (NON_CHAR_SHOT_REGEX.test(trimmed)) return false;
+
+  let stripped = trimmed.replace(
+    /(?:保持|维持|显得|透出|略带|带有|充满|十分|非常|极其|有些|神情|表情|态度|情绪|内心|状态|中|地|的|[、，,。；;与和及而\s])+/g,
+    ' '
+  );
+  for (const tok of ABSTRACT_EMOTION_TOKENS) {
+    stripped = stripped.split(tok).join(' ');
+  }
+  const residual = stripped.replace(/\s+/g, '');
+  if (residual.length <= 1) return true;
+
+  const hasPhysicalCue =
+    MUSCLE_BODY_REGEX.test(trimmed) || BREATH_REGEX.test(trimmed) || EYE_TASK_REGEX.test(trimmed);
+  return !hasPhysicalCue && (ABSTRACT_EMOTION_CN_REGEX.test(trimmed) || ABSTRACT_EMOTION_EN_REGEX.test(trimmed));
+}
+
+export function detectUnexpandedAbstractEmotionInText(text: string): string | null {
+  const stripped = text
+    .replace(/<d>[\s\S]*?<\/d>/g, '')
+    .replace(/["“「『][^"”」』]*["”」』]/g, '');
+  const cn = stripped.match(ABSTRACT_EMOTION_CN_REGEX);
+  if (cn) return cn[0];
+  const en = stripped.match(ABSTRACT_EMOTION_EN_REGEX);
+  if (en) return en[0];
+  return null;
+}
+
+export interface PerformanceCraftViolation {
+  code:
+    | 'p2_pure_adjective'
+    | 'p3_missing_three_piece'
+    | 'p3_abstract_emotion_leak'
+    | 'p3_missing_p1_traceability';
+  message: string;
+}
+
+export function validateShotPerformanceCraft(
+  project: Project,
+  shot: Shot
+): PerformanceCraftViolation[] {
+  const violations: PerformanceCraftViolation[] = [];
+  const charShot = isCharacterShot(project, shot);
+  const beat = shot.performanceBeat;
+  const beatCoreText = beat
+    ? `${beat.actionChain} ${beat.eyeTask} ${beat.breath}`.trim()
+    : '';
+  const combinedPerf = `${beatCoreText} ${shot.performance}`.trim();
+
+  if (!charShot) {
+    if (!combinedPerf) {
+      violations.push({
+        code: 'p2_pure_adjective',
+        message: `镜头 ${shot.code} 表演说明为空；非人物镜须明确写清「纯物象/无人物」调度或物理状态。`,
+      });
+    }
+    return violations;
+  }
+
+  // P2: No standalone pure adjective in performance or structured beat subfields
+  const beatPureAdj =
+    beat &&
+    (isPureAdjectivePerformance(beat.actionChain) ||
+      !beat.eyeTask?.trim() ||
+      !beat.breath?.trim());
+  if (isPureAdjectivePerformance(shot.performance) && !beatCoreText) {
+    violations.push({
+      code: 'p2_pure_adjective',
+      message: `P2 拦截：镜头 ${shot.code} 表演字段「${shot.performance || '空'}」为纯形容词或空值，禁止单独充当表演；须先定结构化表演节拍（动作链+眼任务+呼吸）再推导景别运镜。`,
+    });
+  } else if (beat && beatPureAdj) {
+    violations.push({
+      code: 'p2_pure_adjective',
+      message: `P2 拦截：镜头 ${shot.code} 的 performanceBeat 存在纯形容词或缺失动作链/眼任务/呼吸。`,
+    });
+  }
+
+  // P3: Three-piece expansion (muscle/body + breath + eyeline) & zero raw abstract emotions
+  const missingPieces: string[] = [];
+  if (!MUSCLE_BODY_REGEX.test(`${beat?.actionChain ?? ''} ${shot.performance}`)) {
+    missingPieces.push('肌肉/肢体动作');
+  }
+  if (!BREATH_REGEX.test(`${beat?.breath ?? ''} ${shot.performance}`)) {
+    missingPieces.push('呼吸节律');
+  }
+  if (!EYE_TASK_REGEX.test(`${beat?.eyeTask ?? ''} ${shot.performance}`)) {
+    missingPieces.push('视线/眼任务');
+  }
+  if (missingPieces.length > 0) {
+    violations.push({
+      code: 'p3_missing_three_piece',
+      message: `P3 拦截：镜头 ${shot.code} 表演未展开为肌肉/呼吸/视线三件套（缺：${missingPieces.join('、')}），请回拆镜层补齐，禁止在编译层现编。`,
+    });
+  }
+
+  const leakSource = beat ? `${beat.actionChain} ${beat.eyeTask} ${beat.breath}` : shot.performance;
+  const emotionLeak = detectUnexpandedAbstractEmotionInText(leakSource);
+  if (emotionLeak) {
+    violations.push({
+      code: 'p3_abstract_emotion_leak',
+      message: `P3 拦截：镜头 ${shot.code} 表演正文含未转译抽象情绪词「${emotionLeak}」，禁止直达成词，请改写为肌肉/呼吸/视线动作。`,
+    });
+  }
+
+  // P3 -> P1 traceability to CharacterProfile.performanceBaseline
+  const linkedChars = getLinkedAssets(project, shot).filter(
+    (a) => a.type === 'character' || a.type === 'wardrobe'
+  );
+  for (const chAsset of linkedChars) {
+    const profile = (project.characterProfiles ?? []).find(
+      (cp) =>
+        cp.linkedAssetId === chAsset.id ||
+        chAsset.name.includes(cp.name) ||
+        cp.name.includes(chAsset.name)
+    );
+    const pb = profile?.performanceBaseline;
+    if (!profile || !pb) continue;
+    const refOk = Boolean(
+      beat?.baselineSourceRef?.trim() &&
+        (beat.baselineSourceRef.includes(profile.name) ||
+          beat.baselineSourceRef.includes(profile.id) ||
+          beat.baselineSourceRef.length >= 4)
+    );
+    const baselineBlob = `${pb.rhythm} ${pb.voiceTexture} ${pb.habitualAction} ${pb.emotionExternalization}`;
+    const tokens = baselineBlob
+      .split(/[\s，,。；;、/：:（）()]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+    const shotCorpus = `${combinedPerf} ${shot.action} ${shot.dialogue ?? ''} ${shot.continuityNotes}`;
+    const hasTokenOverlap = tokens.some((tok) => {
+      if (shotCorpus.includes(tok)) return true;
+      for (let i = 0; i <= tok.length - 2; i += 1) {
+        const sub = tok.slice(i, i + 2);
+        if (!['时候', '动作', '情绪', '方式', '节奏', '习惯', '自己', '对方', '没有', '更加'].includes(sub) && shotCorpus.includes(sub)) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (!refOk && !hasTokenOverlap) {
+      violations.push({
+        code: 'p3_missing_p1_traceability',
+        message: `P3/P1 拦截：镜头 ${shot.code} 对角色「${profile.name}」的表演未溯源至筹备期 P1 表演基线（请在 performanceBeat.baselineSourceRef 标注或体现其节奏/习惯动作/情绪外化基线）。`,
+      });
+    }
+  }
+
+  return violations;
+}
+
+export function extractKelvinTokens(text: string): string[] {
+  const found: string[] = [];
+  for (const m of text.matchAll(/\b(\d{3,4})\s*K\b/gi)) {
+    const token = `${m[1]}K`;
+    if (!found.includes(token)) found.push(token);
+  }
+  return found;
+}
+
+export function resolveGlobalCraftLocks(
+  project: Project,
+  episode?: Episode,
+  cartridge?: SkillCartridge | null
+): GlobalCraftLocks {
+  if (episode?.structureLock?.locked && episode.structureLock.lockedCraftLocks) {
+    return episode.structureLock.lockedCraftLocks;
+  }
+  if (project.visualConstitution?.globalLocks) {
+    return project.visualConstitution.globalLocks;
+  }
+  const soul = resolveCartridgeSoul(cartridge ?? project.pinnedCartridgeSnapshot);
+  const audioRule = soul.aestheticDna.defaultAudioRule || '';
+  const musicPolicy = /无配乐|无背景音乐|无\s*BGM|N\/A/i.test(audioRule) ? 'none_na' : 'arc_locked';
+  const colorTempQuota = extractKelvinTokens(project.visualConstitution?.colorTempSpec || '');
+  return {
+    musicPolicy,
+    musicDefaultCue: 'N/A',
+    lightingBaseline:
+      project.visualConstitution?.lightingRules?.trim() ||
+      project.routingSheet?.lightingDirection?.trim() ||
+      '物理实景光源',
+    colorTempQuota,
+  };
+}
+
+export function resolveShotMusicCue(locks: GlobalCraftLocks, sceneId: string): string {
+  if (locks.musicPolicy === 'none_na') {
+    return locks.musicDefaultCue?.trim() || 'N/A';
+  }
+  const matched = locks.musicArcRules?.find((r) => r.sceneId === sceneId);
+  if (matched?.musicCue?.trim()) return matched.musicCue.trim();
+  return locks.musicDefaultCue?.trim() || 'N/A';
+}
+
+export interface GlobalLockViolation {
+  kind: 'music_drift' | 'colortemp_drift' | 'lighting_drift';
+  message: string;
+}
+
+export function validateGlobalCraftLocks(
+  project: Project,
+  episode: Episode | undefined,
+  shot: Shot,
+  cartridge?: SkillCartridge | null
+): GlobalLockViolation[] {
+  const violations: GlobalLockViolation[] = [];
+  const locks = resolveGlobalCraftLocks(project, episode, cartridge);
+  const expectedMusicCue = resolveShotMusicCue(locks, shot.sceneId);
+  const scene = episode?.scenes.find((s) => s.id === shot.sceneId);
+
+  // 1. Music strategy drift
+  const audioCheckText = [shot.audioNotes ?? '', shot.editTransition ?? ''].join(' ');
+  const cleanedAudio = audioCheckText.replace(
+    /(?:无配乐|无背景音乐|无\s*BGM|禁用配乐|零配乐|no\s+music|no\s+score)/gi,
+    ''
+  );
+  const activePv = getActivePromptVersion(shot);
+  const h3Text = activePv?.providerPromptsEn?.minimax_h3?.prompt ?? '';
+  const h3MusicMatch = h3Text.match(/^non_diegetic_music:\s*(.+)$/im);
+
+  if (expectedMusicCue.toUpperCase() === 'N/A') {
+    if (MUSIC_DRIFT_REGEX.test(cleanedAudio) && !MUSIC_NEGATION_REGEX.test(cleanedAudio)) {
+      violations.push({
+        kind: 'music_drift',
+        message: `D2 锁定表拦截：镜头 ${shot.code} 擅自引入锁定表外配乐/低鸣（全局锁定音乐策略为「${expectedMusicCue}」）。`,
+      });
+    } else if (h3MusicMatch && h3MusicMatch[1].trim().toUpperCase() !== 'N/A') {
+      violations.push({
+        kind: 'music_drift',
+        message: `D2 锁定表拦截：镜头 ${shot.code} H3 non_diegetic_music 写为「${h3MusicMatch[1].trim()}」，违背全局锁定「N/A」。`,
+      });
+    }
+  } else if (h3MusicMatch) {
+    const val = h3MusicMatch[1].trim();
+    if (val.toUpperCase() === 'N/A' || !val.toLowerCase().includes(expectedMusicCue.toLowerCase())) {
+      violations.push({
+        kind: 'music_drift',
+        message: `D2 锁定表拦截：镜头 ${shot.code} H3 non_diegetic_music「${val}」与结构层锁定弧线「${expectedMusicCue}」不一致。`,
+      });
+    }
+  }
+
+  // 2. Color temperature quota drift
+  if (locks.colorTempQuota.length > 0) {
+    const allowedSet = new Set(locks.colorTempQuota.map((k) => k.toUpperCase()));
+    const kelvinsFound = extractKelvinTokens(
+      `${shot.lighting} ${shot.colorPalette} ${shot.visualStyle} ${h3Text}`
+    );
+    const drifted = kelvinsFound.filter((k) => !allowedSet.has(k.toUpperCase()));
+    if (drifted.length > 0) {
+      violations.push({
+        kind: 'colortemp_drift',
+        message: `D2 锁定表拦截：镜头 ${shot.code} 出现配额外漂移色温「${drifted.join('、')}」（全局允许配额：${locks.colorTempQuota.join(' / ')}）。`,
+      });
+    }
+  }
+
+  // 3. Lighting baseline drift
+  const baseline = locks.lightingBaseline || '';
+  const baselineAllowsStudioOrNeon = /棚拍|柔光箱|霓虹|舞台|日光|晴朗/.test(baseline);
+  if (!baselineAllowsStudioOrNeon && !scene?.declaredVariation?.trim()) {
+    const badLighting = shot.lighting.match(
+      /(?:棚拍均匀平光|棚拍柔光箱|赛博霓虹|荧光紫|舞台追光|烈日直射|正午强光)/
+    );
+    if (badLighting) {
+      violations.push({
+        kind: 'lighting_drift',
+        message: `D2 锁定表拦截：镜头 ${shot.code} 光位「${badLighting[0]}」偏离全局光位基线（${baseline}）且所属场次未声明变奏。`,
+      });
+    }
+  }
+
+  return violations;
+}
+
+export function resolveCartridgeClicheBlacklist(
+  cartridge?: SkillCartridge | null,
+  project?: Project
+): ClicheBlacklistEntry[] {
+  return (
+    cartridge?.clicheImageryBlacklist ??
+    project?.pinnedCartridgeSnapshot?.clicheImageryBlacklist ??
+    []
+  );
+}
+
+export interface ClicheImageryHit {
+  entry: ClicheBlacklistEntry;
+  matchedTerm: string;
+  fieldLocation: string;
+  imageryReplacementHint: string;
+}
+
+export function detectClicheImageryHits(
+  project: Project,
+  shot: Shot,
+  cartridge?: SkillCartridge | null
+): ClicheImageryHit[] {
+  const blacklist = resolveCartridgeClicheBlacklist(cartridge, project);
+  if (blacklist.length === 0) return [];
+
+  const activePv = getActivePromptVersion(shot);
+  const fieldsToScan: Array<[string, string]> = [
+    ['title', shot.title],
+    ['narrativePurpose', shot.narrativePurpose],
+    ['action', shot.action],
+    ['performance', shot.performance],
+    ['performanceBeat', `${shot.performanceBeat?.actionChain ?? ''} ${shot.performanceBeat?.eyeTask ?? ''} ${shot.performanceBeat?.breath ?? ''}`],
+    ['composition', shot.composition],
+    ['inPoint', shot.inPoint],
+    ['outPoint', shot.outPoint],
+    ['audioNotes', shot.audioNotes ?? ''],
+    ['continuityNotes', shot.continuityNotes],
+    ['masterPrompt', activePv?.masterPrompt ?? ''],
+    ['minimaxH3PromptEn', activePv?.providerPromptsEn?.minimax_h3?.prompt ?? ''],
+  ];
+
+  const motifs = (project.story?.imagerySystem?.coreMotifs ?? []).filter(Boolean);
+  const imageryHint =
+    motifs.length > 0
+      ? `请以本片 imagerySystem「${project.story?.imagerySystem?.systemName ?? '已建立意象体系'}」的物理意象（${motifs.join(' / ')}）内部解决`
+      : '请改用本片已确立的物理道具与声画意象解决';
+
+  const hits: ClicheImageryHit[] = [];
+  const seenIds = new Set<string>();
+
+  for (const entry of blacklist) {
+    const terms = [entry.term, ...(entry.aliases ?? [])].map((t) => t.trim()).filter(Boolean);
+    for (const [loc, text] of fieldsToScan) {
+      if (!text.trim()) continue;
+      let matchedTerm = terms.find((t) => text.toLowerCase().includes(t.toLowerCase()));
+      if (!matchedTerm && entry.id === 'cliche-heartbeat-sync') {
+        const hbMatch = text.match(
+          /(?:心跳.{0,10}(?:同频|重合|同步)|(?:同频|重合|同步).{0,10}心跳|heartbeat.{0,14}(?:sync|match|align|merge))/i
+        );
+        if (hbMatch) matchedTerm = hbMatch[0];
+      }
+      if (matchedTerm && !seenIds.has(entry.id)) {
+        seenIds.add(entry.id);
+        hits.push({
+          entry,
+          matchedTerm,
+          fieldLocation: loc,
+          imageryReplacementHint: `${entry.reason}（${imageryHint}）`,
+        });
+        break;
+      }
+    }
+  }
+
+  return hits;
+}
+
+export interface LensGrammarViolation {
+  kind:
+    | 'invalid_fov'
+    | 'vague_equipment'
+    | 'compound_movement'
+    | 'adjacent_same_scale';
+  message: string;
+}
+
+export function validateLensGrammar(
+  shot: Shot,
+  prevShotInScene?: Shot,
+  cartridge?: SkillCartridge | null
+): LensGrammarViolation[] {
+  const violations: LensGrammarViolation[] = [];
+
+  if (shot.fovDeg !== undefined) {
+    if (!VALID_FOV_SET.has(shot.fovDeg)) {
+      violations.push({
+        kind: 'invalid_fov',
+        message: `D4 拦截：镜头 ${shot.code} fovDeg=${shot.fovDeg}° 不在离散 FOV 档位（84°/63°/47°/29°/18°/12°）内。`,
+      });
+    } else {
+      const allowed = ALLOWED_FOV_BY_SCALE[shot.shotScale];
+      if (allowed && !allowed.includes(shot.fovDeg)) {
+        violations.push({
+          kind: 'invalid_fov',
+          message: `D4 拦截：镜头 ${shot.code} 景别 ${shot.shotScale} 与 FOV ${shot.fovDeg}° 阶梯矛盾（允许：${allowed.map((d) => `${d}°`).join('/')}）。`,
+        });
+      }
+    }
+  }
+
+  const lensText = `${shot.visualStyle} ${shot.cameraPosition} ${shot.cameraAngle} ${shot.composition}`;
+  const buzzMatch = lensText.match(VAGUE_CAMERA_BUZZWORD_REGEX);
+  if (buzzMatch) {
+    violations.push({
+      kind: 'vague_equipment',
+      message: `D4 拦截：镜头 ${shot.code} 含有空泛器材/玄学形容词「${buzzMatch[0]}」，须改用离散 FOV 度数与物理机距。`,
+    });
+  }
+
+  const moveText = `${shot.cameraPosition} ${shot.cameraAngle} ${shot.cameraMovement} ${shot.composition} ${shot.action} ${shot.visualStyle}`;
+  const compoundMatch = moveText.match(COMPOUND_CAMERA_MOVE_REGEX);
+  if (compoundMatch) {
+    violations.push({
+      kind: 'compound_movement',
+      message: `D4 拦截：镜头 ${shot.code} 出现复合多运镜描述「${compoundMatch[0]}」，每镜仅允许单一核心运镜。`,
+    });
+  }
+
+  if (!cartridge?.allowAdjacentSameScale && prevShotInScene) {
+    if (prevShotInScene.shotScale === shot.shotScale) {
+      violations.push({
+        kind: 'adjacent_same_scale',
+        message: `D4 拦截：镜头 ${shot.code} 与同场前镜 ${prevShotInScene.code} 出现非法连续同景别（${prevShotInScene.shotScale} → ${shot.shotScale}）。`,
+      });
+    }
+  }
+
+  return violations;
+}
+
 /**
- * Deterministic Master Prompt Compiler (PRD 3.5).
+ * Deterministic Master Prompt Compiler (PRD 3.5 + Batch 3 D1/D2/D4/P3).
  * Identical shot fields + linked assets + visual constitution => identical Master Prompt & sourceHash.
  */
 export function compileShotPrompt(
@@ -199,19 +770,17 @@ export function compileShotPrompt(
   const scene = episode.scenes.find((s) => s.id === shot.sceneId);
   const assets = getLinkedAssets(project, shot);
   const soul = resolveCartridgeSoul(cartridge);
+  const locks = resolveGlobalCraftLocks(project, episode, cartridge);
+  const lockedMusicCue = resolveShotMusicCue(locks, shot.sceneId);
+  const fovDeg = resolveShotFovDeg(shot);
+  const shotOrder = resolveShotOrderIndex(project, episode, shot);
 
   const assetLines = assets.map((asset) => {
     const stateOverride =
       shot.assetStates?.[asset.id]?.trim() || shot.assetStates?.[asset.name]?.trim();
-    if (stateOverride) {
-      return `${asset.name}（${asset.code}，本镜状态：${stateOverride}）`;
-    }
-    const keyAttrs = Object.entries(asset.attributes)
-      .filter(([, val]) => Boolean(val?.trim()))
-      .slice(0, 3)
-      .map(([k, v]) => `${k}：${v}`)
-      .join('，');
-    return `${asset.name}（${asset.code}，${keyAttrs || asset.summary}）`;
+    const effective = getEffectiveAssetVisualDescription(asset, stateOverride);
+    const detailText = effective.lines.slice(0, 4).join('，');
+    return `${asset.name}（${asset.code}${effective.isFactGrounded ? ' · 事实表' : ''}，${detailText || asset.summary}）`;
   });
 
   // Pull cartridge-specified extension fields into the compiled prompt so each cartridge's soul shapes output
@@ -235,25 +804,46 @@ export function compileShotPrompt(
   const audioParts = [
     shot.dialogue?.trim() ? `对白/口型：「${shot.dialogue.trim()}」` : '',
     shot.audioNotes?.trim() ? `声效设计：${shot.audioNotes.trim()}` : '',
+    `非写实配乐锁定（D2）：${lockedMusicCue}`,
   ].filter(Boolean);
+
+  // P2/P3: Compile performance strictly from physical beat / expanded fields without inventing or passing raw abstract emotion
+  const performanceCompiledText = shot.performanceBeat
+    ? `${formatPerformanceFromBeat(shot.performanceBeat)}${
+        shot.performanceBeat.baselineSourceRef?.trim()
+          ? `（P1基线溯源：${shot.performanceBeat.baselineSourceRef.trim()}）`
+          : ''
+      }`
+    : shot.performance;
+
+  const lensSpecStr = `${fovDeg}° 离散FOV · ${shot.shotScale}${
+    shot.lensDistanceNote?.trim() ? `（${shot.lensDistanceNote.trim()}）` : ''
+  }`;
 
   const parts = [
     soul.promptRecipe.stylePrefix ? `【风格锚点】${soul.promptRecipe.stylePrefix}。` : '',
-    `【景别与机位】${shot.shotScale}，${shot.cameraPosition}，${shot.cameraAngle}，运镜：${shot.cameraMovement}。`,
+    `【表演节拍与动作 · Shot ${shotOrder}】${performanceCompiledText}；画面动作：${shot.action}；视线方向：${shot.eyelineDirection}。`,
+    `【景别与机位（由节拍推导）】${lensSpecStr}，${shot.cameraPosition}，${shot.cameraAngle}，单一运镜：${shot.cameraMovement}。`,
     `【场景与空间】${scene ? `${scene.title}（${scene.intExt} · ${scene.timeOfDay} · ${scene.weather}）` : '待绑定场景'}；空间关系：${shot.spatialRelation}；构图与主体位置：${shot.composition}，${shot.subjectPlacement}。`,
-    `【主体动作与表演】${shot.action}；表演细节：${shot.performance}；情绪基调：${shot.emotion}；视线方向：${shot.eyelineDirection}。`,
-    audioParts.length > 0 ? `【声音与对白】${audioParts.join('；')}。` : '',
+    `【声音与对白】${audioParts.join('；')}。`,
     soulDirectiveParts.length > 0 ? `【创作重点】${soulDirectiveParts.join('；')}。` : '',
     assetLines.length > 0 ? `【锁定视觉资产】${assetLines.join('；')}。` : '',
-    `【光影与摄影规范】光线：${shot.lighting}；色彩：${shot.colorPalette}；光学档位：光比 ${project.visualConstitution.lightingRatio} / 色温 ${project.visualConstitution.colorTempSpec} / 焦段 ${project.visualConstitution.focalLengthSpec}；画幅：${project.aspectRatio}。`,
+    `【光影与全局锁定表（D2）】光线：${shot.lighting}；光位基线：${locks.lightingBaseline}；色彩：${shot.colorPalette}；色温配额：${locks.colorTempQuota.join(' / ') || project.visualConstitution.colorTempSpec}；光比 ${project.visualConstitution.lightingRatio}；画幅：${project.aspectRatio}。`,
   ].filter(Boolean);
 
   const masterPrompt = parts.join('\n');
   const negativeDerived = deriveNegativeConstraints(project, shot, cartridge);
 
+  const ledgerById = new Map((episode.stateLedger ?? []).map((e) => [e.id, e]));
+  const resolvedLedgerNotes = (shot.stateLedgerRefs ?? [])
+    .map((id) => ledgerById.get(id))
+    .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
+    .map((entry) => `[台账 ${entry.id}] ${entry.subjectLabel}: ${entry.currentState}`);
+
   const continuityConstraints = [
     `轴线约束：${shot.axisSide}，视线保持${shot.eyelineDirection}`,
     shot.continuityNotes ? `衔接事实：${shot.continuityNotes}` : '',
+    resolvedLedgerNotes.length > 0 ? `状态线台账：${resolvedLedgerNotes.join('；')}` : '',
     project.visualConstitution.continuityRules
       ? `视觉宪法连续性：${project.visualConstitution.continuityRules}`
       : '',
@@ -264,6 +854,9 @@ export function compileShotPrompt(
   // Include ALL compiled inputs in sourceHash so any upstream mutation marks prompt stale
   const hashBasis = JSON.stringify({
     aspectRatio: project.aspectRatio,
+    shotOrder,
+    fovDeg,
+    globalLocks: locks,
     cartridgeSoul: {
       stylePrefix: soul.promptRecipe.stylePrefix,
       mediumStyle: soul.aestheticDna.mediumStyle,
@@ -285,11 +878,14 @@ export function compileShotPrompt(
       : null,
     shot: {
       shotScale: shot.shotScale,
+      fovDeg,
+      lensDistanceNote: shot.lensDistanceNote ?? '',
       cameraPosition: shot.cameraPosition,
       cameraAngle: shot.cameraAngle,
       cameraMovement: shot.cameraMovement,
       composition: shot.composition,
       subjectPlacement: shot.subjectPlacement,
+      performanceBeat: shot.performanceBeat ?? null,
       action: shot.action,
       performance: shot.performance,
       emotion: shot.emotion,
@@ -303,9 +899,20 @@ export function compileShotPrompt(
       audioNotes: shot.audioNotes ?? '',
       linkedAssetIds: shot.linkedAssetIds,
       assetStates: shot.assetStates ?? {},
+      ...(resolvedLedgerNotes.length > 0 ? { stateLedgerNotes: resolvedLedgerNotes } : {}),
       manualNegativeAdditions: shot.manualNegativeAdditions ?? '',
     },
-    assets: assets.map((a) => ({ id: a.id, version: a.version, attributes: a.attributes })),
+    assets: assets.map((a) => ({
+      id: a.id,
+      code: a.code,
+      name: a.name,
+      type: a.type,
+      status: a.status,
+      attributes: a.attributes,
+      visualFacts: a.visualFacts ?? null,
+      stateVariants: a.stateVariants ?? [],
+      subParts: a.subParts ?? [],
+    })),
   });
 
   return {
@@ -434,20 +1041,20 @@ export function hasUntranslatedH3Chinese(text: string): boolean {
 
 export const MINIMAX_H3_TRANSLATE_SYSTEM_PROMPT = [
   'You are an expert MiniMax H3 (Hailuo / FreeVideo) multimodal video prompt compiler.',
-  'Convert each input shot into a 100% pure, idiomatic English MiniMax H3 prompt strictly matching the official h3-prompt-writing contract:',
+  'Convert each input shot into a 100% pure, idiomatic English MiniMax H3 prompt strictly matching the deterministic compiler contract:',
   '1. For mode "Ref2VA", output EXACTLY these 6 headings on their own lines separated by one blank line, in order: subject_definitions:, summary:, retention_analysis:, detailed_description:, overall_soundscape:, non_diegetic_music:.',
   '2. For mode "I2VA" or "T2VA", output EXACTLY these 3 headings on their own lines separated by one blank line, in order: integrated_multimodal_description:, overall_soundscape:, non_diegetic_music:.',
-  '3. ZERO Chinese/CJK characters are allowed anywhere in the output except inside <d>[Chinese] ...</d> spoken dialogue or "..." visible on-screen text. Transliterate Chinese person names (e.g., 陈默 -> Chen Mo) and translate ALL location names, prop names, scene titles, camera positions, lens specs, actions, expressions, lighting, colors, and soundscape into natural cinematic English.',
+  '3. ZERO Chinese/CJK characters are allowed anywhere in the output except inside <d>[Chinese] ...</d> spoken dialogue or "..." visible on-screen text. Transliterate Chinese person names (e.g., 林晚 -> Lin Wan) and translate ALL location names, prop names, scene titles, camera positions, discrete FOV specs (84°/63°/47°/29°/18°/12°), physical performance beats (muscle + breath + gaze), lighting, colors, and soundscape into concrete English.',
   '4. Keep ONLY spoken dialogue verbatim in its original language inside <d>[Chinese] ...</d> (with speaker IDs like (S1), (S2)) and visible on-screen text verbatim inside double quotes "...".',
-  '5. In Ref2VA, preserve <Subject N> and <Picture N> numbering, include any turnaround-sheet extraction notes inside subject_definitions:, and actively refer to subjects as <Subject 1>, <Subject 2>, etc. inside detailed_description: instead of raw names.',
-  '6. Start detailed_description (or integrated_multimodal_description) with [Shot 1]. Use positive visual phrasing instead of negation words (e.g., "everyone else listens with lips closed and at rest", "plain unmarked surfaces"). Keep non_diegetic_music as N/A unless music is requested.',
+  '5. In Ref2VA, preserve <Subject N> and <Picture N> numbering matching input order, include turnaround-sheet extraction notes inside subject_definitions:, and actively refer to subjects as <Subject 1>, <Subject 2>, etc. inside detailed_description: instead of raw names.',
+  '6. Start detailed_description (or integrated_multimodal_description) with [Shot N] matching the shotNumber provided for that shot. NEVER emit raw abstract emotion labels (sad/tense/restrained/calm/angry); translate all performance into physical muscle, breath, and eye tasks. NEVER emit vague gear buzzwords (cinematic/ARRI/RED/8K); use the exact discrete FOV degree provided. Copy non_diegetic_music strictly from lockedMusicCue (default N/A).',
   '7. Return strictly a JSON object { "items": [{ "shotId": "...", "prompt": "..." }] } with no markdown fences.',
 ].join('\n');
 
 export const MINIMAX_H3_SHOT_FIELD_RULE = [
-  '铁律 5（同步直出纯英文 MiniMax H3 Prompt 字段 minimaxH3PromptEn）：每个镜头除中文字段外，必须同时生成 minimaxH3PromptEn 字符串：',
-  '- 若 linkedAssetIds.length >= 2（Ref2VA），严格按顺序输出 6 段（空行分隔）：subject_definitions:、summary:、retention_analysis:、detailed_description:、overall_soundscape:、non_diegetic_music:（无音乐填 N/A）；若 linkedAssetIds.length <= 1，输出 3 段：integrated_multimodal_description:、overall_soundscape:、non_diegetic_music:。',
-  '- 除 <d>[Chinese] ...</d> 对白和 "..." 画面文字外，其余视觉/人名(音译)/场景/道具/运镜/光色/音效必须 100% 使用地道英文，不得夹杂任何汉字；角色与道具按 linkedAssetIds 顺序编为 <Subject 1>.. 和 <Picture 1>..，并在 detailed_description 中直接使用 <Subject N> 指代主体；角色/服装三视图资产须在 subject_definitions 说明仅提取五官发型与穿搭、忽略中性灰背景与三视图拼版；正文以 [Shot 1] 开头并用正向描述替代否定词。',
+  '铁律 5（同步直出纯英文 MiniMax H3 Prompt 字段 minimaxH3PromptEn）：每个镜头在确定表演节拍与景别运镜后，同步生成 minimaxH3PromptEn 字符串（编译器将对其结构、subject_definitions、镜号 [Shot N] 与音乐锁定做确定性注入校对）：',
+  '- 若 linkedAssetIds.length >= 2（Ref2VA），严格按顺序输出 6 段（空行分隔）：subject_definitions:、summary:、retention_analysis:、detailed_description:、overall_soundscape:、non_diegetic_music:（严格遵守全球锁定表，无配乐填 N/A）；若 linkedAssetIds.length <= 1，输出 3 段：integrated_multimodal_description:、overall_soundscape:、non_diegetic_music:。',
+  '- 除 <d>[Chinese] ...</d> 对白和 "..." 画面文字外，其余内容必须 100% 为地道英文；禁止抽象情绪词直达成词（须为肌肉/呼吸/视线三件套英文描述），禁止空泛器材词（须写离散 FOV 如 47 deg FOV），正文以 [Shot N] 开头并采用正向视觉描述。',
 ].join('\n');
 
 function mapAxisSideToEn(axisSide: Shot['axisSide']): string {
@@ -468,11 +1075,331 @@ function mapEyelineToEn(eyeline: Shot['eyelineDirection']): string {
 }
 
 function resolveShotScene(project: Project, shot: Shot) {
-  for (const ep of project.episodes) {
+  for (const ep of project.episodes ?? []) {
     const sc = ep.scenes.find((s) => s.id === shot.sceneId);
     if (sc) return sc;
   }
   return undefined;
+}
+
+function resolveShotEpisode(project: Project, shot: Shot): Episode | undefined {
+  return (project.episodes ?? []).find(
+    (ep) => ep.shots.some((s) => s.id === shot.id) || ep.scenes.some((sc) => sc.id === shot.sceneId)
+  );
+}
+
+interface ParsedH3Sections {
+  subjectDescriptions: Map<number, string>;
+  summary?: string;
+  body?: string;
+  overallSoundscape?: string;
+}
+
+const H3_REF2VA_HEADINGS = [
+  'subject_definitions:',
+  'summary:',
+  'retention_analysis:',
+  'detailed_description:',
+  'overall_soundscape:',
+  'non_diegetic_music:',
+] as const;
+
+const H3_SIMPLE_HEADINGS = [
+  'integrated_multimodal_description:',
+  'overall_soundscape:',
+  'non_diegetic_music:',
+] as const;
+
+function parseH3RawSections(raw: string): ParsedH3Sections {
+  const result: ParsedH3Sections = { subjectDescriptions: new Map() };
+  const headingRegex =
+    /^(subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music):[ \t]*(.*)$/i;
+  let currentKey = '';
+  const buffers: Record<string, string[]> = {};
+
+  for (const line of raw.split(/\r?\n/)) {
+    const m = line.match(headingRegex);
+    if (m) {
+      currentKey = m[1].toLowerCase();
+      buffers[currentKey] = [];
+      if (m[2]?.trim()) buffers[currentKey].push(m[2].trim());
+    } else if (currentKey) {
+      buffers[currentKey].push(line);
+    }
+  }
+
+  const cleanBlock = (key: string): string | undefined => {
+    const joined = (buffers[key] ?? []).join('\n').trim();
+    return joined || undefined;
+  };
+
+  const subjText = cleanBlock('subject_definitions');
+  if (subjText) {
+    for (const line of subjText.split(/\r?\n/)) {
+      const m = line.match(/<Subject\s+(\d+)>\s*(?:is|:|-)?\s*(.+)$/i);
+      if (!m) continue;
+      const idx = Number(m[1]);
+      let desc = m[2].trim();
+      desc = desc
+        .replace(/Extract only facial features[\s\S]*$/i, '')
+        .replace(/Spatial layout and natural lighting reference only\.?/i, '')
+        .replace(/\s*\([A-Z]+-\d+\)\s*/g, ' ')
+        .replace(/\s*from\s+<Picture\s+\d+>\.?/gi, '')
+        .replace(/[.。,\s]+$/, '')
+        .trim();
+      if (idx >= 1 && desc && !/[\u4e00-\u9fa5]/.test(desc)) {
+        result.subjectDescriptions.set(idx, desc);
+      }
+    }
+  }
+
+  result.summary = cleanBlock('summary');
+  result.body = cleanBlock('detailed_description') ?? cleanBlock('integrated_multimodal_description');
+  result.overallSoundscape = cleanBlock('overall_soundscape');
+  return result;
+}
+
+/**
+ * D1 Deterministic MiniMax H3 Compiler:
+ * Compiler deterministically injects subject_definitions template, [Shot N] order,
+ * 6-section / 3-section structure, discrete FOV, and D2 non_diegetic_music lock.
+ * LLM only supplies pure-English narrative content.
+ */
+export function compileMinimaxH3Prompt(params: {
+  project: Project;
+  episode?: Episode;
+  shot: Shot;
+  cartridge?: SkillCartridge | null;
+  rawLlmH3Prompt?: string;
+  shotOrderOverride?: number;
+}): string {
+  const { project, shot, cartridge, rawLlmH3Prompt, shotOrderOverride } = params;
+  const episode = params.episode ?? resolveShotEpisode(project, shot);
+  const scene = resolveShotScene(project, shot);
+  const assets = getLinkedAssets(project, shot);
+  const mode = assets.length >= 2 ? 'Ref2VA' : assets.length === 1 ? 'I2VA' : 'T2VA';
+  const shotOrder = shotOrderOverride ?? resolveShotOrderIndex(project, episode, shot);
+  const fovDeg = resolveShotFovDeg(shot);
+  const durationFormatted = shot.durationSec.toFixed(2);
+  const locks = resolveGlobalCraftLocks(project, episode, cartridge);
+  const nonDiegeticMusic = resolveShotMusicCue(locks, shot.sceneId);
+  const parsed = rawLlmH3Prompt?.trim() ? parseH3RawSections(rawLlmH3Prompt.trim()) : null;
+
+  const replaceAssetNamesWithSubjects = (text: string): string => {
+    if (!text) return text;
+    const pairs = assets
+      .map((a, idx) => ({ name: a.name?.trim(), tag: `<Subject ${idx + 1}>` }))
+      .filter((p): p is { name: string; tag: string } => Boolean(p.name))
+      .sort((a, b) => b.name.length - a.name.length);
+    let out = text;
+    for (const { name, tag } of pairs) {
+      if (out.includes(name)) {
+        out = out.split(name).join(tag);
+      }
+    }
+    return out;
+  };
+
+  const motionEn = mapCameraMovementToEn(shot.cameraMovement);
+  const axisEn = mapAxisSideToEn(shot.axisSide);
+  const eyelineEn = mapEyelineToEn(shot.eyelineDirection);
+  const perfText = shot.performanceBeat
+    ? `${shot.performanceBeat.actionChain}; ${shot.performanceBeat.eyeTask}; ${shot.performanceBeat.breath}`
+    : shot.performance;
+  const soundscape =
+    parsed?.overallSoundscape ||
+    'Natural ambient room tone and subtle physical foley strictly aligned to the on-screen action timeline.';
+
+  const stripLeadingShotTag = (body: string): string =>
+    body.replace(/^(?:\[Shot\s+\d+\]\s*)+/i, '').trim();
+
+  if (mode === 'Ref2VA') {
+    const subjectDefs = assets.map((a, idx) => {
+      const slotNum = idx + 1;
+      const roleNote =
+        isCharacterTurnaroundAssetType(a.type) ||
+        a.referenceAuthority === 'character_sheet_ignore_studio_bg'
+          ? ' Extract only facial features, hair, and full outfit from this multi-view turnaround sheet; ignore the neutral grey studio backdrop and panel layout.'
+          : a.type === 'location'
+            ? ' Spatial layout and natural lighting reference only.'
+            : '';
+      const llmDesc = parsed?.subjectDescriptions.get(slotNum);
+      if (llmDesc) {
+        return `<Subject ${slotNum}> is ${llmDesc} (${a.code}) from <Picture ${slotNum}>.${roleNote}`;
+      }
+      const enRoleMap: Record<Asset['type'], string> = {
+        character: 'the character subject',
+        location: 'the location setting',
+        prop: 'the key prop',
+        wardrobe: 'the costume garment',
+        visual_ref: 'the visual reference',
+      };
+      const hasCjkName = /[\u4e00-\u9fa5]/.test(a.name || '');
+      const cleanSummary = a.summary?.trim();
+      const safeSummary = cleanSummary && !/[\u4e00-\u9fa5]/.test(cleanSummary) ? `, ${cleanSummary}` : '';
+      if (parsed && hasCjkName) {
+        return `<Subject ${slotNum}> is ${enRoleMap[a.type] ?? 'the subject'} (${a.code}) from <Picture ${slotNum}>${safeSummary}.${roleNote}`;
+      }
+      const desc = cleanSummary ? `, ${cleanSummary}` : '';
+      return `<Subject ${slotNum}> is ${a.name} (${a.code}) from <Picture ${slotNum}>${desc}.${roleNote}`;
+    });
+
+    const retentionLines = assets.map(
+      (_a, idx) =>
+        `<Subject ${idx + 1}> (appears in [Shot ${shotOrder}]): fully_preserved - appearance and key features from <Picture ${idx + 1}>.`
+    );
+
+    const sceneLabelEn =
+      scene?.title && !/[\u4e00-\u9fa5]/.test(scene.title) ? ` in ${scene.title}` : '';
+    const summaryText =
+      parsed?.summary?.replace(/\bcinematic\b/gi, `${fovDeg} deg FOV`).replace(/\s+/g, ' ').trim() ||
+      `[reference generation] A ${durationFormatted}s live-action ${fovDeg} deg FOV ${shot.shotScale} shot${sceneLabelEn} preserving all referenced subjects and spatial continuity.`;
+
+    const fallbackBody = `Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} framing (${shot.cameraAngle}, ${shot.cameraPosition}). ${motionEn}. Spatial layout: ${replaceAssetNamesWithSubjects(shot.spatialRelation)}; axis: ${axisEn}; eyeline: ${eyelineEn}. Action and performance: ${replaceAssetNamesWithSubjects(shot.action)}; ${replaceAssetNamesWithSubjects(perfText)}. Everyone else listens with lips closed and at rest. Lighting and grade: ${shot.lighting}; ${shot.colorPalette}.`;
+    const bodyCore = parsed?.body
+      ? stripLeadingShotTag(replaceAssetNamesWithSubjects(parsed.body))
+      : fallbackBody;
+
+    return [
+      'subject_definitions:',
+      ...subjectDefs,
+      '',
+      `summary: ${summaryText}`,
+      '',
+      'retention_analysis:',
+      ...retentionLines,
+      '',
+      `detailed_description: [Shot ${shotOrder}] ${bodyCore}`,
+      '',
+      `overall_soundscape: ${soundscape}`,
+      '',
+      `non_diegetic_music: ${nonDiegeticMusic}`,
+    ].join('\n');
+  }
+
+  const leadRef = mode === 'I2VA' ? 'Starting from <Picture 1>, ' : '';
+  const activePv = getActivePromptVersion(shot);
+  const fallbackBody = `${leadRef}Live-action physical photography, ${fovDeg} deg FOV ${shot.shotScale} shot (${shot.cameraPosition}, ${shot.cameraAngle}). ${motionEn}. Framing: ${shot.composition}, ${shot.subjectPlacement}. Action & performance: ${shot.action}; ${perfText}. Everyone else listens with lips closed and at rest. Lighting: ${shot.lighting}; palette: ${shot.colorPalette}. Continuity: ${activePv?.continuityConstraints || 'Maintain consistent wardrobe, hands, and eyeline'}.`;
+  const bodyCore = parsed?.body ? stripLeadingShotTag(parsed.body) : fallbackBody;
+
+  return [
+    `integrated_multimodal_description: [Shot ${shotOrder}] ${bodyCore}`,
+    '',
+    `overall_soundscape: ${soundscape}`,
+    '',
+    `non_diegetic_music: ${nonDiegeticMusic}`,
+  ].join('\n');
+}
+
+export interface H3ComplianceIssue {
+  kind:
+    | 'structure_drift'
+    | 'shot_number_mismatch'
+    | 'subject_template_mismatch'
+    | 'music_lock_mismatch'
+    | 'untranslated_chinese'
+    | 'abstract_emotion_leak'
+    | 'vague_equipment';
+  message: string;
+}
+
+export function validateH3PromptCompliance(
+  project: Project,
+  episode: Episode | undefined,
+  shot: Shot,
+  promptText: string,
+  cartridge?: SkillCartridge | null
+): H3ComplianceIssue[] {
+  const issues: H3ComplianceIssue[] = [];
+  const assets = getLinkedAssets(project, shot);
+  const mode = assets.length >= 2 ? 'Ref2VA' : assets.length === 1 ? 'I2VA' : 'T2VA';
+  const expectedOrder = resolveShotOrderIndex(project, episode, shot);
+  const locks = resolveGlobalCraftLocks(project, episode, cartridge);
+  const expectedMusic = resolveShotMusicCue(locks, shot.sceneId);
+
+  const expectedHeadings = mode === 'Ref2VA' ? H3_REF2VA_HEADINGS : H3_SIMPLE_HEADINGS;
+  const foundHeadings: string[] = [];
+  for (const line of promptText.split(/\r?\n/)) {
+    const m = line.match(
+      /^(subject_definitions:|summary:|retention_analysis:|detailed_description:|integrated_multimodal_description:|overall_soundscape:|non_diegetic_music:)/i
+    );
+    if (m) foundHeadings.push(m[1].toLowerCase());
+  }
+  const headingsMatch =
+    foundHeadings.length === expectedHeadings.length &&
+    expectedHeadings.every((h, idx) => foundHeadings[idx] === h);
+  if (!headingsMatch) {
+    issues.push({
+      kind: 'structure_drift',
+      message: `D1 拦截：镜头 ${shot.code} H3 段落结构不符合 ${mode} 规范（应严格为 ${expectedHeadings.join(' → ')}）。`,
+    });
+  }
+
+  const bodyLeadMatch = promptText.match(
+    /(?:detailed_description|integrated_multimodal_description):\s*\[Shot\s+(\d+)\]/i
+  );
+  if (!bodyLeadMatch || Number(bodyLeadMatch[1]) !== expectedOrder) {
+    issues.push({
+      kind: 'shot_number_mismatch',
+      message: `D1 拦截：镜头 ${shot.code} H3 词内镜号应为 [Shot ${expectedOrder}]，实际为 ${bodyLeadMatch ? `[Shot ${bodyLeadMatch[1]}]` : '缺失'}。`,
+    });
+  }
+
+  if (mode === 'Ref2VA') {
+    for (let i = 1; i <= assets.length; i += 1) {
+      if (!promptText.includes(`<Subject ${i}>`) || !promptText.includes(`<Picture ${i}>`)) {
+        issues.push({
+          kind: 'subject_template_mismatch',
+          message: `D1 拦截：镜头 ${shot.code} subject_definitions 缺失确定性编号 <Subject ${i}> / <Picture ${i}>。`,
+        });
+        break;
+      }
+    }
+    const retMatch = promptText.match(/retention_analysis:([\s\S]*?)\n\ndetailed_description:/i);
+    if (retMatch && !retMatch[1].includes(`[Shot ${expectedOrder}]`)) {
+      issues.push({
+        kind: 'shot_number_mismatch',
+        message: `D1 拦截：镜头 ${shot.code} retention_analysis 未对齐镜号 [Shot ${expectedOrder}]。`,
+      });
+    }
+  }
+
+  const musicMatch = promptText.match(/^non_diegetic_music:\s*(.+)$/im);
+  const actualMusic = musicMatch?.[1]?.trim() ?? '';
+  if (actualMusic.toLowerCase() !== expectedMusic.toLowerCase()) {
+    issues.push({
+      kind: 'music_lock_mismatch',
+      message: `D2/D1 拦截：镜头 ${shot.code} non_diegetic_music 为「${actualMusic || '空'}」，应锁定为「${expectedMusic}」。`,
+    });
+  }
+
+  if (hasUntranslatedH3Chinese(promptText)) {
+    issues.push({
+      kind: 'untranslated_chinese',
+      message: `D1 拦截：镜头 ${shot.code} H3 英文词存在未翻译中文残留。`,
+    });
+  }
+
+  const descBlock = promptText.match(
+    /(?:detailed_description|integrated_multimodal_description):([\s\S]*?)\n\noverall_soundscape:/i
+  )?.[1] ?? '';
+  const leak = detectUnexpandedAbstractEmotionInText(descBlock);
+  if (leak) {
+    issues.push({
+      kind: 'abstract_emotion_leak',
+      message: `P3 拦截：镜头 ${shot.code} H3 词正文含未展开抽象情绪词「${leak}」，禁止抽象情绪直达 H3 词。`,
+    });
+  }
+
+  const buzz = descBlock.match(VAGUE_CAMERA_BUZZWORD_REGEX);
+  if (buzz) {
+    issues.push({
+      kind: 'vague_equipment',
+      message: `D4 拦截：镜头 ${shot.code} H3 词含空泛器材词「${buzz[0]}」。`,
+    });
+  }
+
+  return issues;
 }
 
 export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
@@ -584,7 +1511,13 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
         return `${slot} 仅提供「${asset.name}」（${asset.code}）的外观与材质锚定，以该图为准严格保持一致。`;
       });
 
+      const locks = resolveGlobalCraftLocks(project, resolveShotEpisode(project, shot), cartridge);
+      const lockedMusicCue = resolveShotMusicCue(locks, shot.sceneId);
+      const fovDeg = resolveShotFovDeg(shot);
       const framingText = [shot.composition, shot.subjectPlacement].filter(Boolean).join('，');
+      const perfSeedanceText = shot.performanceBeat
+        ? formatPerformanceFromBeat(shot.performanceBeat)
+        : shot.performance;
       const hasCharacterAsset = assets.some((a) => a.type === 'character');
       const hasExplicitMouthRest = /嘴唇|闭合|lips at rest/i.test(shotBodyText);
       const dialogueLine = shot.dialogue?.trim()
@@ -598,15 +1531,16 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
           ? `关键音效层：${shot.audioNotes.trim()}`
           : '关键音效层：仅在物理接触完成瞬间触发对应写实音效',
         shot.dialogue?.trim() ? `人声对白层：「${shot.dialogue.trim()}」清晰贴耳` : '',
+        `非写实配乐锁定（D2）：${lockedMusicCue}`,
         `声音规范：${soul.aestheticDna.defaultAudioRule}`,
       ].filter(Boolean);
 
       const adaptedPrompt = [
         '[STYLE LOCK]',
         `① 一句话风格锁定：${soul.promptRecipe.stylePrefix ? `${soul.promptRecipe.stylePrefix} · ` : ''}${scene ? `${scene.title}·${scene.timeOfDay}·${scene.weather}` : project.title}——${shot.visualStyle || project.visualConstitution.visualGrammar}`,
-        `② 色调：${shot.colorPalette || project.visualConstitution.colorScript}`,
+        `② 色调与色温配额：${shot.colorPalette || project.visualConstitution.colorScript}（配额：${locks.colorTempQuota.join(' / ') || project.visualConstitution.colorTempSpec}）`,
         `③ 质感：${soul.aestheticDna.mediumStyle}`,
-        `④ 摄影技术锁定：${soul.aestheticDna.cinemaTechLockEn}`,
+        `④ 摄影技术锁定：${soul.aestheticDna.cinemaTechLockEn}（${fovDeg}° 离散FOV）`,
         lightingBlock,
         `⑥ 运动物理锁定：${soul.aestheticDna.motionPhysics}`,
         `⑦ 主体声明：仅出现本镜锁定主体（${assets.map((a) => a.name).join('、') || '见正文'}），保持材质与轮廓严格一致`,
@@ -618,8 +1552,8 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
         `${scene?.spatialLayout || shot.spatialRelation} · 轴线：${shot.axisSide} · 视线：${shot.eyelineDirection} · ${promptVersion.continuityConstraints || '保持跨镜站位与道具连续'}`,
         '',
         `CLIP — ${shot.code} ${shot.title}（单镜独立生成 · ${shot.durationSec}s · ${shot.narrativeGroupId || 'single_shot'}）`,
-        `Shot 1（${shot.shotScale}·${shot.cameraPosition}·${shot.cameraAngle}·${shot.cameraMovement}）`,
-        `【0s-${shot.durationSec}s】${framingText}。${shot.action}；${shot.performance}。${dialogueLine}`,
+        `Shot ${resolveShotOrderIndex(project, resolveShotEpisode(project, shot), shot)}（${fovDeg}° FOV·${shot.shotScale}·${shot.cameraPosition}·${shot.cameraAngle}·${shot.cameraMovement}）`,
+        `【0s-${shot.durationSec}s】${framingText}。${shot.action}；${perfSeedanceText}。${dialogueLine}`,
         `末态：${shot.outPoint || '动作自然落稳，保持当前朝向与视线。'}`,
         '',
         '[BGM & 声音设计]',
@@ -635,6 +1569,7 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
         parameters: {
           aspectRatio: project.aspectRatio,
           durationSec: Math.min(shot.durationSec, 30),
+          fovDeg,
           referenceCount: assets.length,
           lightAuthorityMode: Boolean(masterSceneRef),
           clipGroupId: shot.narrativeGroupId || 'single_shot',
@@ -657,7 +1592,7 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
       supportsChineseNative: false,
       supportsReferenceImages: true,
     },
-    adaptPrompt({ project, shot, promptVersion }) {
+    adaptPrompt({ project, shot, promptVersion, cartridge }) {
       const warnings: string[] = [];
       const negItems = promptVersion.negativeConstraints
         .split(/[；;。\n,，]+/)
@@ -666,33 +1601,22 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
       if (negItems.length > 0) {
         warnings.push(`本镜负面约束未随 H3 词交付：${negItems.length} 条`);
       }
-      const scene = resolveShotScene(project, shot);
+      const episode = resolveShotEpisode(project, shot);
       const assets = getLinkedAssets(project, shot);
       const durationFormatted = shot.durationSec.toFixed(2);
-      const motionEn = mapCameraMovementToEn(shot.cameraMovement);
       const mode = assets.length >= 2 ? 'Ref2VA' : assets.length === 1 ? 'I2VA' : 'T2VA';
+      const shotOrder = resolveShotOrderIndex(project, episode, shot);
+      const fovDeg = resolveShotFovDeg(shot);
 
       if (shot.durationSec < 4 || shot.durationSec > 15) {
         warnings.push(`MiniMax H3 支持 4–15 秒，当前镜头时长为 ${shot.durationSec}s，建议调整时长或拆镜。`);
       }
 
-      const replaceAssetNamesWithSubjects = (text: string): string => {
-        if (!text) return text;
-        const pairs = assets
-          .map((a, idx) => ({ name: a.name?.trim(), tag: `<Subject ${idx + 1}>` }))
-          .filter((p): p is { name: string; tag: string } => Boolean(p.name))
-          .sort((a, b) => b.name.length - a.name.length);
-        let out = text;
-        for (const { name, tag } of pairs) {
-          if (out.includes(name)) {
-            out = out.split(name).join(tag);
-          }
-        }
-        return out;
-      };
-
+      const perfMirror = shot.performanceBeat
+        ? formatPerformanceFromBeat(shot.performanceBeat)
+        : shot.performance;
       const chineseMirror = [
-        `=== 中文对照版（${mode} · ${durationFormatted}s）===`,
+        `=== 中文对照版（${mode} · ${durationFormatted}s · ${fovDeg}° FOV）===`,
         assets.length > 0
           ? `主体映射：\n${assets
               .map(
@@ -701,9 +1625,9 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
               )
               .join('\n')}`
           : '',
-        `[Shot 1] 实拍电影质感，${shot.shotScale}，机位：${shot.cameraPosition}（${shot.cameraAngle}），运镜：${shot.cameraMovement}。`,
+        `[Shot ${shotOrder}] 实拍光学质感，${fovDeg}° FOV · ${shot.shotScale}，机位：${shot.cameraPosition}（${shot.cameraAngle}），运镜：${shot.cameraMovement}。`,
         `画面与站位：${shot.composition}，${shot.subjectPlacement}；空间关系：${shot.spatialRelation}；轴线：${shot.axisSide}；视线：${shot.eyelineDirection}。`,
-        `动作与表演：${shot.action}；${shot.performance}。`,
+        `表演与动作：${perfMirror}；${shot.action}。`,
         shot.dialogue ? `台词：${shot.dialogue}` : '',
         `光影与色彩：${shot.lighting}；${shot.colorPalette}。`,
         shot.audioNotes ? `音效：${shot.audioNotes}` : '',
@@ -712,59 +1636,20 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
         .join('\n');
 
       const cachedEn = promptVersion.providerPromptsEn?.minimax_h3;
-      let adaptedPrompt = '';
+      const rawCached =
+        cachedEn?.prompt?.trim() && cachedEn.sourceHash === promptVersion.sourceHash
+          ? cachedEn.prompt.trim()
+          : undefined;
 
-      if (cachedEn?.prompt?.trim() && cachedEn.sourceHash === promptVersion.sourceHash) {
-        adaptedPrompt = cachedEn.prompt.trim();
-      } else if (mode === 'Ref2VA') {
-        const subjectDefs = assets.map((a, idx) => {
-          const cleanSummary = a.summary?.trim();
-          const roleNote =
-            isCharacterTurnaroundAssetType(a.type) ||
-            a.referenceAuthority === 'character_sheet_ignore_studio_bg'
-              ? ' Extract only facial features, hair, and full outfit from this multi-view turnaround sheet; ignore the neutral grey studio backdrop and panel layout.'
-              : a.type === 'location'
-                ? ' Spatial layout and natural lighting reference only.'
-                : '';
-          const desc = cleanSummary ? `, ${cleanSummary}` : '';
-          return `<Subject ${idx + 1}> is ${a.name} (${a.code}) from <Picture ${idx + 1}>${desc}.${roleNote}`;
-        });
-        const retentionLines = assets.map(
-          (a, idx) =>
-            `<Subject ${idx + 1}> (appears in [Shot 1]): fully_preserved - appearance and key features from <Picture ${idx + 1}>.`
-        );
-        const boundSpatial = replaceAssetNamesWithSubjects(shot.spatialRelation);
-        const boundAction = replaceAssetNamesWithSubjects(shot.action);
-        const boundPerf = replaceAssetNamesWithSubjects(shot.performance);
-        const sceneLabelEn =
-          scene?.title && !/[\u4e00-\u9fa5]/.test(scene.title) ? ` in ${scene.title}` : '';
-        const axisEn = mapAxisSideToEn(shot.axisSide);
-        const eyelineEn = mapEyelineToEn(shot.eyelineDirection);
-        adaptedPrompt = [
-          'subject_definitions:',
-          ...subjectDefs,
-          '',
-          `summary: [reference generation] A ${durationFormatted}s live-action cinematic ${shot.shotScale} shot${sceneLabelEn} preserving all referenced subjects and spatial continuity.`,
-          '',
-          'retention_analysis:',
-          ...retentionLines,
-          '',
-          `detailed_description: [Shot 1] Live-action, cinematic, ${shot.shotScale} framing (${shot.cameraAngle}, ${shot.cameraPosition}). ${motionEn}. Spatial layout: ${boundSpatial}; axis: ${axisEn}; eyeline: ${eyelineEn}. Action and performance: ${boundAction}; ${boundPerf}. Everyone else listens with lips closed and at rest. Lighting and grade: ${shot.lighting}; ${shot.colorPalette}.`,
-          '',
-          'overall_soundscape: Natural ambient room tone and subtle physical foley strictly aligned to the on-screen action timeline.',
-          '',
-          'non_diegetic_music: N/A',
-        ].join('\n');
-      } else {
-        const leadRef = mode === 'I2VA' ? 'Starting from <Picture 1>, ' : '';
-        adaptedPrompt = [
-          `integrated_multimodal_description: [Shot 1] ${leadRef}Live-action, cinematic, ${shot.shotScale} shot (${shot.cameraPosition}, ${shot.cameraAngle}). ${motionEn}. Framing: ${shot.composition}, ${shot.subjectPlacement}. Action & performance: ${shot.action}; ${shot.performance}. Everyone else listens with lips closed and at rest. Lighting: ${shot.lighting}; palette: ${shot.colorPalette}. Continuity: ${promptVersion.continuityConstraints || 'Maintain consistent wardrobe, hands, and eyeline'}.`,
-          '',
-          'overall_soundscape: Natural ambient room tone and subtle physical foley strictly aligned to the on-screen action timeline.',
-          '',
-          'non_diegetic_music: N/A',
-        ].join('\n');
-      }
+      // D1: Compiler always injects deterministic subject_definitions template, [Shot N], 6/3 structure & D2 music lock
+      const adaptedPrompt = compileMinimaxH3Prompt({
+        project,
+        episode,
+        shot,
+        cartridge: cartridge ?? project.pinnedCartridgeSnapshot,
+        rawLlmH3Prompt: rawCached,
+        shotOrderOverride: shotOrder,
+      });
 
       if (hasUntranslatedH3Chinese(adaptedPrompt)) {
         warnings.push('正文仍含中文分镜字段，重新拆镜或提交出片时将自动补全纯英文 H3 提示词。');
@@ -778,6 +1663,8 @@ export const VIDEO_PROVIDER_ADAPTERS: VideoProviderAdapter[] = [
         chinesePrompt: chineseMirror,
         parameters: {
           mode,
+          shotOrder,
+          fovDeg,
           durationSec: durationFormatted,
           aspectRatio: project.aspectRatio,
           referenceCount: assets.length,
@@ -986,7 +1873,7 @@ export function compileClipGroupPrompt(
   const scene = episode.scenes.find((s) => s.id === group.sceneId);
   const uniqueAssetIds = Array.from(new Set(groupShots.flatMap((s) => s.linkedAssetIds)));
   const assets = uniqueAssetIds
-    .map((id) => project.assets.find((a) => a.id === id))
+    .map((id) => (project.assets ?? []).find((a) => a.id === id))
     .filter((a): a is Asset => Boolean(a));
 
   const anchorLines = assets.map((asset, idx) => {

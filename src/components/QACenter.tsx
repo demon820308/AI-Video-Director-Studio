@@ -45,6 +45,7 @@ export function QACenter({
     ...validateStageArtifact(project, 'visual_constitution'),
     ...(episode ? validateStageArtifact(project, 'episode_intake_breakdown', episode) : []),
     ...(episode ? validateStageArtifact(project, 'director_storyboard', episode) : []),
+    ...(episode ? validateStageArtifact(project, 'prompt_compile_adapt', episode) : []),
   ];
 
   const openIssues = project.qaIssues.filter((i) => i.status === 'open');

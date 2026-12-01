@@ -400,6 +400,14 @@ pub struct AgyStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmImageInput {
+    pub label: Option<String>,
+    pub mime_type: String,
+    pub base64: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmCompleteRequest {
@@ -410,6 +418,8 @@ pub struct LlmCompleteRequest {
     #[serde(default)]
     pub max_tokens: Option<u32>,
     pub profile_override: Option<LlmProfile>,
+    #[serde(default)]
+    pub images: Vec<LlmImageInput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -876,6 +886,9 @@ async fn complete_with_agy(
     cfg: &LlmProfile,
     req: &LlmCompleteRequest,
 ) -> Result<LlmCompleteResponse, String> {
+    if !req.images.is_empty() {
+        return Err("当前桌面端 Antigravity CLI (agy) 通道暂不支持直接传图，请切换支持视觉输入的 Gemini / OpenAI / Anthropic 配置，或走 A2 视觉事实表主路线。".to_string());
+    }
     let bin = resolve_agy_bin().ok_or_else(|| {
         "未检测到本机 agy CLI（缺少可执行的 agy 程序）。请安装并登录 agy CLI，或进入左侧「专家与机器设置 → 桌面端多模型与 Antigravity CLI (agy) 推理引擎」切换为其它模型配置。".to_string()
     })?;
@@ -1038,11 +1051,28 @@ async fn complete_with_openai_compatible(
         format!("{base}/chat/completions")
     };
 
+    let user_content: Value = if req.images.is_empty() {
+        json!(req.prompt)
+    } else {
+        let mut parts: Vec<Value> = vec![json!({ "type": "text", "text": req.prompt })];
+        for img in req.images.iter().take(4) {
+            if let Some(label) = &img.label {
+                parts.push(json!({ "type": "text", "text": format!("[参考图标签] {label}") }));
+            }
+            let b64 = img.base64.split("base64,").last().unwrap_or(&img.base64).trim();
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{};base64,{}", img.mime_type, b64) }
+            }));
+        }
+        Value::Array(parts)
+    };
+
     let mut body = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": req.system_instruction },
-            { "role": "user", "content": req.prompt }
+            { "role": "user", "content": user_content }
         ]
     });
     if req.json_schema.is_some() {
@@ -1119,13 +1149,28 @@ async fn complete_with_gemini(
         gen_cfg["responseMimeType"] = json!("application/json");
     }
 
+    let mut user_parts: Vec<Value> = Vec::new();
+    for img in req.images.iter().take(4) {
+        if let Some(label) = &img.label {
+            user_parts.push(json!({ "text": format!("[参考图标签] {label}") }));
+        }
+        let b64 = img.base64.split("base64,").last().unwrap_or(&img.base64).trim();
+        user_parts.push(json!({
+            "inlineData": {
+                "mimeType": img.mime_type,
+                "data": b64
+            }
+        }));
+    }
+    user_parts.push(json!({ "text": req.prompt }));
+
     let body = json!({
         "systemInstruction": {
             "parts": [{ "text": req.system_instruction }]
         },
         "contents": [{
             "role": "user",
-            "parts": [{ "text": req.prompt }]
+            "parts": user_parts
         }],
         "generationConfig": gen_cfg
     });
@@ -1192,12 +1237,34 @@ async fn complete_with_anthropic(
     };
 
     let max_tokens = req.max_tokens.unwrap_or(16384).max(16384);
+    let user_content: Value = if req.images.is_empty() {
+        json!(req.prompt)
+    } else {
+        let mut blocks: Vec<Value> = Vec::new();
+        for img in req.images.iter().take(4) {
+            if let Some(label) = &img.label {
+                blocks.push(json!({ "type": "text", "text": format!("[参考图标签] {label}") }));
+            }
+            let b64 = img.base64.split("base64,").last().unwrap_or(&img.base64).trim();
+            blocks.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": img.mime_type,
+                    "data": b64
+                }
+            }));
+        }
+        blocks.push(json!({ "type": "text", "text": req.prompt }));
+        Value::Array(blocks)
+    };
+
     let body = json!({
         "model": model,
         "max_tokens": max_tokens,
         "system": req.system_instruction,
         "messages": [
-            { "role": "user", "content": req.prompt }
+            { "role": "user", "content": user_content }
         ]
     });
 

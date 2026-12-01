@@ -133,7 +133,11 @@ export interface CartridgeQARuleSpec {
     | 'required_extension_field'
     | 'adjacent_scale_repeat'
     | 'prompt_hygiene_risk'
-    | 'physics_density_overload';
+    | 'physics_density_overload'
+    | 'cliche_imagery_blacklist'
+    | 'performance_craft_gate'
+    | 'global_craft_lock_drift'
+    | 'lens_grammar_template';
   targetFieldKey?: string;
   targetFieldLevel?: 'project' | 'episode';
 }
@@ -222,6 +226,20 @@ export interface ResolvedCartridgeSoul {
   };
 }
 
+export interface CartridgeAssetGranularityPolicy {
+  standaloneRule: string;
+  standaloneExamples: string[];
+  subPartExamples: string[];
+  maxStandaloneProps: number;
+}
+
+export interface ClicheBlacklistEntry {
+  id: string;
+  term: string;
+  aliases?: string[];
+  reason: string;
+}
+
 export interface SkillCartridge {
   manifest: CartridgeManifest;
   schema: {
@@ -231,6 +249,12 @@ export interface SkillCartridge {
   budget: CartridgeBudgetConfig;
   qaRules: CartridgeQARuleSpec[];
   experts: CartridgeExpertSpec[];
+  /** Batch 1.5 A6: explicit granularity criterion ruling standalone asset vs parent attribute/subPart */
+  assetGranularity?: CartridgeAssetGranularityPolicy;
+  /** Batch 3 D3: extensible cartridge-level cliché imagery blacklist */
+  clicheImageryBlacklist?: ClicheBlacklistEntry[];
+  /** Batch 3 D4: whether consecutive identical shot scales are explicitly permitted by this cartridge */
+  allowAdjacentSameScale?: boolean;
   /** The creative & execution soul of this cartridge (optional for backward compatibility) */
   soul?: CartridgeSoul;
 }
@@ -310,6 +334,23 @@ export interface KeyDecision {
   updatedAt: string;
 }
 
+export interface GlobalLockMusicArcRule {
+  sceneId?: string;
+  condition: string;
+  musicCue: string;
+}
+
+export interface GlobalCraftLocks {
+  /** D2: 'none_na' enforces non_diegetic_music: N/A across whole film; 'arc_locked' permits only listed scene cues */
+  musicPolicy: 'none_na' | 'arc_locked';
+  musicDefaultCue: string;
+  musicArcRules?: GlobalLockMusicArcRule[];
+  /** D2: Authoritative lighting position & practical source baseline */
+  lightingBaseline: string;
+  /** D2: Locked color temperature quota (e.g. ['2800K', '5600K']) */
+  colorTempQuota: string[];
+}
+
 export interface VisualConstitution {
   coreTheme: string;
   toneAndPacing: string;
@@ -322,9 +363,18 @@ export interface VisualConstitution {
   cameraRules: string;
   continuityRules: string;
   motifSystem?: MotifSystem;
+  /** D2: Global lock table for music policy, lighting baseline & color temperature quota */
+  globalLocks?: GlobalCraftLocks;
   locked: boolean;
   confirmedAt?: string;
   keyDecisions: KeyDecision[];
+}
+
+export interface CharacterPerformanceBaseline {
+  rhythm: string;
+  voiceTexture: string;
+  habitualAction: string;
+  emotionExternalization: string;
 }
 
 export interface CharacterProfile {
@@ -335,6 +385,10 @@ export interface CharacterProfile {
   visualAnchorFromScript: string;
   linkedAssetId?: string;
   sourceQuote: string;
+  /** W3/W4: At least one non-plot-driven personal detail making the character human rather than functional */
+  uselessDetail?: string;
+  /** W4/P1: Performative baseline anchored in prep and inherited downstream */
+  performanceBaseline?: CharacterPerformanceBaseline;
   want?: string;
   need?: string;
   arc?: string;
@@ -355,6 +409,69 @@ export interface AssetAttachment {
   uploadedAt: string;
 }
 
+export interface AssetSpecAuditCheck {
+  dimension: string;
+  expectedSpec: string;
+  observedInImage: string;
+  matched: boolean;
+  note?: string;
+}
+
+export interface AssetImageAudit {
+  status: 'pending' | 'passed' | 'rejected';
+  checkedAt: string;
+  model: string;
+  sourceImageHash: string;
+  sourceSpecHash: string;
+  summary: string;
+  checks: AssetSpecAuditCheck[];
+  discrepancies: string[];
+}
+
+export interface AssetVisualFactSheet {
+  factSheetVersion: number;
+  extractedAt: string;
+  sourceRef: string;
+  sourceImageHash: string;
+  factSource: 'vision_model' | 'manual_measured';
+  characterFacts?: {
+    faceAndFeatures: string;
+    hairStyleAndColor: string;
+    bodyProportion: string;
+    outfitCutAndColor: string;
+  };
+  locationFacts?: {
+    leftRightAnchors: string;
+    doorWindowPositions: string;
+    furnitureOrientation: string;
+    lightSources: string;
+    depthLayout: string;
+    axisBaseline: string;
+  };
+  propFacts?: {
+    actualSizeRatio: string;
+    actualColorFinish: string;
+    wearAndDamageLocations: string;
+    surfaceText: string;
+  };
+  verifiedDescriptors: string[];
+}
+
+export interface AssetStateVariant {
+  id: string;
+  stateName: string;
+  visualFacts: string;
+  triggerCondition?: string;
+  sourceRef: string;
+}
+
+export interface AssetSubPart {
+  id: string;
+  name: string;
+  role: string;
+  visualSpec: string;
+}
+
 export interface Asset {
   id: string;
   code: string;
@@ -366,12 +483,24 @@ export interface Asset {
   referenceAuthority: string;
   humanConfirmed: boolean;
   tags: string[];
+  /** Once locked via A1 gate, image + visualFacts are source of truth and summary/attributes become index */
   summary: string;
   attributes: Record<string, string>;
   referenceImageUrl?: string;
   referenceStorageKey?: string;
   imagePrompt?: string;
   attachments: AssetAttachment[];
+  /** A1: image-vs-text reconciliation gate record */
+  imageAudit?: AssetImageAudit;
+  /** A2 & A5: structured visual fact sheet measured from the verified asset image */
+  visualFacts?: AssetVisualFactSheet;
+  /** A1: marks the locked image/fact sheet as authoritative over text specs */
+  factAuthorityMode?: 'image_visual_facts' | 'text_spec';
+  /** A4: pre-registered legal state variants for this asset */
+  stateVariants?: AssetStateVariant[];
+  /** A6: justification for standalone asset vs folded sub-part */
+  granularityBasis?: 'independent_state' | 'independent_binding';
+  subParts?: AssetSubPart[];
   staleReason?: string;
   updatedAt: string;
 }
@@ -475,6 +604,61 @@ export interface CheckpointRecord {
 
 // ---------- Episodes, Scenes, Shots, Takes, Prompts ----------
 
+export type StateLineCategory =
+  | 'prop_state'
+  | 'wardrobe_accessory'
+  | 'lighting_state'
+  | 'location_binding';
+
+export interface StateLedgerEntry {
+  id: string;
+  category: StateLineCategory;
+  subjectId: string;
+  subjectLabel: string;
+  initialState: string;
+  currentState: string;
+  stateVariantId?: string;
+  locationAssetId?: string;
+  introducedInSceneId: string;
+  resolvedInSceneId?: string;
+  sourceRef: string;
+  /** S4: Explicit unclosed quota ("设计留白") exempt from unclosed-state QA defects */
+  designWhiteSpace?: boolean;
+  designWhiteSpaceReason?: string;
+}
+
+export interface SceneDurationAllocation {
+  sceneId: string;
+  sceneTitle?: string;
+  allocatedSec: number;
+  ratioPct: number;
+  targetShotCount: number;
+  minSec: number;
+  maxSec: number;
+}
+
+export interface EpisodeStructureLock {
+  locked: boolean;
+  lockedAt: string;
+  cartridgeId: string | null;
+  lockedTotalDurationSec: number;
+  tolerancePct: number;
+  twistAnchorSceneId?: string;
+  twistAnchorTimeSec?: number;
+  twistAnchorLabel?: string;
+  sceneAllocations: SceneDurationAllocation[];
+  /** D2: Global music/lighting/colorTemp lock table frozen at structural layer */
+  lockedCraftLocks?: GlobalCraftLocks;
+}
+
+export interface ExpositionVetoRecord {
+  sceneId: string;
+  shotId?: string;
+  removedLine: string;
+  audiovisualEvidence: string;
+  reason: string;
+}
+
 export interface Scene {
   id: string;
   order: number;
@@ -490,10 +674,14 @@ export interface Scene {
   referencedAssetIds: string[];
   /** 3.7: Scene-level variation must be explicitly declared to avoid QA drift alert */
   declaredVariation?: string;
+  /** S3: Locked target duration & twist-anchor marker computed by structural layer */
+  allocatedDurationSec?: number;
+  isTwistAnchorScene?: boolean;
   typeExtensions?: Record<string, string>;
 }
 
 export type ShotScale = 'EWS' | 'WS' | 'MS' | 'MCU' | 'CU' | 'ECU';
+export type DiscreteFovDeg = 84 | 63 | 47 | 29 | 18 | 12;
 export type CameraMovement =
   | '固定机位'
   | '缓慢推轨'
@@ -503,6 +691,19 @@ export type CameraMovement =
   | '手持跟拍'
   | '侧移跟拍'
   | '升降俯拍';
+
+export interface PerformanceBeat {
+  /** 动作链（主动件+稳定件+补偿件物理动作，严禁纯形容词） */
+  actionChain: string;
+  /** 眼任务 Eye Life（视线落点、停留节拍、偏移触发） */
+  eyeTask: string;
+  /** 呼吸节律（吸气/屏息/呼气/胸肩起伏） */
+  breath: string;
+  /** 由表演节拍推导出的景别与运镜依据 */
+  derivedFramingRationale?: string;
+  /** P1 溯源：关联角色表演基线出处 */
+  baselineSourceRef?: string;
+}
 
 export type AxisSide = 'A侧（标准轴线内）' | 'B侧（跨轴反转）' | '中性轴线';
 export type EyelineDirection = '向画面右侧' | '向画面左侧' | '直视镜头' | '向下凝视' | '向上仰望';
@@ -570,15 +771,20 @@ export interface Shot {
   narrativeGroupId: string;
   narrativeGroupType?: NarrativeGroupType;
   narrativePurpose: string;
+  /** P2: Structured performance beat defined BEFORE camera scale & movement */
+  performanceBeat?: PerformanceBeat;
+  performance: string;
+  action: string;
+  emotion: string;
   shotScale: ShotScale;
+  /** D4: Discrete FOV tier (84 / 63 / 47 / 29 / 18 / 12) */
+  fovDeg?: DiscreteFovDeg;
+  lensDistanceNote?: string;
   cameraPosition: string;
   cameraAngle: string;
   cameraMovement: CameraMovement;
   composition: string;
   subjectPlacement: string;
-  action: string;
-  performance: string;
-  emotion: string;
   spatialRelation: string;
   axisSide: AxisSide;
   eyelineDirection: EyelineDirection;
@@ -592,6 +798,8 @@ export interface Shot {
   continuityNotes: string;
   linkedAssetIds: string[];
   assetStates?: Record<string, string>;
+  /** S2: References to StateLedgerEntry.id consumed/updated by this shot */
+  stateLedgerRefs?: string[];
   status: ShotStatus;
   blocking: BlockingDiagramData;
   promptVersions: PromptVersion[];
@@ -620,6 +828,12 @@ export interface Episode {
   stageRevisions: Partial<Record<PipelineStageId, number>>;
   settled: boolean;
   settledAt?: string;
+  /** S2 & S4: Structured State Ledger covering props, wearables, lighting, and location bindings */
+  stateLedger?: StateLedgerEntry[];
+  /** S3: Locked duration, per-scene allocations, and twist anchor from structural layer */
+  structureLock?: EpisodeStructureLock;
+  /** S5: Recorded exposition dialogue lines deleted at breakdown stage */
+  expositionVetoes?: ExpositionVetoRecord[];
   typeExtensions: Record<string, string>;
 }
 
@@ -634,7 +848,14 @@ export interface QAFixPayload {
     | 'normalize_wardrobe'
     | 'fix_shot_contradiction'
     | 'recompile_prompt'
-    | 'declare_scene_variation';
+    | 'declare_scene_variation'
+    | 'clear_unregistered_asset_state'
+    | 'inherit_scene_spatial_baseline'
+    | 'lock_episode_structure'
+    | 'register_design_whitespace'
+    | 'strip_exposition_dialogue'
+    | 'sync_shot_state_ledger_refs'
+    | 'sync_shot_global_locks';
   targetId: string;
   episodeId?: string;
   patchSummary: string;
@@ -744,11 +965,41 @@ export interface ActivityLogEntry {
   summary: string;
 }
 
+export interface StoryImagerySystem {
+  systemName: string;
+  coreMotifs: string[];
+  conflictFreeNote: string;
+}
+
+export interface StoryWhiteSpaceItem {
+  id: string;
+  item: string;
+  deliberateReason: string;
+}
+
+export interface StoryAdaptationEntry {
+  id: string;
+  changeType: 'add' | 'delete' | 'merge' | 'imagery' | 'rewrite';
+  target: string;
+  detail: string;
+  themeRationale: string;
+}
+
 export interface StoryData {
   logline: string;
   synopsis: string;
   themeStatement: string;
   beats: { id: string; act: string; title: string; summary: string }[];
+  /** W1: Finalized literary script produced by the Writers' Room stage */
+  literaryScript?: string;
+  /** W3①: One-sentence theme clarity */
+  themeOneLiner?: string;
+  /** W3②: Coherent single imagery system */
+  imagerySystem?: StoryImagerySystem;
+  /** W3④: Deliberate omissions ("could explain, chose not to") */
+  whiteSpaceList?: StoryWhiteSpaceItem[];
+  /** W2: Theme-justified additions/deletions/rewrites relative to the user seed */
+  adaptationLog?: StoryAdaptationEntry[];
 }
 
 export interface StageReviewFinding {
@@ -891,12 +1142,25 @@ export interface AIPrepAssetDraft {
   referenceAuthority: string;
   tags: string[];
   attributes: { key: string; value: string }[];
+  granularityBasis?: 'independent_state' | 'independent_binding';
+  subParts?: { name: string; role: string; visualSpec: string }[];
+  stateVariants?: { stateName: string; visualFacts: string; triggerCondition?: string }[];
 }
 
 export interface AIPrepProposal {
   summary: string;
   model: string;
   createdAt: string;
+  literaryScriptDraft?: string;
+  themeOneLiner?: string;
+  imagerySystemDraft?: StoryImagerySystem;
+  whiteSpaceDraft?: { item: string; deliberateReason: string }[];
+  adaptationLogDraft?: {
+    changeType: 'add' | 'delete' | 'merge' | 'imagery' | 'rewrite';
+    target: string;
+    detail: string;
+    themeRationale: string;
+  }[];
   routingRecommendation?: {
     genrePrimary: string;
     emotionPrimary: string;
@@ -915,6 +1179,7 @@ export interface AIPrepProposal {
     lightingRules: string;
     cameraRules: string;
     continuityRules: string;
+    globalLocks?: GlobalCraftLocks;
   };
   projectExtensionsDraft?: { key: string; value: string }[];
   characterProfiles: {
@@ -923,6 +1188,8 @@ export interface AIPrepProposal {
     motivation: string;
     visualAnchor: string;
     sourceQuote: string;
+    uselessDetail?: string;
+    performanceBaseline?: CharacterPerformanceBaseline;
     want?: string;
     need?: string;
     arc?: string;
@@ -943,6 +1210,8 @@ export interface AISceneDraft {
   spatialLayout: string;
   scriptSegment: string;
   referencedAssetIds: string[];
+  allocatedDurationSec?: number;
+  isTwistAnchorScene?: boolean;
 }
 
 export interface AISceneBreakdownProposal {
@@ -952,6 +1221,8 @@ export interface AISceneBreakdownProposal {
   createdAt: string;
   recommendedCastAssetIds: string[];
   episodeExtensionsDraft?: { key: string; value: string }[];
+  expositionVetoes?: ExpositionVetoRecord[];
+  structureLockDraft?: EpisodeStructureLock;
   scenes: AISceneDraft[];
 }
 
@@ -960,15 +1231,19 @@ export interface AIShotDraft {
   narrativeGroupId: string;
   narrativeGroupType?: NarrativeGroupType;
   narrativePurpose: string;
+  /** P2: Structured performance beat defined BEFORE framing & movement */
+  performanceBeat?: PerformanceBeat;
+  performance: string;
+  action: string;
+  emotion: string;
   shotScale: ShotScale;
+  fovDeg?: DiscreteFovDeg;
+  lensDistanceNote?: string;
   cameraPosition: string;
   cameraAngle: string;
   cameraMovement: CameraMovement;
   composition: string;
   subjectPlacement: string;
-  action: string;
-  performance: string;
-  emotion: string;
   spatialRelation: string;
   axisSide: AxisSide;
   eyelineDirection: EyelineDirection;
@@ -984,6 +1259,7 @@ export interface AIShotDraft {
   audioNotes?: string;
   linkedAssetIds: string[];
   assetStates?: Record<string, string>;
+  stateLedgerRefs?: string[];
   blocking?: BlockingDiagramData;
   /** Pure-English MiniMax H3 prompt emitted directly during storyboard generation */
   minimaxH3PromptEn?: string;
@@ -996,7 +1272,14 @@ export interface AIShotStoryboardProposal {
   summary: string;
   model: string;
   createdAt: string;
+  groundingMode?: 'multimodal' | 'fact_sheet_only' | 'fact_sheet_fallback';
   shots: AIShotDraft[];
+}
+
+export interface LlmImageAttachment {
+  label?: string;
+  mimeType: string;
+  base64: string;
 }
 
 export type AIProviderType = 'gemini' | 'openai' | 'anthropic';

@@ -43,6 +43,7 @@ import {
 } from '../lib/simpleModeHelpers';
 import { ResilientImage } from './ResilientImage';
 import { CanvasCandidateStrip } from './CanvasCandidateStrip';
+import { applyAssetImageReplacement } from '../machine/assetVisionEngine';
 import type { CanvasCandidate } from '../lib/yoyoCanvasClient';
 
 export interface SimpleOneClickInput {
@@ -284,11 +285,8 @@ export function SimpleStudioView({
             assets: prev.assets.map((a) =>
               a.id === asset.id
                 ? {
-                    ...a,
-                    referenceImageUrl: imported.assetUrl,
-                    referenceStorageKey: imported.storageKey,
+                    ...applyAssetImageReplacement(a, imported.assetUrl, imported.storageKey),
                     referenceAuthority: a.referenceAuthority || `${a.code} 上传参考图（${file.name}）`,
-                    updatedAt: new Date().toISOString(),
                   }
                 : a
             ),
@@ -308,10 +306,8 @@ export function SimpleStudioView({
             assets: prev.assets.map((a) =>
               a.id === asset.id
                 ? {
-                    ...a,
-                    referenceImageUrl: dataUrl,
+                    ...applyAssetImageReplacement(a, dataUrl),
                     referenceAuthority: a.referenceAuthority || `${a.code} 上传参考图（${file.name}）`,
-                    updatedAt: new Date().toISOString(),
                   }
                 : a
             ),

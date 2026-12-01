@@ -20,6 +20,7 @@ import type {
   ShotTake,
   SkillCartridge,
   SkillProposal,
+  StoryData,
   UnfreezeRecord,
   VisualConstitution,
   WorkspaceView,
@@ -33,6 +34,7 @@ import {
 import { buildToneProposalsFromRouting, synthesizeRoutingSheet } from './machine/routingEngine';
 import {
   evaluateGreenlightGate,
+  evaluateWritersRoomGate,
   insertOrSwapProjectCartridge,
   unfreezeLockedItem,
 } from './machine/greenlightGate';
@@ -51,9 +53,11 @@ import {
   type ExpertMethodOverride,
 } from './machine/skillRuntime';
 import {
+  compileMinimaxH3Prompt,
   compileShotPrompt,
   createMockGenerationJob,
   deriveNegativeConstraints,
+  extractKelvinTokens,
   getProviderAdapter,
   isPromptStale,
 } from './machine/compileEngine';
@@ -70,7 +74,9 @@ import {
   parseAndMigrateProjectJSON,
 } from './machine/exportEngine';
 import {
+  applyWritersRoomPrepToProject,
   DEFAULT_AI_MODEL_CONFIG,
+  inspectAssetImageWithAI,
   materializeAssetsFromPrepDraft,
   requestAIContinuityQA,
   requestAIPrepProposal,
@@ -80,6 +86,16 @@ import {
   executeSkillWithAI,
   translateShotsToMinimaxH3En,
 } from './machine/aiGeneratorClient';
+import {
+  applyAssetImageReplacement,
+  lockAssetWithGate,
+} from './machine/assetVisionEngine';
+import {
+  finalizeEpisodeStructureAndLedger,
+  markStateLineAsDesignWhiteSpace,
+  resolveDefaultShotLedgerRefs,
+  syncEpisodeStateLedger,
+} from './machine/structureEngine';
 import {
   DEFAULT_LLM_STORE,
   getLlmStore,
@@ -526,9 +542,12 @@ export default function App() {
                     assets: proj.assets.map((a) =>
                       a.id === job.targetId
                         ? {
-                            ...a,
-                            referenceImageUrl: resolvedUrl,
-                            referenceStorageKey: job.outputStorageKey ?? undefined,
+                            ...applyAssetImageReplacement(
+                              a,
+                              resolvedUrl,
+                              job.outputStorageKey ?? undefined,
+                              nowIso
+                            ),
                             attachments: [
                               {
                                 id: `att-${job.jobId}`,
@@ -540,7 +559,6 @@ export default function App() {
                               },
                               ...a.attachments,
                             ],
-                            updatedAt: nowIso,
                           }
                         : a
                     ),
@@ -751,6 +769,12 @@ export default function App() {
         lightingRules: cartridge ? routingSheet.lightingDirection : '',
         cameraRules: cartridge ? routingSheet.cameraDirection : '',
         continuityRules: '严格保持已定版主体外观、道具与轴线连贯',
+        globalLocks: {
+          musicPolicy: 'none_na',
+          musicDefaultCue: 'N/A',
+          lightingBaseline: cartridge ? routingSheet.lightingDirection : '物理实景光源与主光方向锁定',
+          colorTempQuota: extractKelvinTokens('3200K / 5600K'),
+        },
         locked: false,
         keyDecisions: [],
       },
@@ -879,8 +903,21 @@ export default function App() {
   };
 
   const handleLockVisualConstitution = () => {
+    const now = new Date().toISOString();
+    const candidate: Project = {
+      ...activeProject,
+      visualConstitution: {
+        ...activeProject.visualConstitution,
+        locked: true,
+        confirmedAt: now,
+      },
+    };
+    const writersGate = evaluateWritersRoomGate(candidate);
+    if (!writersGate.passed) {
+      showToast(`编剧定版门未通过，已退回：${writersGate.blockers[0]}`);
+      return;
+    }
     mutateActiveProject((p) => {
-      const now = new Date().toISOString();
       const lockedProj: Project = {
         ...p,
         visualConstitution: {
@@ -892,12 +929,12 @@ export default function App() {
       return writeCheckpoint(lockedProj, {
         stageId: 'visual_constitution',
         status: 'completed',
-        completedUnits: ['colorScript', 'lightingRatio', 'colorTempSpec', 'focalLengthSpec'],
+        completedUnits: ['literaryScript', 'themeOneLiner', 'imagerySystem', 'whiteSpaceList', 'colorScript', 'lightingRatio'],
         humanApproved: true,
-        notes: '视觉宪法经人工定稿锁定',
+        notes: '编剧定版三件套与视觉宪法经人工定稿锁定',
       });
     }, true);
-    showToast('视觉宪法已定稿锁定（进入只读状态）。');
+    showToast('编剧定版与视觉宪法已定稿锁定（进入只读状态）。');
   };
 
   const handleApproveGreenlightGate = () => {
@@ -944,27 +981,73 @@ export default function App() {
   };
 
   // ---------- Assets ----------
+  const [inspectingAssetIds, setInspectingAssetIds] = useState<Set<string>>(new Set());
+
   const handleLockAsset = (assetId: string) => {
-    mutateActiveProject(
-      (p) => ({
+    let lockError = '';
+    mutateActiveProject((p) => {
+      const res = lockAssetWithGate(p, assetId);
+      if (!res.ok) {
+        lockError = res.error || '未通过图定版门校验，禁止定版';
+        return p;
+      }
+      return res.updatedProject;
+    }, true);
+    if (lockError) {
+      showToast(lockError);
+    } else {
+      showToast('资产已通过图定版门校验并锁定（定版图与视觉事实表已设为唯一事实源）。');
+    }
+  };
+
+  const handleInspectAssetImage = async (asset: Asset) => {
+    setInspectingAssetIds((prev) => new Set([...prev, asset.id]));
+    try {
+      const result = await inspectAssetImageWithAI({
+        project: activeProject,
+        asset,
+        aiConfig: aiModelConfig,
+      });
+      const now = new Date().toISOString();
+      mutateActiveProject((p) => ({
         ...p,
-        updatedAt: new Date().toISOString(),
-        assets: p.assets.map((a) =>
-          a.id === assetId
-            ? {
-                ...a,
-                status: '已定版',
-                humanConfirmed: true,
-                staleReason: undefined,
-                version: a.staleReason ? a.version + 1 : a.version,
-                updatedAt: new Date().toISOString(),
-              }
-            : a
-        ),
-      }),
-      true
-    );
-    showToast('资产已由人工定版锁定。');
+        updatedAt: now,
+        assets: p.assets.map((a) => {
+          if (a.id !== asset.id) return a;
+          const existingNames = new Set(
+            (a.stateVariants ?? []).map((sv) => sv.stateName.trim().toLowerCase())
+          );
+          const mergedVariants = [
+            ...(a.stateVariants ?? []),
+            ...result.suggestedStateVariants.filter(
+              (sv) => !existingNames.has(sv.stateName.trim().toLowerCase())
+            ),
+          ];
+          return {
+            ...a,
+            status: result.imageAudit.status === 'passed' ? a.status : '审核中',
+            humanConfirmed: result.imageAudit.status === 'passed' ? a.humanConfirmed : false,
+            imageAudit: result.imageAudit,
+            visualFacts: result.visualFacts,
+            ...(mergedVariants.length > 0 ? { stateVariants: mergedVariants } : {}),
+            updatedAt: now,
+          };
+        }),
+      }), true);
+      showToast(
+        result.imageAudit.status === 'passed'
+          ? `${asset.code} 图实对账通过，已写入 A2 视觉事实表。`
+          : `${asset.code} 图定版门拦截：${result.imageAudit.discrepancies[0] || result.imageAudit.summary}`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '资产看图对账失败');
+    } finally {
+      setInspectingAssetIds((prev) => {
+        const next = new Set(prev);
+        next.delete(asset.id);
+        return next;
+      });
+    }
   };
 
   // ---------- Memory & Continuity Sheet ----------
@@ -1085,8 +1168,13 @@ export default function App() {
       const targetEp = p.episodes.find((e) => e.id === episodeId);
       if (!targetEp) return p;
       const compiled = compileShotPrompt(p, targetEp, shot, activeCartridge);
+      const defaultLedgerRefs =
+        !shot.stateLedgerRefs?.length && targetEp.stateLedger?.length
+          ? resolveDefaultShotLedgerRefs(targetEp, shot.sceneId, shot.linkedAssetIds)
+          : shot.stateLedgerRefs;
       const hydratedShot: Shot = {
         ...shot,
+        ...(defaultLedgerRefs?.length ? { stateLedgerRefs: defaultLedgerRefs } : {}),
         activePromptVersion: 1,
         promptVersions: [
           {
@@ -1135,6 +1223,19 @@ export default function App() {
             shots: ep.shots.map((sh) => {
               if (sh.id !== shotId) return sh;
               const compiled = compileShotPrompt(p, ep, sh, activeCartridge);
+              const prevPv =
+                sh.promptVersions.find((v) => v.version === sh.activePromptVersion) ??
+                sh.promptVersions[sh.promptVersions.length - 1];
+              const existingH3 = prevPv?.providerPromptsEn?.minimax_h3?.prompt;
+              const nextH3 = existingH3
+                ? compileMinimaxH3Prompt({
+                    project: p,
+                    episode: ep,
+                    shot: sh,
+                    cartridge: activeCartridge,
+                    rawLlmH3Prompt: existingH3,
+                  })
+                : undefined;
               const nextVer = sh.promptVersions.reduce((m, v) => Math.max(m, v.version), 0) + 1;
               return {
                 ...sh,
@@ -1153,6 +1254,17 @@ export default function App() {
                     masterPrompt: compiled.masterPrompt,
                     negativeConstraints: compiled.negativeConstraints,
                     continuityConstraints: compiled.continuityConstraints,
+                    ...(nextH3
+                      ? {
+                          providerPromptsEn: {
+                            ...(prevPv?.providerPromptsEn ?? {}),
+                            minimax_h3: {
+                              prompt: nextH3,
+                              sourceHash: compiled.sourceHash,
+                            },
+                          },
+                        }
+                      : {}),
                   },
                 ],
               };
@@ -1178,6 +1290,19 @@ export default function App() {
               if (!isPromptStale(p, ep, sh, activeCartridge).stale) return sh;
               compiledCount += 1;
               const compiled = compileShotPrompt(p, ep, sh, activeCartridge);
+              const prevPv =
+                sh.promptVersions.find((v) => v.version === sh.activePromptVersion) ??
+                sh.promptVersions[sh.promptVersions.length - 1];
+              const existingH3 = prevPv?.providerPromptsEn?.minimax_h3?.prompt;
+              const nextH3 = existingH3
+                ? compileMinimaxH3Prompt({
+                    project: p,
+                    episode: ep,
+                    shot: sh,
+                    cartridge: activeCartridge,
+                    rawLlmH3Prompt: existingH3,
+                  })
+                : undefined;
               const nextVer = sh.promptVersions.reduce((m, v) => Math.max(m, v.version), 0) + 1;
               return {
                 ...sh,
@@ -1196,6 +1321,17 @@ export default function App() {
                     masterPrompt: compiled.masterPrompt,
                     negativeConstraints: compiled.negativeConstraints,
                     continuityConstraints: compiled.continuityConstraints,
+                    ...(nextH3
+                      ? {
+                          providerPromptsEn: {
+                            ...(prevPv?.providerPromptsEn ?? {}),
+                            minimax_h3: {
+                              prompt: nextH3,
+                              sourceHash: compiled.sourceHash,
+                            },
+                          },
+                        }
+                      : {}),
                   },
                 ],
               };
@@ -1433,77 +1569,18 @@ export default function App() {
         appliedParts.push('四维路由推荐');
       }
 
-      if (options.applyConstitution && !p.visualConstitution.locked) {
-        const draft = proposal.visualConstitutionDraft;
-        if (draft) {
-          next = {
-            ...next,
-            visualConstitution: {
-              ...next.visualConstitution,
-              coreTheme: draft.coreTheme || next.visualConstitution.coreTheme,
-              toneAndPacing: draft.toneAndPacing || next.visualConstitution.toneAndPacing,
-              visualGrammar: draft.visualGrammar || next.visualConstitution.visualGrammar,
-              colorScript: draft.colorScript || next.visualConstitution.colorScript,
-              lightingRatio: draft.lightingRatio || next.visualConstitution.lightingRatio,
-              colorTempSpec: draft.colorTempSpec || next.visualConstitution.colorTempSpec,
-              focalLengthSpec: draft.focalLengthSpec || next.visualConstitution.focalLengthSpec,
-              lightingRules: draft.lightingRules || next.visualConstitution.lightingRules,
-              cameraRules: draft.cameraRules || next.visualConstitution.cameraRules,
-              continuityRules: draft.continuityRules || next.visualConstitution.continuityRules,
-            },
-          };
-        }
-        const projExtDrafts = proposal.projectExtensionsDraft ?? [];
-        if (projExtDrafts.length > 0) {
-          const nextExt = { ...next.typeExtensions };
-          for (const kv of projExtDrafts) {
-            nextExt[kv.key] = kv.value;
-          }
-          next = { ...next, typeExtensions: nextExt };
-        }
-        appliedParts.push('视觉宪法与项目字段');
-      }
-
-      if (options.applyProfiles && proposal.characterProfiles.length > 0) {
-        const existingMap = new Map(
-          next.characterProfiles.map((prof) => [prof.name.trim().toLowerCase(), prof])
-        );
-        const mergedProfiles: CharacterProfile[] = [...next.characterProfiles];
-        proposal.characterProfiles.forEach((draft, idx) => {
-          const key = draft.name.trim().toLowerCase();
-          const prev = existingMap.get(key);
-          if (prev) {
-            const idxInArr = mergedProfiles.findIndex((item) => item.id === prev.id);
-            if (idxInArr >= 0) {
-              mergedProfiles[idxInArr] = {
-                ...prev,
-                roleSummary: draft.roleInStory || prev.roleSummary,
-                motivationFromScript: draft.motivation || prev.motivationFromScript,
-                visualAnchorFromScript: draft.visualAnchor || prev.visualAnchorFromScript,
-                sourceQuote: draft.sourceQuote || prev.sourceQuote,
-                ...(draft.want ? { want: draft.want } : {}),
-                ...(draft.need ? { need: draft.need } : {}),
-                ...(draft.arc ? { arc: draft.arc } : {}),
-                ...(draft.contradiction ? { contradiction: draft.contradiction } : {}),
-              };
-            }
-          } else {
-            mergedProfiles.push({
-              id: `prof-${Date.now().toString(36)}-${idx}`,
-              name: draft.name,
-              roleSummary: draft.roleInStory,
-              motivationFromScript: draft.motivation,
-              visualAnchorFromScript: draft.visualAnchor,
-              sourceQuote: draft.sourceQuote,
-              ...(draft.want ? { want: draft.want } : {}),
-              ...(draft.need ? { need: draft.need } : {}),
-              ...(draft.arc ? { arc: draft.arc } : {}),
-              ...(draft.contradiction ? { contradiction: draft.contradiction } : {}),
-            });
-          }
+      if (options.applyConstitution || options.applyProfiles) {
+        next = applyWritersRoomPrepToProject(next, proposal, {
+          applyConstitution: options.applyConstitution,
+          applyProfiles: options.applyProfiles,
+          now,
         });
-        next = { ...next, characterProfiles: mergedProfiles };
-        appliedParts.push(`${proposal.characterProfiles.length} 个人物档案`);
+        if (options.applyConstitution) {
+          appliedParts.push('编剧定版稿与视觉宪法');
+        }
+        if (options.applyProfiles && proposal.characterProfiles.length > 0) {
+          appliedParts.push(`${proposal.characterProfiles.length} 个人物小传`);
+        }
       }
 
       if (options.applyAssets && proposal.assetsDraft.length > 0) {
@@ -1511,7 +1588,8 @@ export default function App() {
           next,
           proposal.assetsDraft,
           now,
-          proposal.characterProfiles
+          proposal.characterProfiles,
+          activeCartridge
         );
         next = { ...next, assets: [...next.assets, ...addedAssets] };
         appliedParts.push(`${addedAssets.length} 项草案资产`);
@@ -1615,13 +1693,22 @@ export default function App() {
               ? Array.from(new Set([...ep.castAssetIds, ...proposal.recommendedCastAssetIds]))
               : ep.castAssetIds;
 
-          return {
+          const updatedEp: Episode = {
             ...ep,
             scenes: mode === 'append' ? [...ep.scenes, ...builtScenes] : builtScenes,
             castAssetIds: nextCast,
             castConfirmed: applyCast ? false : ep.castConfirmed,
             typeExtensions: nextExt,
+            ...(proposal.expositionVetoes?.length
+              ? {
+                  expositionVetoes: [
+                    ...(ep.expositionVetoes ?? []),
+                    ...proposal.expositionVetoes,
+                  ],
+                }
+              : {}),
           };
+          return finalizeEpisodeStructureAndLedger(p, updatedEp, activeCartridge, now);
         }),
         activityLog: [
           {
@@ -1702,15 +1789,18 @@ export default function App() {
           narrativeGroupId: draft.narrativeGroupId,
           ...(draft.narrativeGroupType ? { narrativeGroupType: draft.narrativeGroupType } : {}),
           narrativePurpose: draft.narrativePurpose,
+          ...(draft.performanceBeat ? { performanceBeat: draft.performanceBeat } : {}),
+          performance: draft.performance,
+          action: draft.action,
+          emotion: draft.emotion,
           shotScale: draft.shotScale,
+          ...(draft.fovDeg ? { fovDeg: draft.fovDeg } : {}),
+          ...(draft.lensDistanceNote ? { lensDistanceNote: draft.lensDistanceNote } : {}),
           cameraPosition: draft.cameraPosition,
           cameraAngle: draft.cameraAngle,
           cameraMovement: draft.cameraMovement,
           composition: draft.composition,
           subjectPlacement: draft.subjectPlacement,
-          action: draft.action,
-          performance: draft.performance,
-          emotion: draft.emotion,
           spatialRelation: draft.spatialRelation,
           axisSide: draft.axisSide,
           eyelineDirection: draft.eyelineDirection,
@@ -1726,6 +1816,7 @@ export default function App() {
           audioNotes: draft.audioNotes,
           linkedAssetIds: draft.linkedAssetIds,
           ...(draft.assetStates ? { assetStates: draft.assetStates } : {}),
+          ...(draft.stateLedgerRefs ? { stateLedgerRefs: draft.stateLedgerRefs } : {}),
           status: '规划中',
           blocking: draft.blocking ?? {
             cameraX: 50,
@@ -1738,6 +1829,16 @@ export default function App() {
           activePromptVersion: 1,
         };
         const compiled = compileShotPrompt(p, targetEp, baseShot, activeCartridge);
+        const compiledH3Prompt = draft.minimaxH3PromptEn
+          ? compileMinimaxH3Prompt({
+              project: p,
+              episode: targetEp,
+              shot: baseShot,
+              cartridge: activeCartridge,
+              rawLlmH3Prompt: draft.minimaxH3PromptEn,
+              shotOrderOverride: order,
+            })
+          : undefined;
         return {
           ...baseShot,
           promptVersions: [
@@ -1752,11 +1853,11 @@ export default function App() {
               masterPrompt: compiled.masterPrompt,
               negativeConstraints: compiled.negativeConstraints,
               continuityConstraints: compiled.continuityConstraints,
-              ...(draft.minimaxH3PromptEn
+              ...(compiledH3Prompt
                 ? {
                     providerPromptsEn: {
                       minimax_h3: {
-                        prompt: draft.minimaxH3PromptEn,
+                        prompt: compiledH3Prompt,
                         sourceHash: compiled.sourceHash,
                       },
                     },
@@ -2331,46 +2432,16 @@ export default function App() {
         workingProj,
         prepProposal.assetsDraft,
         now,
-        prepProposal.characterProfiles
+        prepProposal.characterProfiles,
+        workingCartridge
       );
-
-      const mergedProfiles: CharacterProfile[] = [...workingProj.characterProfiles];
-      const existingProf = new Set(mergedProfiles.map((pr) => pr.name.trim().toLowerCase()));
-      prepProposal.characterProfiles.forEach((draft, idx) => {
-        if (existingProf.has(draft.name.trim().toLowerCase())) return;
-        existingProf.add(draft.name.trim().toLowerCase());
-        mergedProfiles.push({
-          id: `prof-${Date.now().toString(36)}-${idx}`,
-          name: draft.name,
-          roleSummary: draft.roleInStory,
-          motivationFromScript: draft.motivation,
-          visualAnchorFromScript: draft.visualAnchor,
-          sourceQuote: draft.sourceQuote,
-          ...(draft.want ? { want: draft.want } : {}),
-          ...(draft.need ? { need: draft.need } : {}),
-          ...(draft.arc ? { arc: draft.arc } : {}),
-          ...(draft.contradiction ? { contradiction: draft.contradiction } : {}),
-        });
+      workingProj = applyWritersRoomPrepToProject(workingProj, prepProposal, {
+        applyConstitution: true,
+        applyProfiles: true,
+        now,
       });
-
-      const vcDraft = prepProposal.visualConstitutionDraft;
       workingProj = {
         ...workingProj,
-        visualConstitution:
-          vcDraft && !workingProj.visualConstitution.locked
-            ? {
-                ...workingProj.visualConstitution,
-                coreTheme: vcDraft.coreTheme || workingProj.visualConstitution.coreTheme,
-                toneAndPacing: vcDraft.toneAndPacing || workingProj.visualConstitution.toneAndPacing,
-                visualGrammar: vcDraft.visualGrammar || workingProj.visualConstitution.visualGrammar,
-                colorScript: vcDraft.colorScript || workingProj.visualConstitution.colorScript,
-                lightingRules: vcDraft.lightingRules || workingProj.visualConstitution.lightingRules,
-                cameraRules: vcDraft.cameraRules || workingProj.visualConstitution.cameraRules,
-                continuityRules:
-                  vcDraft.continuityRules || workingProj.visualConstitution.continuityRules,
-              }
-            : workingProj.visualConstitution,
-        characterProfiles: mergedProfiles,
         assets: [...workingProj.assets, ...addedAssets],
         updatedAt: now,
       };
@@ -2401,17 +2472,20 @@ export default function App() {
         }));
         workingProj = {
           ...workingProj,
-          episodes: workingProj.episodes.map((ep) =>
-            ep.id === workingEp.id
-              ? {
-                  ...ep,
-                  scenes: builtScenes,
-                  castAssetIds: Array.from(
-                    new Set([...ep.castAssetIds, ...sceneProposal.recommendedCastAssetIds])
-                  ),
-                }
-              : ep
-          ),
+          episodes: workingProj.episodes.map((ep) => {
+            if (ep.id !== workingEp.id) return ep;
+            const epWithScenes: Episode = {
+              ...ep,
+              scenes: builtScenes,
+              castAssetIds: Array.from(
+                new Set([...ep.castAssetIds, ...sceneProposal.recommendedCastAssetIds])
+              ),
+              ...(sceneProposal.expositionVetoes?.length
+                ? { expositionVetoes: sceneProposal.expositionVetoes }
+                : {}),
+            };
+            return finalizeEpisodeStructureAndLedger(workingProj, epWithScenes, workingCartridge);
+          }),
           updatedAt: new Date().toISOString(),
         };
         workingProj.qaIssues = runGovernanceQA(workingProj, workingCartridge);
@@ -2516,6 +2590,10 @@ export default function App() {
       if (summary.failedScenes.length > 0) {
         showToast(
           `完成 ${summary.succeededScenes.length} 场（${totalShots} 镜），${summary.failedScenes.length} 场失败已保留断点，可直接续跑。`
+        );
+      } else if (summary.reconciliationRejected) {
+        showToast(
+          `已生成 ${totalShots} 镜，但 S3 结构对账打回：${summary.reconciliationDetail}`
         );
       } else {
         showToast(`已生成并编译 ${totalShots} 个分镜 Prompt。`);
@@ -2770,6 +2848,20 @@ export default function App() {
                   visualConstitution: { ...p.visualConstitution, ...patch },
                 }))
               }
+              onUpdateStory={(patch: Partial<StoryData>) =>
+                mutateActiveProject((p) => ({
+                  ...p,
+                  story: { ...p.story, ...patch },
+                }))
+              }
+              onUpdateCharacterProfile={(profileId: string, patch: Partial<CharacterProfile>) =>
+                mutateActiveProject((p) => ({
+                  ...p,
+                  characterProfiles: p.characterProfiles.map((cp) =>
+                    cp.id === profileId ? { ...cp, ...patch } : cp
+                  ),
+                }))
+              }
               onLockVisualConstitution={handleLockVisualConstitution}
               onToggleKeyDecision={(decisionId) =>
                 mutateActiveProject(
@@ -2832,6 +2924,7 @@ export default function App() {
           {studioMode === 'pro' && activeView === 'assets' && (
             <AssetCenter
               project={activeProject}
+              cartridge={activeCartridge}
               onCreateAsset={(asset: Asset) =>
                 mutateActiveProject((p) => ({ ...p, assets: [...p.assets, asset] }), true)
               }
@@ -2839,17 +2932,25 @@ export default function App() {
                 mutateActiveProject(
                   (p) => ({
                     ...p,
-                    assets: p.assets.map((a) =>
-                      a.id === assetId
-                        ? { ...a, ...patch, updatedAt: new Date().toISOString() }
-                        : a
-                    ),
+                    assets: p.assets.map((a) => {
+                      if (a.id !== assetId) return a;
+                      const merged = patch.referenceImageUrl !== undefined
+                        ? applyAssetImageReplacement(
+                            { ...a, ...patch },
+                            patch.referenceImageUrl,
+                            patch.referenceStorageKey
+                          )
+                        : { ...a, ...patch, updatedAt: new Date().toISOString() };
+                      return merged;
+                    }),
                   }),
                   true
                 )
               }
               onLockAsset={handleLockAsset}
               onUnfreezeAsset={handleUnfreezeItem}
+              onInspectAssetImage={(asset) => void handleInspectAssetImage(asset)}
+              inspectingAssetIds={inspectingAssetIds}
               onGenerateAssetImage={
                 storageAdapter.isDesktop()
                   ? (asset) => void handleSimpleGenerateAssetInCanvas(asset)
@@ -2913,9 +3014,11 @@ export default function App() {
                 mutateActiveProject(
                   (p) => ({
                     ...p,
-                    episodes: p.episodes.map((e) =>
-                      e.id === epId ? { ...e, scenes: [...e.scenes, scene] } : e
-                    ),
+                    episodes: p.episodes.map((e) => {
+                      if (e.id !== epId) return e;
+                      const nextEp = { ...e, scenes: [...e.scenes, scene] };
+                      return { ...nextEp, stateLedger: syncEpisodeStateLedger(p, nextEp) };
+                    }),
                   }),
                   true
                 )
@@ -2924,16 +3027,16 @@ export default function App() {
                 mutateActiveProject(
                   (p) => ({
                     ...p,
-                    episodes: p.episodes.map((e) =>
-                      e.id === epId
-                        ? {
-                            ...e,
-                            scenes: e.scenes.map((sc) =>
-                              sc.id === sceneId ? { ...sc, ...patch } : sc
-                            ),
-                          }
-                        : e
-                    ),
+                    episodes: p.episodes.map((e) => {
+                      if (e.id !== epId) return e;
+                      const nextEp = {
+                        ...e,
+                        scenes: e.scenes.map((sc) =>
+                          sc.id === sceneId ? { ...sc, ...patch } : sc
+                        ),
+                      };
+                      return { ...nextEp, stateLedger: syncEpisodeStateLedger(p, nextEp) };
+                    }),
                   }),
                   true
                 )
@@ -2942,19 +3045,92 @@ export default function App() {
                 mutateActiveProject(
                   (p) => ({
                     ...p,
+                    episodes: p.episodes.map((e) => {
+                      if (e.id !== epId) return e;
+                      const nextEp = {
+                        ...e,
+                        scenes: e.scenes.filter((sc) => sc.id !== sceneId),
+                        shots: e.shots.filter((sh) => sh.sceneId !== sceneId),
+                      };
+                      return { ...nextEp, stateLedger: syncEpisodeStateLedger(p, nextEp) };
+                    }),
+                  }),
+                  true
+                )
+              }
+              onLockStructurePlan={(epId) => {
+                mutateActiveProject(
+                  (p) => ({
+                    ...p,
+                    episodes: p.episodes.map((e) =>
+                      e.id === epId
+                        ? finalizeEpisodeStructureAndLedger(p, e, activeCartridge)
+                        : e
+                    ),
+                  }),
+                  true
+                );
+                showToast(`已按卡带预算算定并锁定 ${epId} 的总时长、场配比、反转落点与状态线台账（S2/S3）。`);
+              }}
+              onSyncStateLedger={(epId) => {
+                mutateActiveProject(
+                  (p) => ({
+                    ...p,
+                    episodes: p.episodes.map((e) =>
+                      e.id === epId ? { ...e, stateLedger: syncEpisodeStateLedger(p, e) } : e
+                    ),
+                  }),
+                  true
+                );
+                showToast(`已刷新 ${epId} 状态线台账（S2）。`);
+              }}
+              onMarkStateWhiteSpace={(epId, entryId, reason) => {
+                mutateActiveProject(
+                  (p) => ({
+                    ...p,
                     episodes: p.episodes.map((e) =>
                       e.id === epId
                         ? {
                             ...e,
-                            scenes: e.scenes.filter((sc) => sc.id !== sceneId),
-                            shots: e.shots.filter((sh) => sh.sceneId !== sceneId),
+                            stateLedger: markStateLineAsDesignWhiteSpace(
+                              e.stateLedger ?? [],
+                              entryId,
+                              reason
+                            ),
                           }
                         : e
                     ),
                   }),
                   true
-                )
-              }
+                );
+                showToast('已将该未闭环状态线显式登记为 S4「设计留白」，QA 将不再误判。');
+              }}
+              onResolveStateLine={(epId, entryId, resolvedInSceneId) => {
+                mutateActiveProject(
+                  (p) => ({
+                    ...p,
+                    episodes: p.episodes.map((e) =>
+                      e.id === epId
+                        ? {
+                            ...e,
+                            stateLedger: (e.stateLedger ?? []).map((entry) =>
+                              entry.id === entryId
+                                ? {
+                                    ...entry,
+                                    resolvedInSceneId,
+                                    designWhiteSpace: false,
+                                    designWhiteSpaceReason: undefined,
+                                  }
+                                : entry
+                            ),
+                          }
+                        : e
+                    ),
+                  }),
+                  true
+                );
+                showToast(`已将台账条目 ${entryId} 标记为在 ${resolvedInSceneId} 闭环。`);
+              }}
               onRunAIScenes={handleRunAIScenes}
               isAIScenesRunning={isAIScenesRunning}
               aiScenesError={aiScenesError}

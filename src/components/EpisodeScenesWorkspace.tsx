@@ -19,6 +19,15 @@ import type {
 } from '../types/studio';
 import { evaluateGreenlightGate } from '../machine/greenlightGate';
 import { assembleContinuitySheet } from '../machine/memoryEngine';
+import {
+  formatLocationSpatialBaseline,
+  validateSceneSpatialInheritance,
+} from '../machine/assetVisionEngine';
+import {
+  reconcileEpisodeStructureDuration,
+  resolveEpisodeLiterarySource,
+  verifyLiteraryScriptFidelity,
+} from '../machine/structureEngine';
 
 interface EpisodeScenesWorkspaceProps {
   project: Project;
@@ -42,6 +51,10 @@ interface EpisodeScenesWorkspaceProps {
     applyCast: boolean,
     applyExtensions: boolean
   ) => void;
+  onLockStructurePlan?: (episodeId: string) => void;
+  onSyncStateLedger?: (episodeId: string) => void;
+  onMarkStateWhiteSpace?: (episodeId: string, entryId: string, reason: string) => void;
+  onResolveStateLine?: (episodeId: string, entryId: string, resolvedInSceneId: string) => void;
   onNavigate: (view: WorkspaceView) => void;
 }
 
@@ -61,6 +74,10 @@ export function EpisodeScenesWorkspace({
   isAIScenesRunning,
   aiScenesError,
   onApplyAIScenes,
+  onLockStructurePlan,
+  onSyncStateLedger,
+  onMarkStateWhiteSpace,
+  onResolveStateLine,
   onNavigate,
 }: EpisodeScenesWorkspaceProps) {
   const [newEpTitle, setNewEpTitle] = useState('');
@@ -70,6 +87,8 @@ export function EpisodeScenesWorkspace({
   const [applyMode, setApplyMode] = useState<'append' | 'replace'>('append');
   const [applyCast, setApplyCast] = useState(true);
   const [applyExtensions, setApplyExtensions] = useState(true);
+  const [whiteSpaceDraftId, setWhiteSpaceDraftId] = useState<string | null>(null);
+  const [whiteSpaceReasonInput, setWhiteSpaceReasonInput] = useState('');
 
   const handleRunAI = async () => {
     const result = await onRunAIScenes(episode.id, aiDirective);
@@ -83,6 +102,10 @@ export function EpisodeScenesWorkspace({
 
   const gate = evaluateGreenlightGate(project);
   const sheet = assembleContinuitySheet(project, episode.id);
+  const literarySource = resolveEpisodeLiterarySource(project, episode);
+  const s1Issues = verifyLiteraryScriptFidelity(project, episode);
+  const recon = reconcileEpisodeStructureDuration(project, episode, cartridge);
+  const ledgerEntries = episode.stateLedger ?? [];
   const epSchemaFields = (cartridge?.schema.fields ?? []).filter((f) => f.level === 'episode');
   const sceneSchemaFields = (cartridge?.schema.fields ?? []).filter((f) => f.level === 'scene');
 
@@ -245,33 +268,60 @@ export function EpisodeScenesWorkspace({
               </div>
             </div>
 
-            <div>
-              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
-                本集喂入剧情原文（机器严格从此拆场，不无中生有）
-              </label>
-              <textarea
-                rows={4}
-                value={episode.inputScript}
-                onChange={(e) => onUpdateEpisode(episode.id, { inputScript: e.target.value })}
-                placeholder={
-                  project.synopsis.trim()
-                    ? `未单独填写本集原文时，拆场默认使用项目梗概：${project.synopsis.slice(0, 80)}${project.synopsis.length > 80 ? '…' : ''}`
-                    : '请输入本集剧情原文...'
-                }
-                className="w-full p-2.5 text-[12px] border border-zinc-200 rounded-md leading-relaxed"
-              />
+            <div className="space-y-2.5">
+              <div className="border border-zinc-200 rounded-md p-3 bg-zinc-50/70 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-zinc-900">
+                    S1 拆场唯一忠实对象：编剧部文学剧本定版稿（story.literaryScript）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('prep')}
+                    className="text-[11px] text-[#C2410C] hover:underline shrink-0"
+                  >
+                    {literarySource ? '前往编剧部查看/修订' : '前往编剧部定版'}
+                  </button>
+                </div>
+                {literarySource ? (
+                  <pre className="text-[11px] text-zinc-700 whitespace-pre-wrap font-sans max-h-28 overflow-y-auto leading-relaxed">
+                    {literarySource}
+                  </pre>
+                ) : (
+                  <div className="text-[11px] text-amber-800">
+                    尚未产出编剧部文学剧本定版稿，请先在筹备期编剧部定版后执行拆场（S1 禁止从原始种子直接拆场）。
+                  </div>
+                )}
+                {s1Issues.length > 0 && (
+                  <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1">
+                    S1 原文外元素/结构告警：{s1Issues.map((i) => i.detail).join('；')}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                  本集补充备忘（仅供统筹参考，S1 拆场只对上方编剧定版稿负责）
+                </label>
+                <textarea
+                  rows={2}
+                  value={episode.inputScript}
+                  onChange={(e) => onUpdateEpisode(episode.id, { inputScript: e.target.value })}
+                  placeholder="可选：记录本集补充制作备注（不作为 S1 新增实体依据）"
+                  className="w-full p-2 text-[12px] border border-zinc-200 rounded-md leading-relaxed"
+                />
+              </div>
               {/* AI Scene Breakdown Action Bar */}
               <div className="mt-2 flex flex-col sm:flex-row gap-2">
                 <input
                   type="text"
                   value={aiDirective}
                   onChange={(e) => setAiDirective(e.target.value)}
-                  placeholder="可选拆场指令（例如：控制在 4 场内、突出雨夜与室内光影反差）"
+                  placeholder="可选拆场指令（例如：严格保持定版稿场次结构、删除解释性对白）"
                   className="flex-1 h-8 px-2.5 text-[12px] border border-zinc-200 rounded-md bg-zinc-50/50 focus:bg-white"
                 />
                 <button
                   type="button"
-                  disabled={isAIScenesRunning || (!episode.inputScript.trim() && !project.synopsis.trim())}
+                  disabled={isAIScenesRunning || !literarySource}
                   onClick={handleRunAI}
                   className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-[12px] font-medium bg-[#C2410C] text-white rounded-md hover:bg-[#9A3412] disabled:opacity-40 shrink-0"
                 >
@@ -336,6 +386,19 @@ export function EpisodeScenesWorkspace({
                       );
                     })}
                   </div>
+
+                  {(aiProposal.expositionVetoes ?? []).length > 0 && (
+                    <div className="bg-amber-50 border border-amber-200 rounded p-2.5 text-[11px] space-y-1">
+                      <div className="font-medium text-amber-900">
+                        S5 解说否决已自动删除复述对白（{(aiProposal.expositionVetoes ?? []).length} 句）
+                      </div>
+                      {(aiProposal.expositionVetoes ?? []).map((v, vIdx) => (
+                        <div key={vIdx} className="text-amber-800">
+                          <span className="font-mono">{v.sceneId}</span> 已删：「{v.removedLine}」— {v.reason}
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   {(aiProposal.episodeExtensionsDraft ?? []).length > 0 && (
                     <div className="bg-white border border-zinc-200 rounded p-2.5 text-[11px] space-y-1">
@@ -549,6 +612,14 @@ export function EpisodeScenesWorkspace({
                   <div className="text-[13px] font-medium text-zinc-900 mt-0.5 truncate">
                     {sc.title}
                   </div>
+                  {(sc.allocatedDurationSec || sc.isTwistAnchorScene) && (
+                    <div className="text-[10px] font-mono text-zinc-500 mt-0.5 flex items-center gap-2">
+                      {sc.allocatedDurationSec ? <span>S3配比 {sc.allocatedDurationSec}s</span> : null}
+                      {sc.isTwistAnchorScene ? (
+                        <span className="text-[#C2410C] font-semibold">★ 反转落点场</span>
+                      ) : null}
+                    </div>
+                  )}
                   {sc.declaredVariation && (
                     <div className="text-[11px] text-[#C2410C] mt-0.5 truncate">
                       已声明变奏：{sc.declaredVariation}
@@ -617,9 +688,19 @@ export function EpisodeScenesWorkspace({
                   </label>
                   <select
                     value={activeScene.locationAssetId}
-                    onChange={(e) =>
-                      onUpdateScene(episode.id, activeScene.id, { locationAssetId: e.target.value })
-                    }
+                    onChange={(e) => {
+                      const nextLocId = e.target.value;
+                      const nextLoc = locationAssets.find((l) => l.id === nextLocId);
+                      const baseline = nextLoc ? formatLocationSpatialBaseline(nextLoc) : '';
+                      const shouldInherit =
+                        baseline &&
+                        (!activeScene.spatialLayout.trim() ||
+                          activeScene.spatialLayout === '填写主轴线参照物方位');
+                      onUpdateScene(episode.id, activeScene.id, {
+                        locationAssetId: nextLocId,
+                        ...(shouldInherit ? { spatialLayout: baseline } : {}),
+                      });
+                    }}
                     className="w-full h-9 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
                   >
                     <option value="">未绑定场景资产</option>
@@ -686,15 +767,58 @@ export function EpisodeScenesWorkspace({
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">空间方位布局</label>
-                  <textarea
-                    rows={2}
-                    value={activeScene.spatialLayout}
-                    onChange={(e) =>
-                      onUpdateScene(episode.id, activeScene.id, { spatialLayout: e.target.value })
-                    }
-                    className="w-full p-2 text-[12px] border border-zinc-200 rounded-md"
-                  />
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-medium text-zinc-600">
+                      空间方位布局（A5 继承定版平面，仅在本场范围内细化）
+                    </label>
+                    {(() => {
+                      const boundLoc = locationAssets.find((l) => l.id === activeScene.locationAssetId);
+                      if (!boundLoc?.visualFacts?.locationFacts) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateScene(episode.id, activeScene.id, {
+                              spatialLayout: formatLocationSpatialBaseline(boundLoc),
+                            })
+                          }
+                          className="text-[11px] font-medium text-[#C2410C] hover:underline"
+                        >
+                          重置继承定版平面基准
+                        </button>
+                      );
+                    })()}
+                  </div>
+                  {(() => {
+                    const boundLoc = locationAssets.find((l) => l.id === activeScene.locationAssetId);
+                    const lf = boundLoc?.visualFacts?.locationFacts;
+                    const sceneIssues = validateSceneSpatialInheritance(project, episode).filter(
+                      (i) => i.sceneId === activeScene.id
+                    );
+                    return (
+                      <div className="space-y-1.5">
+                        {lf && (
+                          <div className="p-2 rounded border border-emerald-200 bg-emerald-50/70 text-[11px] text-emerald-900">
+                            <span className="font-semibold">[{boundLoc!.code} 一次定版基准]</span>{' '}
+                            {lf.leftRightAnchors} · 门窗：{lf.doorWindowPositions} · 轴线：{lf.axisBaseline}
+                          </div>
+                        )}
+                        <textarea
+                          rows={2}
+                          value={activeScene.spatialLayout}
+                          onChange={(e) =>
+                            onUpdateScene(episode.id, activeScene.id, { spatialLayout: e.target.value })
+                          }
+                          className="w-full p-2 text-[12px] border border-zinc-200 rounded-md"
+                        />
+                        {sceneIssues.length > 0 && (
+                          <div className="p-2 rounded border border-red-200 bg-red-50 text-[11px] text-red-800">
+                            {sceneIssues.map((si) => si.detail).join('；')}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -745,6 +869,208 @@ export function EpisodeScenesWorkspace({
                   本集已于 {episode.settledAt?.slice(0, 19).replace('T', ' ')} 杀青落盘并向记忆账本推送结尾状态提案。
                 </div>
               )}
+            </div>
+          )}
+        </div>
+      </section>
+      {/* S3 Structure Lock & S2/S4 State Ledger */}
+      <section className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        <div className="xl:col-span-5 bg-white border border-zinc-200 rounded-lg p-5 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-[13px] font-semibold text-zinc-900">
+                S3 结构层锁定：总时长 · 场配比 · 反转落点
+              </h3>
+              <p className="text-[11px] text-zinc-500 mt-0.5">
+                按卡带预算一次算定并锁定；拆镜交卷偏差超 ±5% 将打回。
+              </p>
+            </div>
+            {onLockStructurePlan && (
+              <button
+                type="button"
+                disabled={episode.scenes.length === 0}
+                onClick={() => onLockStructurePlan(episode.id)}
+                className="h-7 px-2.5 text-[11px] font-medium bg-zinc-900 text-white rounded hover:bg-zinc-800 disabled:opacity-40 shrink-0"
+              >
+                {episode.structureLock?.locked ? '重新算定并锁定' : '算定并锁定配比'}
+              </button>
+            )}
+          </div>
+
+          {episode.structureLock?.locked ? (
+            <div className="space-y-2 text-[12px]">
+              <div className="grid grid-cols-3 gap-2">
+                <div className="border border-zinc-200 rounded p-2 bg-zinc-50/70">
+                  <div className="text-[10px] text-zinc-500">锁定总时长</div>
+                  <div className="font-mono font-semibold text-zinc-900">
+                    {episode.structureLock.lockedTotalDurationSec}s
+                  </div>
+                </div>
+                <div className="border border-zinc-200 rounded p-2 bg-zinc-50/70">
+                  <div className="text-[10px] text-zinc-500">交卷对账 (±5%)</div>
+                  <div
+                    className={`font-mono font-semibold ${
+                      episode.shots.length === 0
+                        ? 'text-zinc-600'
+                        : recon.withinTolerance
+                        ? 'text-emerald-700'
+                        : 'text-red-700'
+                    }`}
+                  >
+                    {episode.shots.length === 0
+                      ? '待拆镜'
+                      : `${recon.totalActualSec}s (${recon.signedDeviationPct >= 0 ? '+' : ''}${recon.signedDeviationPct}%)`}
+                  </div>
+                </div>
+                <div className="border border-zinc-200 rounded p-2 bg-zinc-50/70">
+                  <div className="text-[10px] text-zinc-500">锁定反转落点</div>
+                  <div className="font-mono font-semibold text-[#C2410C] truncate">
+                    {episode.structureLock.twistAnchorLabel || '未设定'}
+                  </div>
+                </div>
+              </div>
+              <div className="divide-y divide-zinc-100 border border-zinc-200 rounded">
+                {episode.structureLock.sceneAllocations.map((alloc) => (
+                  <div
+                    key={alloc.sceneId}
+                    className="px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2"
+                  >
+                    <span className="truncate text-zinc-800">
+                      <span className="font-mono text-zinc-500 mr-1.5">{alloc.sceneId}</span>
+                      {alloc.sceneTitle}
+                    </span>
+                    <span className="font-mono text-zinc-600 shrink-0">
+                      {alloc.allocatedSec}s ({alloc.ratioPct}%) · 约 {alloc.targetShotCount} 镜
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {episode.structureLock.lockedCraftLocks && (
+                <div className="border border-zinc-200 rounded p-2.5 bg-zinc-50/80 text-[11px] space-y-1">
+                  <div className="font-semibold text-zinc-800">
+                    D2 结构层继承工艺锁定表（修饰层只读引用，禁止越表新设）
+                  </div>
+                  <div className="text-zinc-600 flex flex-wrap gap-x-4 gap-y-0.5">
+                    <span>
+                      音乐锁定：<span className="font-mono">{episode.structureLock.lockedCraftLocks.musicDefaultCue}</span>
+                    </span>
+                    <span>
+                      色温配额：<span className="font-mono">{episode.structureLock.lockedCraftLocks.colorTempQuota.join(' / ') || '继承宪法'}</span>
+                    </span>
+                    <span>光位基线：{episode.structureLock.lockedCraftLocks.lightingBaseline}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="border border-dashed border-zinc-200 rounded p-4 text-[12px] text-zinc-500">
+              尚未锁定结构配比与反转落点。请先拆出物理场次后点击「算定并锁定配比」。
+            </div>
+          )}
+        </div>
+
+        <div className="xl:col-span-7 bg-white border border-zinc-200 rounded-lg p-5 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-[13px] font-semibold text-zinc-900">
+                S2 状态线台账与 S4 设计留白配额（{ledgerEntries.length} 条）
+              </h3>
+              <p className="text-[11px] text-zinc-500 mt-0.5">
+                覆盖道具状态、人物佩戴、灯光状态、场景绑定（A4/A5）；已登记「设计留白」的未闭环项不受 QA 误报。
+              </p>
+            </div>
+            {onSyncStateLedger && (
+              <button
+                type="button"
+                disabled={episode.scenes.length === 0}
+                onClick={() => onSyncStateLedger(episode.id)}
+                className="h-7 px-2.5 text-[11px] font-medium border border-zinc-200 rounded hover:bg-zinc-50 disabled:opacity-40 shrink-0"
+              >
+                同步刷新台账
+              </button>
+            )}
+          </div>
+
+          {ledgerEntries.length === 0 ? (
+            <div className="border border-dashed border-zinc-200 rounded p-4 text-[12px] text-zinc-500">
+              暂无状态线台账条目，拆场或点击「同步刷新台账」自动生成。
+            </div>
+          ) : (
+            <div className="divide-y divide-zinc-100 border border-zinc-200 rounded max-h-64 overflow-y-auto">
+              {ledgerEntries.map((entry) => (
+                <div key={entry.id} className="p-2.5 text-[11px] space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-zinc-900">
+                      <span className="font-mono text-zinc-500 mr-1.5">{entry.id}</span>
+                      {entry.subjectLabel}
+                    </span>
+                    <span className="font-mono text-[10px] text-zinc-400">{entry.sourceRef}</span>
+                  </div>
+                  <div className="text-zinc-600 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      {entry.initialState} → {entry.currentState}（起 {entry.introducedInSceneId}
+                      {entry.resolvedInSceneId ? ` / 闭环 ${entry.resolvedInSceneId}` : ' / 未闭环'}）
+                    </span>
+                    {entry.designWhiteSpace ? (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium">
+                        S4 设计留白：{entry.designWhiteSpaceReason}
+                      </span>
+                    ) : !entry.resolvedInSceneId && onMarkStateWhiteSpace ? (
+                      <div className="flex items-center gap-1.5">
+                        {onResolveStateLine && episode.scenes.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onResolveStateLine(
+                                episode.id,
+                                entry.id,
+                                episode.scenes[episode.scenes.length - 1].id
+                              )
+                            }
+                            className="text-[10px] px-1.5 py-0.5 border border-zinc-200 rounded hover:bg-zinc-50"
+                          >
+                            标为末场闭环
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWhiteSpaceDraftId(entry.id);
+                            setWhiteSpaceReasonInput(
+                              entry.designWhiteSpaceReason || '刻意不回收，保持叙事余韵与悬念'
+                            );
+                          }}
+                          className="text-[10px] px-1.5 py-0.5 bg-amber-50 border border-amber-200 text-amber-800 rounded hover:bg-amber-100"
+                        >
+                          登记 S4 设计留白
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                  {whiteSpaceDraftId === entry.id && onMarkStateWhiteSpace && (
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={whiteSpaceReasonInput}
+                        onChange={(e) => setWhiteSpaceReasonInput(e.target.value)}
+                        placeholder="填写设计留白理由（必填）"
+                        className="flex-1 h-7 px-2 text-[11px] border border-zinc-200 rounded"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!whiteSpaceReasonInput.trim()) return;
+                          onMarkStateWhiteSpace(episode.id, entry.id, whiteSpaceReasonInput.trim());
+                          setWhiteSpaceDraftId(null);
+                        }}
+                        className="h-7 px-2.5 text-[11px] bg-zinc-900 text-white rounded"
+                      >
+                        确认登记
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
           )}
         </div>

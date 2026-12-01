@@ -6,6 +6,7 @@ import type {
   MemoryProposal,
   Project,
 } from '../types/studio';
+import { formatLocationSpatialBaseline } from './assetVisionEngine';
 
 const CONTINUITY_SHEET_MAX_ITEMS = 16;
 
@@ -252,15 +253,31 @@ export function assembleContinuitySheet(
   }
 
   // 2. Appearing Cast Identity + Involved Location Spatial + Ending States
+  const coveredSpatialKeys = new Set<string>();
   for (const fact of project.memory.facts) {
     if (fact.archived) continue;
     if (fact.category === 'decision') continue;
     if (relevantSubjectKeys.size === 0 || relevantSubjectKeys.has(fact.subjectKey)) {
+      if (fact.category === 'spatial') coveredSpatialKeys.add(fact.subjectKey);
       rawItems.push({
         category: fact.category,
         label: fact.subjectLabel,
         fact: fact.content,
         sourceRef: fact.sourceRef,
+      });
+    }
+  }
+
+  // 2b. A5/A2 Location Spatial Baseline from Visual Fact Sheets (when not overridden in memory.facts)
+  for (const locId of involvedLocationIds) {
+    if (coveredSpatialKeys.has(locId)) continue;
+    const loc = project.assets.find((a) => a.id === locId);
+    if (loc?.visualFacts?.locationFacts) {
+      rawItems.push({
+        category: 'spatial',
+        label: `${loc.code} ${loc.name}（A5 一次定版平面基准）`,
+        fact: formatLocationSpatialBaseline(loc),
+        sourceRef: loc.visualFacts.sourceRef,
       });
     }
   }
@@ -276,6 +293,21 @@ export function assembleContinuitySheet(
         sourceRef: app.sourceRef,
       });
     }
+  }
+
+  // 4. S2 Structured State Ledger items (projected after core memory items within the 16-item cap)
+  for (const entry of episode?.stateLedger ?? []) {
+    if (entry.category === 'location_binding' && coveredSpatialKeys.has(entry.locationAssetId ?? '')) {
+      continue;
+    }
+    rawItems.push({
+      category: entry.category === 'location_binding' ? 'spatial' : 'state',
+      label: `[状态台账 ${entry.id}] ${entry.subjectLabel}`,
+      fact: entry.designWhiteSpace
+        ? `${entry.initialState} → ${entry.currentState}（S4 设计留白：${entry.designWhiteSpaceReason || '刻意不回收'}）`
+        : `${entry.initialState} → ${entry.currentState}`,
+      sourceRef: entry.sourceRef,
+    });
   }
 
   const bounded = rawItems.slice(0, CONTINUITY_SHEET_MAX_ITEMS);

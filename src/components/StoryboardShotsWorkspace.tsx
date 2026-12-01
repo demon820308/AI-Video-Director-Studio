@@ -15,6 +15,7 @@ import type {
   AIShotStoryboardProposal,
   AxisSide,
   CameraMovement,
+  DiscreteFovDeg,
   Episode,
   EyelineDirection,
   Project,
@@ -24,8 +25,17 @@ import type {
   ShotTake,
   SkillCartridge,
 } from '../types/studio';
-import { computeClipDeliveryGroups } from '../machine/compileEngine';
+import {
+  DISCRETE_FOV_DEGREES,
+  computeClipDeliveryGroups,
+  formatPerformanceFromBeat,
+  resolveShotFovDeg,
+} from '../machine/compileEngine';
 import { getStageDefinition } from '../machine/pipelineManifest';
+import {
+  reconcileEpisodeStructureDuration,
+  resolveDefaultShotLedgerRefs,
+} from '../machine/structureEngine';
 
 interface StoryboardShotsWorkspaceProps {
   project: Project;
@@ -166,6 +176,13 @@ export function StoryboardShotsWorkspace({
     const nextOrder = episode.shots.length + 1;
     const scNum = targetSceneId.replace(/\D/g, '') || '01';
     const scene = episode.scenes.find((s) => s.id === targetSceneId);
+    const defaultBeat = {
+      actionChain: '右手食指轻按台沿后握稳手中道具',
+      eyeTask: '双眼平视画面左侧参照物 2 秒后垂眸回落',
+      breath: '浅吸半拍后缓缓吐气，肩线沉稳下放',
+      derivedFramingRationale: '表现半身调度与手部物件关系，匹配 47° 中景定机',
+      baselineSourceRef: '待关联角色 P1 表演基线',
+    };
     const created: Shot = {
       id: `sh-${Date.now().toString(36)}`,
       code: `S${scNum.padStart(2, '0')}-SH${String(nextOrder).padStart(2, '0')}`,
@@ -174,27 +191,38 @@ export function StoryboardShotsWorkspace({
       title: `新镜头 ${nextOrder}`,
       narrativeGroupId: `NG-${targetSceneId}`,
       narrativePurpose: '推进本场核心动作与叙事信息',
+      performanceBeat: defaultBeat,
+      performance: formatPerformanceFromBeat(defaultBeat),
+      action: '主体完成首轮手部与视线调度动作',
+      emotion: '物理调度先定拍',
       shotScale: 'MS',
+      fovDeg: 47,
       cameraPosition: '标准平视 A 侧机位',
       cameraAngle: '平视',
       cameraMovement: '固定机位',
       composition: '三分法稳定构图',
       subjectPlacement: '主体居中偏右',
-      action: '描述镜头内具体主体动作',
-      performance: '保持克制自然表情',
-      emotion: '沉静紧张',
       spatialRelation: scene?.spatialLayout || '遵循本场主轴线参照物',
       axisSide: 'A侧（标准轴线内）',
       eyelineDirection: '向画面左侧',
       lighting: scene?.lightingNote || project.routingSheet.lightingDirection,
       colorPalette: project.visualConstitution.colorScript,
       visualStyle: project.visualConstitution.visualGrammar,
-      inPoint: '承接前镜动作入点',
-      outPoint: '动作落定留白出点',
+      inPoint: '首帧起拍可见手部压台预备姿态',
+      outPoint: '末帧动作落稳后视线定格可见姿态',
       durationSec: 4,
       editTransition: '自然动接动切入',
       continuityNotes: '保持已定版服装与道具状态连贯',
       linkedAssetIds: scene?.locationAssetId ? [scene.locationAssetId] : [],
+      ...(episode.stateLedger?.length
+        ? {
+            stateLedgerRefs: resolveDefaultShotLedgerRefs(
+              episode,
+              targetSceneId,
+              scene?.locationAssetId ? [scene.locationAssetId] : []
+            ),
+          }
+        : {}),
       status: '规划中',
       blocking: { cameraX: 50, cameraY: 76, subjectX: 50, subjectY: 40, axisAngleDeg: 0 },
       promptVersions: [],
@@ -303,10 +331,31 @@ export function StoryboardShotsWorkspace({
         </div>
 
         <div className="flex items-center gap-3 text-[12px]">
-          <span className="font-mono tabular-nums text-zinc-500">
-            总时长 {episode.shots.reduce((s, sh) => s + sh.durationSec, 0)}s / 目标{' '}
-            {project.targetDurationSec}s · {clipGroups.length} 个 CLIP 交付组
-          </span>
+          {(() => {
+            const recon = reconcileEpisodeStructureDuration(project, episode, cartridge);
+            const totalSec = recon.totalActualSec;
+            const targetSec = recon.totalTargetSec;
+            return (
+              <span
+                className={`font-mono tabular-nums ${
+                  recon.hasLock && episode.shots.length > 0 && !recon.withinTolerance
+                    ? 'text-red-700 font-semibold'
+                    : recon.hasLock && episode.shots.length > 0
+                    ? 'text-emerald-700'
+                    : 'text-zinc-500'
+                }`}
+              >
+                总时长 {totalSec}s / 目标 {targetSec}s
+                {recon.hasLock && episode.shots.length > 0
+                  ? ` (${recon.signedDeviationPct >= 0 ? '+' : ''}${recon.signedDeviationPct}%${
+                      recon.withinTolerance ? ' · S3合规' : ' · 超±5%待修订'
+                    })`
+                  : ''}
+                {' · '}
+                {clipGroups.length} 个 CLIP 交付组
+              </span>
+            );
+          })()}
           <button
             type="button"
             onClick={handleCreateShot}
@@ -372,8 +421,15 @@ export function StoryboardShotsWorkspace({
               <div className="text-[13px] font-semibold text-zinc-900">
                 AI 分镜表提案 · {aiProposal.sceneId}（共 {aiProposal.shots.length} 镜 · 待人工确认写入）
               </div>
-              <div className="text-[11px] text-zinc-500 mt-0.5">
-                模型：{aiProposal.model} · {aiProposal.summary}
+              <div className="text-[11px] text-zinc-500 mt-0.5 flex flex-wrap items-center gap-2">
+                <span>模型：{aiProposal.model} · {aiProposal.summary}</span>
+                <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-700 font-medium">
+                  {aiProposal.groundingMode === 'multimodal'
+                    ? 'A3 视觉原图直喂 + A2 事实表'
+                    : aiProposal.groundingMode === 'fact_sheet_fallback'
+                    ? 'A3 回退至 A2 事实表主路线'
+                    : 'A2 视觉事实表主路线'}
+                </span>
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -662,7 +718,92 @@ export function StoryboardShotsWorkspace({
                 </div>
               </div>
 
-              {/* 2-Column Clean Spec Grid (prevents clipping) */}
+              {/* P2 Performance-First Beat Section (before framing/scale/movement) */}
+              <div className="border border-zinc-200 rounded-md p-3.5 bg-zinc-50/70 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-zinc-900">
+                    P2 表演节拍先行（动作链 + 眼任务 + 呼吸 → 再推导景别与运镜）
+                  </span>
+                  <span className="text-[11px] font-mono text-zinc-500">
+                    禁止纯形容词 · 溯源 P1 基线
+                  </span>
+                </div>
+                {(() => {
+                  const beat = activeShot.performanceBeat ?? {
+                    actionChain: '',
+                    eyeTask: '',
+                    breath: '',
+                    derivedFramingRationale: '',
+                    baselineSourceRef: '',
+                  };
+                  const updateBeat = (patch: Partial<typeof beat>) => {
+                    const nextBeat = { ...beat, ...patch };
+                    onUpdateShot(episode.id, activeShot.id, {
+                      performanceBeat: nextBeat,
+                      performance: formatPerformanceFromBeat(nextBeat),
+                    });
+                  };
+                  return (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                          身体/肌肉动作链（Action Chain）
+                        </label>
+                        <input
+                          type="text"
+                          value={beat.actionChain}
+                          onChange={(e) => updateBeat({ actionChain: e.target.value })}
+                          placeholder="例如：右手食指扣紧话筒底座，肩线沉稳"
+                          className="w-full h-8 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                          眼任务与视线落点（Eye Task）
+                        </label>
+                        <input
+                          type="text"
+                          value={beat.eyeTask}
+                          onChange={(e) => updateBeat({ eyeTask: e.target.value })}
+                          placeholder="例如：双眼盯向雨窗 2 秒后垂眸回落电平表"
+                          className="w-full h-8 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                          呼吸节律（Breath）
+                        </label>
+                        <input
+                          type="text"
+                          value={beat.breath}
+                          onChange={(e) => updateBeat({ breath: e.target.value })}
+                          placeholder="例如：鼻腔浅吸半拍，屏息 1 秒后缓慢吐气"
+                          className="w-full h-8 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                          P1 表演基线溯源与景别推导依据
+                        </label>
+                        <input
+                          type="text"
+                          value={beat.baselineSourceRef || beat.derivedFramingRationale || ''}
+                          onChange={(e) =>
+                            updateBeat({
+                              baselineSourceRef: e.target.value,
+                              derivedFramingRationale: e.target.value,
+                            })
+                          }
+                          placeholder="引用 P1 角色基线及为何推导当前景别/FOV"
+                          className="w-full h-8 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* 2-Column Clean Spec Grid (Framing derived from beat) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[11px] font-medium text-zinc-600 mb-1">镜头标题</label>
@@ -689,25 +830,48 @@ export function StoryboardShotsWorkspace({
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">景别</label>
-                  <select
-                    value={activeShot.shotScale}
-                    onChange={(e) =>
-                      onUpdateShot(episode.id, activeShot.id, {
-                        shotScale: e.target.value as ShotScale,
-                      })
-                    }
-                    className="w-full h-9 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
-                  >
-                    {SCALES.map((sc) => (
-                      <option key={sc} value={sc}>
-                        {sc}
-                      </option>
-                    ))}
-                  </select>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    景别与离散 FOV（由表演节拍推导）
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={activeShot.shotScale}
+                      onChange={(e) => {
+                        const nextScale = e.target.value as ShotScale;
+                        onUpdateShot(episode.id, activeShot.id, {
+                          shotScale: nextScale,
+                          fovDeg: resolveShotFovDeg({ shotScale: nextScale }),
+                        });
+                      }}
+                      className="w-full h-9 px-2.5 text-[12px] bg-white border border-zinc-200 rounded-md"
+                    >
+                      {SCALES.map((sc) => (
+                        <option key={sc} value={sc}>
+                          {sc}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={resolveShotFovDeg(activeShot)}
+                      onChange={(e) =>
+                        onUpdateShot(episode.id, activeShot.id, {
+                          fovDeg: Number(e.target.value) as DiscreteFovDeg,
+                        })
+                      }
+                      className="w-full h-9 px-2.5 text-[12px] font-mono bg-white border border-zinc-200 rounded-md"
+                    >
+                      {DISCRETE_FOV_DEGREES.map((deg) => (
+                        <option key={deg} value={deg}>
+                          {deg}° FOV
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
                 <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">运镜方式</label>
+                  <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                    单镜单运镜（D4 禁止复合运镜）
+                  </label>
                   <select
                     value={activeShot.cameraMovement}
                     onChange={(e) =>
@@ -981,28 +1145,117 @@ export function StoryboardShotsWorkspace({
 
                 <div className="border border-zinc-200 rounded-md p-3 space-y-2">
                   <div className="text-[11px] font-semibold text-zinc-800">
-                    绑定视觉资产（锁定注入成词）
+                    绑定视觉资产与合法状态变体（A2 事实表 + A4 状态表）
                   </div>
-                  <div className="space-y-1 max-h-28 overflow-y-auto">
-                    {project.assets.map((asset) => (
-                      <label
-                        key={asset.id}
-                        className="flex items-center justify-between text-[12px] text-zinc-700 cursor-pointer"
-                      >
-                        <span className="flex items-center gap-2 truncate">
-                          <input
-                            type="checkbox"
-                            checked={activeShot.linkedAssetIds.includes(asset.id)}
-                            onChange={() => toggleAssetLink(asset.id)}
-                          />
-                          <span className="font-mono text-[11px] text-zinc-500">{asset.code}</span>
-                          <span className="truncate">{asset.name}</span>
-                        </span>
-                        <span className="text-[10px] text-zinc-400 shrink-0">{asset.status}</span>
-                      </label>
-                    ))}
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                    {project.assets.map((asset) => {
+                      const isLinked = activeShot.linkedAssetIds.includes(asset.id);
+                      const currentState =
+                        activeShot.assetStates?.[asset.id] ?? activeShot.assetStates?.[asset.name] ?? '';
+                      const registeredVariants = asset.stateVariants ?? [];
+                      const isUnregisteredState =
+                        Boolean(currentState) &&
+                        !registeredVariants.some((sv) => sv.stateName.trim() === currentState.trim());
+                      return (
+                        <div key={asset.id} className="space-y-1">
+                          <label className="flex items-center justify-between text-[12px] text-zinc-700 cursor-pointer">
+                            <span className="flex items-center gap-2 truncate">
+                              <input
+                                type="checkbox"
+                                checked={isLinked}
+                                onChange={() => toggleAssetLink(asset.id)}
+                              />
+                              <span className="font-mono text-[11px] text-zinc-500">{asset.code}</span>
+                              <span className="truncate">{asset.name}</span>
+                            </span>
+                            <span className="text-[10px] text-zinc-400 shrink-0">
+                              {asset.visualFacts ? '已建事实表 · ' : ''}{asset.status}
+                            </span>
+                          </label>
+                          {isLinked && (registeredVariants.length > 0 || currentState) && (
+                            <div className="pl-5 flex items-center gap-1.5">
+                              <span className="text-[10px] text-zinc-500 shrink-0">本镜状态:</span>
+                              <select
+                                aria-label={`${asset.name}状态`}
+                                value={currentState}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  const nextStates = { ...(activeShot.assetStates ?? {}) };
+                                  delete nextStates[asset.name];
+                                  if (!nextVal) {
+                                    delete nextStates[asset.id];
+                                  } else {
+                                    nextStates[asset.id] = nextVal;
+                                  }
+                                  onUpdateShot(episode.id, activeShot.id, {
+                                    assetStates: Object.keys(nextStates).length > 0 ? nextStates : undefined,
+                                  });
+                                }}
+                                className={`flex-1 h-7 px-2 text-[11px] border rounded bg-white ${
+                                  isUnregisteredState
+                                    ? 'border-red-300 text-red-700'
+                                    : 'border-zinc-200 text-zinc-700'
+                                }`}
+                              >
+                                <option value="">默认基线常态</option>
+                                {registeredVariants.map((sv) => (
+                                  <option key={sv.id} value={sv.stateName}>
+                                    {sv.stateName}（{sv.visualFacts.slice(0, 22)}）
+                                  </option>
+                                ))}
+                                {isUnregisteredState && (
+                                  <option value={currentState}>
+                                    [表外非法] {currentState}
+                                  </option>
+                                )}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
+
+                {(episode.stateLedger?.length ?? 0) > 0 && (
+                  <div className="border border-zinc-200 rounded-md p-3 space-y-1.5">
+                    <div className="text-[11px] font-semibold text-zinc-800">
+                      S2 逐镜引用状态线台账（{(activeShot.stateLedgerRefs ?? []).length} 条已挂）
+                    </div>
+                    <div className="space-y-1 max-h-32 overflow-y-auto">
+                      {(episode.stateLedger ?? []).map((entry) => {
+                        const checked = (activeShot.stateLedgerRefs ?? []).includes(entry.id);
+                        return (
+                          <label
+                            key={entry.id}
+                            className="flex items-center justify-between gap-2 text-[11px] text-zinc-700 cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1.5 truncate">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  const curr = activeShot.stateLedgerRefs ?? [];
+                                  const next = checked
+                                    ? curr.filter((id) => id !== entry.id)
+                                    : [...curr, entry.id];
+                                  onUpdateShot(episode.id, activeShot.id, {
+                                    stateLedgerRefs: next.length > 0 ? next : undefined,
+                                  });
+                                }}
+                              />
+                              <span className="font-mono text-zinc-500">{entry.id}</span>
+                              <span className="truncate">{entry.subjectLabel}</span>
+                            </span>
+                            <span className="text-[10px] text-zinc-400 shrink-0">
+                              {entry.currentState}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Dailies / Take Review Panel (PRD v1.1 Section 3.6 & 5.2) */}
