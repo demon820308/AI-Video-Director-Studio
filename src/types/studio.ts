@@ -1282,7 +1282,7 @@ export interface LlmImageAttachment {
   base64: string;
 }
 
-export type AIProviderType = 'gemini' | 'openai' | 'anthropic';
+export type AIProviderType = 'agy' | 'gemini' | 'openai' | 'anthropic';
 
 export interface AIModelConfig {
   provider: AIProviderType;

@@ -150,13 +150,13 @@ function loadAIModelConfig(): AIModelConfig {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AIModelConfig>;
       if (
-        (parsed.provider === 'gemini' ||
+        (parsed.provider === 'agy' ||
           parsed.provider === 'openai' ||
           parsed.provider === 'anthropic') &&
         typeof parsed.model === 'string'
       ) {
         const baseUrl =
-          parsed.provider !== 'gemini' && typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim()
+          parsed.provider !== 'agy' && typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim()
             ? parsed.baseUrl.trim()
             : undefined;
         return baseUrl
@@ -349,7 +349,7 @@ export default function App() {
       const persisted: Pick<AIModelConfig, 'provider' | 'model' | 'baseUrl'> = {
         provider: aiModelConfig.provider,
         model: aiModelConfig.model,
-        ...(aiModelConfig.provider !== 'gemini' && aiModelConfig.baseUrl?.trim()
+        ...(aiModelConfig.provider !== 'agy' && aiModelConfig.provider !== 'gemini' && aiModelConfig.baseUrl?.trim()
           ? { baseUrl: aiModelConfig.baseUrl.trim() }
           : {}),
       };
@@ -840,29 +840,42 @@ export default function App() {
     return created;
   };
 
-  const handleDuplicateProject = (projectId: string) => {
-    const src = projects.find((p) => p.id === projectId);
-    if (!src) return;
-    const now = new Date().toISOString();
-    const copy: Project = {
-      ...JSON.parse(JSON.stringify(src)),
-      id: `proj-${Date.now().toString(36)}`,
-      title: `${src.title}（副本）`,
-      createdAt: now,
-      updatedAt: now,
-    };
-    setProjects((prev) => [copy, ...prev]);
-    showToast(`已复制项目副本《${copy.title}》。`);
-  };
-
-  const handleDeleteProject = (projectId: string) => {
+  const handleDeleteProject = (projectId: string, fullDelete = false) => {
     if (projects.length <= 1) return;
+    const target = projects.find((p) => p.id === projectId);
     const remaining = projects.filter((p) => p.id !== projectId);
     setProjects(remaining);
     if (activeProjectId === projectId) {
       setActiveProjectId(remaining[0].id);
     }
-    showToast('已删除该项目。');
+    if (!fullDelete) {
+      showToast('已删除该项目。');
+      return;
+    }
+    void (async () => {
+      const errors: string[] = [];
+      try {
+        await storageAdapter.deleteProject(projectId);
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : '本地目录清理失败');
+      }
+      const canvasProjectId = target?.canvasBinding?.canvasProjectId;
+      if (storageAdapter.isDesktop() && canvasProjectId) {
+        try {
+          const status = await yoyoCanvasClient.getStatus();
+          if (status.running) {
+            await yoyoCanvasClient.action('deleteProject', { id: canvasProjectId });
+          }
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : '画布数据清理失败');
+        }
+      }
+      if (errors.length > 0) {
+        showToast(`项目已移除，但部分全量清理未完成：${errors.join('；')}`);
+      } else {
+        showToast('已全量删除该项目及其本地与画布数据。');
+      }
+    })();
   };
 
   // ---------- Prep, Routing, Visual Constitution, Greenlight Gate & Unfreeze ----------
@@ -2821,7 +2834,6 @@ export default function App() {
                 setSelectedShotId('');
                 setActiveView('prep');
               }}
-              onDuplicateProject={handleDuplicateProject}
               onDeleteProject={handleDeleteProject}
             />
           )}

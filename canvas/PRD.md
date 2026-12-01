@@ -23,8 +23,8 @@
 | **本地服务网关** | `local/app.ts`（`Bun.serve`） | 分发 `/actions`、`/blobs/*`、`/bridge/*`、`/bridge-admin`、`/agent/*`、`/agy/*`、`/gemini-web/*`、`/healthz` 与静态资源 |
 | **业务动作层** | `server/src/actions/` | 项目、画布图谱、资产、提示词、生成调度与记录、媒体编辑、项目包导入导出（Zod 契约校验） |
 | **宿主特权层** | `server/src/privileged/` | 文件目录读写、Blob 镜像、ffmpeg/ffprobe 媒体处理、ZIP 打包与解压校验 |
-| **本地执行与通道层** | `local/` | SQLite + Drizzle（`0001–0015`）、CAS Blob 存储、Bridge 多账号与隧道向导、AGY CLI 执行器、Gemini Web CDP 自动化、Agent 运行时 |
-| **云端协同端** | `YoYo桥/`（Muse Space `yoyo-bridge`） | 定时通过 Cloudflare 隧道拉取本地桥队列任务，调用 Muse 账户算力生成并分块回传成片 |
+| **本地执行与通道层** | `local/` | SQLite + Drizzle（`0001–0015`）、CAS Blob 存储、Bridge 多账号与隧道向导、AGY CLI 执行器、Gemini Web CDP 自动化、ComfyUI 连接与工作流引擎（`comfyui.ts` / `comfy-client.ts` / `comfy-connection.ts`）、Agent 运行时 |
+| **宿主协同端** | `../src-tauri/` 与 `YoYo桥/` | 主应用桌面壳通过 `comfy_proxy.rs` 转发 `/comfyui/*` 请求并托管 sidecar；云端 Space `yoyo-bridge` 通过 Cloudflare 隧道拉取桥任务回传成片 |
 
 ### 2.2 关键技术约束
 - 请求体上限 `512MB`，HTTP Keep-Alive `idleTimeout = 255s`（防止与 `cloudflared` 长连接复用撞车产生 `ECONNRESET`）。
@@ -80,6 +80,7 @@
   - **AGY 引擎**：通过 `/agy/*` 完成 CLI 部署探测、OAuth 登录、模型列表拉取、默认模型保存及连通性测试；生图时调度内置 `image-generator` 输出至项目目录。
   - **Gemini 网页版**：通过 `/gemini-web/*` 探测本机 Chrome/Edge，独立 `userDataDir` 登录 `gemini.google.com`；生图采用后台无头串行队列，自动附带参考图、触发「制作图片」并下载原图。
   - **Muse YoYo桥**：任务入本地表 `local_bridge_jobs`，通过 `/bridge/pending`、`/bridge/ack-claim`、`/bridge/files/*`（支持 Range）、`/bridge/result`（支持 ≤10MB 分块）、`/bridge/fail` 完成异步闭环。
+  - **ComfyUI 本地 / 远程引擎**：通过 `/comfyui/*` 路由提供工作流导入与节点扫描（文件 / 粘贴 JSON / ComfyUI `userdata/workflows`）、字段级绑定、本地/HTTPS/SSH 多连接档案、VRAM 释放与任务提交轮询，并作为主应用桌面端的统一 ComfyUI 执行底座。
 
 ### 3.6 画布 AI Agent 与 Skills
 - **多模型接入**：内置「Muse Agent (YoYo桥)」与「AGY CLI (本地模型)」，并支持用户新增多组 OpenAI 兼容或 Anthropic 端点档案（含模型列表拉取、连通性测试、Key 脱敏存储）。

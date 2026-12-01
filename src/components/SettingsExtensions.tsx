@@ -75,15 +75,20 @@ interface ProviderDraft {
 
 const FALLBACK_PROVIDERS: AIProviderStatusItem[] = [
   {
-    id: 'gemini',
-    label: '内置 Gemini',
-    protocol: 'Google GenAI SDK',
+    id: 'agy',
+    label: 'Antigravity CLI (agy)',
+    protocol: '本机 AGY CLI 推理引擎（免密钥）',
     configured: false,
-    defaultModel: 'gemini-4-hydrogen',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com',
-    endpointHost: 'generativelanguage.googleapis.com',
-    presetModels: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-2.5-flash'],
-    requiredEnvVar: 'GEMINI_API_KEY',
+    defaultModel: 'gemini-4-neon-medium',
+    defaultBaseUrl: '',
+    endpointHost: 'local-agy-cli',
+    presetModels: [
+      'gemini-4-neon-medium',
+      'gemini-4-hydrogen-medium',
+      'gemini-4-carbon-medium',
+      'claude-sonnet-5-5-medium',
+    ],
+    requiredEnvVar: '',
     optionalEnvVars: [],
   },
   {
@@ -117,11 +122,13 @@ function pickPreferredModel(provider: AIProviderType, models: string[], currentM
     return currentModel;
   }
   const preferredOrder =
-    provider === 'openai'
-      ? ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini']
-      : provider === 'anthropic'
-        ? ['claude-sonnet-4-5', 'claude-3-7-sonnet', 'claude-3-5-sonnet']
-        : ['gemini-4-hydrogen', 'gemini-2.5-flash'];
+    provider === 'agy'
+      ? ['gemini-4-neon-medium', 'gemini-4-hydrogen-medium', 'claude-sonnet-5-5-medium']
+      : provider === 'openai'
+        ? ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini']
+        : provider === 'anthropic'
+          ? ['claude-sonnet-4-5', 'claude-3-7-sonnet', 'claude-3-5-sonnet']
+          : ['gemini-4-hydrogen', 'gemini-2.5-flash'];
   for (const hint of preferredOrder) {
     const exact = models.find((m) => m === hint);
     if (exact) return exact;
@@ -171,10 +178,15 @@ export function SettingsExtensions({
 
   // Per-provider in-memory drafts (so switching tabs retains URL, key, and model selection)
   const [providerDrafts, setProviderDrafts] = useState<Record<AIProviderType, ProviderDraft>>(() => ({
+    agy: {
+      model: aiModelConfig.provider === 'agy' ? aiModelConfig.model : 'gemini-4-neon-medium',
+      baseUrl: '',
+      apiKey: '',
+    },
     gemini: {
       model: aiModelConfig.provider === 'gemini' ? aiModelConfig.model : 'gemini-4-hydrogen',
       baseUrl: 'https://generativelanguage.googleapis.com',
-      apiKey: '',
+      apiKey: aiModelConfig.provider === 'gemini' ? aiModelConfig.apiKey ?? '' : '',
     },
     openai: {
       model: aiModelConfig.provider === 'openai' ? aiModelConfig.model : 'gpt-4.1',
@@ -244,7 +256,8 @@ export function SettingsExtensions({
   const providers = providerList.length > 0 ? providerList : FALLBACK_PROVIDERS;
   const activeProviderMeta =
     providers.find((p) => p.id === aiModelConfig.provider) ?? providers[0];
-  const isThirdParty = aiModelConfig.provider !== 'gemini';
+  const isAgyProvider = aiModelConfig.provider === 'agy';
+  const isThirdParty = aiModelConfig.provider === 'openai' || aiModelConfig.provider === 'anthropic';
   const activeDraft = providerDrafts[aiModelConfig.provider];
   const activeBaseUrl = isThirdParty
     ? aiModelConfig.baseUrl ?? activeDraft.baseUrl ?? activeProviderMeta.defaultBaseUrl ?? ''
@@ -261,8 +274,8 @@ export function SettingsExtensions({
     };
     setProviderDrafts((prev) => ({ ...prev, [provider]: nextDraft }));
     setTestResult(null);
-    if (provider === 'gemini') {
-      onChangeAIModelConfig({ provider: 'gemini', model: nextDraft.model });
+    if (provider === 'agy') {
+      onChangeAIModelConfig({ provider: 'agy', model: nextDraft.model });
     } else {
       onChangeAIModelConfig({
         provider,
@@ -279,10 +292,10 @@ export function SettingsExtensions({
     setTestResult(null);
     setModelFetchStatus(null);
     setShowApiKey(false);
-    if (providerId === 'gemini') {
+    if (providerId === 'agy') {
       onChangeAIModelConfig({
-        provider: 'gemini',
-        model: savedDraft.model || meta?.defaultModel || 'gemini-4-hydrogen',
+        provider: 'agy',
+        model: savedDraft.model || meta?.defaultModel || 'gemini-4-neon-medium',
       });
     } else {
       onChangeAIModelConfig({
@@ -356,7 +369,7 @@ export function SettingsExtensions({
 
   // Auto-fetch model list (debounced 650ms) after user enters an API Key & valid HTTPS URL
   useEffect(() => {
-    if (aiModelConfig.provider === 'gemini') return;
+    if (aiModelConfig.provider === 'agy' || aiModelConfig.provider === 'gemini') return;
     const trimmedKey = (aiModelConfig.apiKey ?? '').trim();
     const effectiveUrl = (
       aiModelConfig.baseUrl ??
@@ -396,6 +409,10 @@ export function SettingsExtensions({
   ]);
 
   const handleManualFetchModels = () => {
+    if (isAgyProvider) {
+      void runFetchModels({ provider: 'agy', model: aiModelConfig.model }, 'manual');
+      return;
+    }
     if (!isThirdParty) return;
     const effectiveUrl = (activeBaseUrl || activeProviderMeta.defaultBaseUrl || '').trim();
     const trimmedKey = activeApiKey.trim();
@@ -558,10 +575,10 @@ export function SettingsExtensions({
           <div>
             <h2 className="text-[14px] font-semibold text-zinc-900 flex items-center gap-2">
               <SlidersHorizontal className="w-4 h-4 text-[#C2410C]" />
-              AI 推理模型接入（内置 Gemini / OpenAI 协议 / Anthropic 协议）
+              AI 推理模型接入（Antigravity CLI / OpenAI 协议 / Anthropic 协议）
             </h2>
             <p className="text-[12px] text-zinc-500 mt-0.5">
-              切换筹备解析、智能拆场、批量拆镜、云端 QA 与专家推理使用的大模型协议；OpenAI / Anthropic 支持直接填写接口地址与 API Key 并自动拉取模型列表。
+              默认直连本机 Antigravity CLI (agy)，免密钥；也可切换 OpenAI / Anthropic 协议，直接在页面填写接口地址与 API Key。
             </p>
           </div>
           <button
@@ -580,14 +597,17 @@ export function SettingsExtensions({
           {providers.map((item) => {
             const selected = aiModelConfig.provider === item.id;
             const hasSessionKey =
-              item.id !== 'gemini' && Boolean((providerDrafts[item.id]?.apiKey ?? '').trim());
-            const statusText = hasSessionKey
-              ? '当前会话密钥已填'
-              : item.configured
-                ? '服务端已配置'
-                : item.id === 'gemini'
-                  ? '待服务端配置'
-                  : '待填写密钥';
+              item.id !== 'agy' && item.id !== 'gemini' && Boolean((providerDrafts[item.id]?.apiKey ?? '').trim());
+            const statusText =
+              item.id === 'agy'
+                ? item.configured
+                  ? '本机 CLI 已就绪'
+                  : '未检测到 agy'
+                : hasSessionKey
+                  ? '当前会话密钥已填'
+                  : item.configured
+                    ? '服务端已配置'
+                    : '待填写密钥';
             return (
               <button
                 key={item.id}
@@ -797,39 +817,35 @@ export function SettingsExtensions({
             </div>
             <p className="text-[11px] text-zinc-500">
               {isThirdParty
-                ? '填写 API Key 后会自动拉取该接口提供的模型列表供下拉选择，也可直接手动输入兼容模型 ID。'
-                : '内置 Gemini 通道由服务端托管密钥，可直接从预设列表中切换或指定模型 ID。'}
+                ? '在页面填写接口地址与 API Key 后会自动拉取模型列表，也可直接手动输入兼容模型 ID。'
+                : 'Antigravity CLI (agy) 直接复用本机登录态，免配置密钥，可刷新本机可用模型列表或手动指定模型 ID。'}
             </p>
           </div>
 
-          <div className="lg:col-span-5 border border-zinc-200 rounded-md p-3.5 bg-zinc-50/70 space-y-1.5 text-[11px] text-zinc-600">
+          <div className="lg:col-span-5 border border-zinc-200 rounded-md p-3.5 bg-zinc-50/70 space-y-2 text-[11px] text-zinc-600">
             <div className="font-semibold text-zinc-900">
-              {isThirdParty ? '服务端默认环境变量（可选回退）' : '内置 Gemini 服务端密钥说明'}
+              {isThirdParty ? '页面直填说明' : 'Antigravity CLI (agy) 本机接入'}
             </div>
-            <div>
-              环境变量：
-              <code className="ml-1 font-mono text-zinc-900 bg-white px-1.5 py-0.5 border border-zinc-200 rounded">
-                {activeProviderMeta.requiredEnvVar}
-              </code>
-            </div>
-            {activeProviderMeta.optionalEnvVars.length > 0 && (
-              <div>
-                可选变量：
-                {activeProviderMeta.optionalEnvVars.map((v) => (
-                  <code
-                    key={v}
-                    className="ml-1 font-mono text-zinc-800 bg-white px-1.5 py-0.5 border border-zinc-200 rounded"
-                  >
-                    {v}
-                  </code>
-                ))}
+            {isAgyProvider ? (
+              <>
+                <div className="text-zinc-600">
+                  无需填写 API Key 或配置环境变量，直接调用本机已登录的 <code className="font-mono text-zinc-900">agy</code> CLI 执行筹备、拆场、拆镜与视觉对账。
+                </div>
+                <button
+                  type="button"
+                  disabled={isFetchingModels}
+                  onClick={handleManualFetchModels}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-zinc-300 bg-white text-zinc-800 text-[12px] font-medium hover:bg-zinc-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isFetchingModels ? 'animate-spin' : ''}`} />
+                  {isFetchingModels ? '拉取中…' : '刷新 agy 模型列表'}
+                </button>
+              </>
+            ) : (
+              <div className="text-zinc-500">
+                在上方直接输入接口地址与 API Key 即可使用，无需设置环境变量；密钥仅保留在当前页面内存中，刷新页面后需重新输入以保护凭据安全。
               </div>
             )}
-            <div className="text-zinc-500 pt-0.5">
-              {isThirdParty
-                ? '在此处填写的 URL 与 Key 优先于服务端环境变量；刷新页面后需重新填写密钥以保护凭据安全。'
-                : '内置 Gemini 通道始终走服务端托管凭据，不在前端暴露密钥输入框。'}
-            </div>
           </div>
         </div>
 

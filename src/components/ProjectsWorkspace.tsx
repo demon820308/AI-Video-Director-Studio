@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, Trash2, Copy, Search } from 'lucide-react';
+import { ArrowRight, Trash2, Search, X } from 'lucide-react';
 import type { Project, ProjectStatus, SkillCartridge } from '../types/studio';
 import { resolveProjectCartridge } from '../packages/cartridgeRegistry';
 import { evaluateGreenlightGate } from '../machine/greenlightGate';
@@ -11,8 +11,7 @@ interface ProjectsWorkspaceProps {
   activeProjectId: string;
   onSelectProject: (projectId: string) => void;
   onOpenProjectPrep: (projectId: string) => void;
-  onDuplicateProject: (projectId: string) => void;
-  onDeleteProject: (projectId: string) => void;
+  onDeleteProject: (projectId: string, fullDelete?: boolean) => void;
 }
 
 const STATUS_OPTIONS: ('全部' | ProjectStatus)[] = [
@@ -30,12 +29,22 @@ export function ProjectsWorkspace({
   activeProjectId,
   onSelectProject,
   onOpenProjectPrep,
-  onDuplicateProject,
   onDeleteProject,
 }: ProjectsWorkspaceProps) {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'全部' | ProjectStatus>('全部');
   const [cartridgeFilter, setCartridgeFilter] = useState<string>('全部');
+  const [pendingDeleteProject, setPendingDeleteProject] = useState<Project | null>(null);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [fullDelete, setFullDelete] = useState(false);
+
+  const closeDeleteModal = () => {
+    setPendingDeleteProject(null);
+    setDeleteConfirmInput('');
+    setFullDelete(false);
+  };
+
+  const canConfirmDelete = deleteConfirmInput.trim().toLowerCase() === 'yes';
 
   const filtered = projects.filter((p) => {
     const matchQuery =
@@ -213,18 +222,14 @@ export function ProjectsWorkspace({
 
               <div className="mt-4 pt-3 border-t border-zinc-100 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onDuplicateProject(project.id)}
-                    title="复制项目副本"
-                    className="p-1.5 text-zinc-400 hover:text-zinc-800 rounded-md hover:bg-zinc-100"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                  </button>
                   {projects.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => onDeleteProject(project.id)}
+                      onClick={() => {
+                        setPendingDeleteProject(project);
+                        setDeleteConfirmInput('');
+                        setFullDelete(false);
+                      }}
                       title="删除项目"
                       className="p-1.5 text-zinc-400 hover:text-red-600 rounded-md hover:bg-red-50"
                     >
@@ -261,6 +266,104 @@ export function ProjectsWorkspace({
       {filtered.length === 0 && (
         <div className="bg-white border border-zinc-200 rounded-lg p-10 text-center text-[13px] text-zinc-500">
           没有匹配筛选条件的项目。
+        </div>
+      )}
+
+      {pendingDeleteProject && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-zinc-950/40"
+            onClick={closeDeleteModal}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-project-modal-title"
+            className="relative z-10 w-full max-w-md bg-white border border-zinc-200 rounded-lg shadow-lg overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200">
+              <h2
+                id="delete-project-modal-title"
+                className="text-[15px] font-semibold text-zinc-900"
+              >
+                确认删除项目
+              </h2>
+              <button
+                type="button"
+                onClick={closeDeleteModal}
+                aria-label="关闭弹窗"
+                className="p-1.5 text-zinc-400 hover:text-zinc-800 rounded-md"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!canConfirmDelete) return;
+                onDeleteProject(pendingDeleteProject.id, fullDelete);
+                closeDeleteModal();
+              }}
+              className="p-5 space-y-4"
+            >
+              <p className="text-[13px] leading-relaxed text-zinc-600">
+                即将永久删除项目
+                <span className="font-semibold text-zinc-900">
+                  《{pendingDeleteProject.title}》
+                </span>
+                ，此操作不可撤销。
+              </p>
+
+              <div>
+                <label
+                  htmlFor="delete-project-confirm-input"
+                  className="block text-[12px] font-medium text-zinc-700 mb-1.5"
+                >
+                  请输入 <span className="font-mono text-red-600">yes</span> 以确认删除
+                </label>
+                <input
+                  id="delete-project-confirm-input"
+                  type="text"
+                  autoFocus
+                  value={deleteConfirmInput}
+                  onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                  placeholder="yes"
+                  className="w-full h-9 px-3 text-[13px] bg-white border border-zinc-200 rounded-md focus:outline-none focus:border-red-500"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 text-[12px] text-zinc-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={fullDelete}
+                  onChange={(e) => setFullDelete(e.target.checked)}
+                  className="mt-0.5 rounded border-zinc-300 text-red-600 focus:ring-red-500"
+                />
+                <span>
+                  同时全量删除本地工作区文件及关联的 YoYo 画布数据（默认仅从项目列表中移除）
+                </span>
+              </label>
+
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={closeDeleteModal}
+                  className="h-9 px-3.5 text-[13px] font-medium text-zinc-600 border border-zinc-200 rounded-md hover:bg-zinc-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={!canConfirmDelete}
+                  className="h-9 px-4 text-[13px] font-medium text-white bg-red-600 rounded-md hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  确认删除
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

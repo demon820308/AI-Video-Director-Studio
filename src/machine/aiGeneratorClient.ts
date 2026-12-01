@@ -78,8 +78,8 @@ import {
 import { validateStageArtifact, writeCheckpoint } from './governanceEngine';
 
 export const DEFAULT_AI_MODEL_CONFIG: AIModelConfig = {
-  provider: 'gemini',
-  model: 'gemini-4-hydrogen',
+  provider: 'agy',
+  model: 'gemini-4-neon-medium',
 };
 
 const VALID_SCALES = new Set<ShotScale>(['EWS', 'WS', 'MS', 'MCU', 'CU', 'ECU']);
