@@ -723,9 +723,8 @@ test('applyWritersRoomPrepToProject populates literaryScript, imagerySystem, whi
 
 test('Batch 1.5 (A3/A4/A5/A6): vision vs text-only capability, A4 zero out-of-table states, A5 scene location binding, A6 sub-part folding', () => {
   // A3: Engine vision capability detection
-  assert.equal(isVisionCapableLlmConfig({ provider: 'gemini', model: 'gemini-2.5-flash' }).supported, true);
   assert.equal(isVisionCapableLlmConfig({ provider: 'openai', model: 'gpt-4o' }).supported, true);
-  assert.equal(isVisionCapableLlmConfig({ protocol: 'agy', model: 'gemini-4-hydrogen-medium' }).supported, false);
+  assert.equal(isVisionCapableLlmConfig({ provider: 'anthropic', model: 'claude-sonnet-4-5' }).supported, true);
   assert.equal(isVisionCapableLlmConfig({ provider: 'openai', model: 'deepseek-chat' }).supported, false);
   assert.equal(isVisionCapableLlmConfig({ provider: 'anthropic', model: 'MiniMax-M2.5' }).supported, false);
 
@@ -1539,7 +1538,7 @@ test('runEpisodeStoryboardBatch runs scenes concurrently and preserves scene ord
   );
 });
 
-test('requestAIShotStoryboard skips fetching reference images when provider is agy', async () => {
+test('requestAIShotStoryboard skips fetching reference images when model is text-only', async () => {
   const drama = getCartridgeById('skill-drama-package')!;
   const sc = {
     id: 'SC-01',
@@ -1556,7 +1555,7 @@ test('requestAIShotStoryboard skips fetching reference images when provider is a
     referencedAssetIds: ['loc-1'],
   };
   const withImgProject = {
-    id: 'proj-agy-skip',
+    id: 'proj-text-only-skip',
     title: '跳过图测试',
     aspectRatio: '16:9',
     visualConstitution: {
@@ -1601,15 +1600,15 @@ test('requestAIShotStoryboard skips fetching reference images when provider is a
       assert.equal(body.groundingImages, undefined);
       return new Response(
         JSON.stringify({
-          provider: 'agy',
-          model: 'gemini-2.5-flash',
+          provider: 'openai',
+          model: 'deepseek-chat',
           createdAt: new Date().toISOString(),
           proposal: { summary: 'ok', shots: [] },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    throw new Error(`Unexpected image fetch for agy: ${url}`);
+    throw new Error(`Unexpected image fetch for text-only model: ${url}`);
   }) as typeof fetch;
 
   try {
@@ -1618,7 +1617,7 @@ test('requestAIShotStoryboard skips fetching reference images when provider is a
       episode: withImgProject.episodes[0],
       scene: sc,
       cartridge: drama,
-      aiConfig: { provider: 'agy', model: 'gemini-2.5-flash' },
+      aiConfig: { provider: 'openai', model: 'deepseek-chat' },
     });
     assert.deepEqual(fetchedUrls, ['/api/generate/shots']);
   } finally {

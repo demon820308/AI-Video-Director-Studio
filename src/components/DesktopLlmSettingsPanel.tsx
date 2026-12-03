@@ -15,32 +15,25 @@ import {
   formatTauriError,
   LLM_PROFILE_TEMPLATES,
   testLlmConnectivity,
-  type AgyModelOption,
-  type AgyStatus,
+  type LlmModelOption,
   type LlmConfigStore,
   type LlmProfile,
   type LlmProtocol,
 } from '../lib/llmClient';
 
 const PROTOCOL_LABELS: Record<LlmProtocol, string> = {
-  agy: 'Antigravity CLI',
   openai_compatible: 'OpenAI 兼容',
-  gemini: 'Gemini API',
   anthropic: 'Anthropic 协议',
 };
 
 interface DesktopLlmSettingsPanelProps {
   llmStore?: LlmConfigStore;
-  agyStatus?: AgyStatus | null;
   onSaveLlmStore?: (store: LlmConfigStore) => Promise<void>;
-  onRefreshAgyStatus?: () => Promise<void>;
 }
 
 export function DesktopLlmSettingsPanel({
   llmStore = DEFAULT_LLM_STORE,
-  agyStatus = null,
   onSaveLlmStore,
-  onRefreshAgyStatus,
 }: DesktopLlmSettingsPanelProps) {
   const [selectedProfileId, setSelectedProfileId] = useState<string>(llmStore.activeProfileId);
   const [draftProfile, setDraftProfile] = useState<LlmProfile>(
@@ -52,8 +45,7 @@ export function DesktopLlmSettingsPanel({
   const [showApiKey, setShowApiKey] = useState(false);
   const [llmSaving, setLlmSaving] = useState(false);
   const [llmTesting, setLlmTesting] = useState(false);
-  const [agyRefreshing, setAgyRefreshing] = useState(false);
-  const [fetchedModels, setFetchedModels] = useState<AgyModelOption[]>([]);
+  const [fetchedModels, setFetchedModels] = useState<LlmModelOption[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsNote, setModelsNote] = useState('');
   const [customModelMode, setCustomModelMode] = useState(false);
@@ -71,7 +63,7 @@ export function DesktopLlmSettingsPanel({
   }, [llmStore, selectedProfileId]);
 
   useEffect(() => {
-    if (draftProfile.protocol === 'agy' || !storageAdapter.isDesktop()) {
+    if (!storageAdapter.isDesktop()) {
       return;
     }
     const base = draftProfile.baseUrl.trim();
@@ -251,7 +243,7 @@ export function DesktopLlmSettingsPanel({
     if (!storageAdapter.isDesktop()) {
       setLlmFeedback({
         kind: 'err',
-        text: '当前为浏览器预览模式，请在 Tauri 桌面端测试直连推理与 agy CLI。',
+        text: '当前为浏览器预览模式，请在 Tauri 桌面端测试直连推理。',
       });
       return;
     }
@@ -270,16 +262,6 @@ export function DesktopLlmSettingsPanel({
       });
     } finally {
       setLlmTesting(false);
-    }
-  };
-
-  const handleRefreshAgy = async () => {
-    if (!onRefreshAgyStatus) return;
-    setAgyRefreshing(true);
-    try {
-      await onRefreshAgyStatus();
-    } finally {
-      setAgyRefreshing(false);
     }
   };
 
@@ -466,11 +448,7 @@ export function DesktopLlmSettingsPanel({
                       ...prev,
                       protocol: nextProto,
                       baseUrl:
-                        nextProto === 'agy'
-                          ? ''
-                          : nextProto === 'gemini' && !prev.baseUrl
-                          ? 'https://generativelanguage.googleapis.com/v1beta'
-                          : nextProto === 'anthropic' && !prev.baseUrl
+                        nextProto === 'anthropic' && !prev.baseUrl
                           ? 'https://api.anthropic.com/v1'
                           : nextProto === 'openai_compatible' && !prev.baseUrl
                           ? 'https://api.deepseek.com/v1'
@@ -479,81 +457,12 @@ export function DesktopLlmSettingsPanel({
                   }}
                   className="w-full rounded-md border border-[#DCE1E8] bg-white px-3 py-2 text-xs focus:border-[#18181B] focus:outline-none"
                 >
-                  <option value="agy">Antigravity CLI (agy)</option>
                   <option value="openai_compatible">OpenAI 兼容 (/chat/completions)</option>
                   <option value="anthropic">Anthropic 协议 (/messages)</option>
-                  <option value="gemini">Google Gemini API</option>
                 </select>
               </div>
             </div>
 
-            {draftProfile.protocol === 'agy' ? (
-              <div className="p-4 rounded-lg border border-[#ECEEF2] bg-[#FAFBFD] space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs space-y-0.5">
-                    <div className="font-semibold text-[#111827]">
-                      agy CLI 状态：
-                      {agyStatus?.installed ? (
-                        agyStatus.loggedIn ? (
-                          <span className="text-[#16A34A] ml-1">
-                            已就绪（{agyStatus.models.length} 个可用模型）
-                          </span>
-                        ) : (
-                          <span className="text-[#B45309] ml-1">已安装但未登录</span>
-                        )
-                      ) : (
-                        <span className="text-[#DC2626] ml-1">未检测到 agy CLI</span>
-                      )}
-                    </div>
-                    {agyStatus?.binPath && (
-                      <div className="font-mono text-[11px] text-[#64748B]">{agyStatus.binPath}</div>
-                    )}
-                    {agyStatus?.error && <div className="text-[11px] text-[#B45309]">{agyStatus.error}</div>}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleRefreshAgy}
-                    disabled={agyRefreshing}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] bg-white text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${agyRefreshing ? 'animate-spin' : ''}`} />
-                    <span>刷新 agy 状态</span>
-                  </button>
-                </div>
-
-                <div>
-                  <label htmlFor="agy-model-select" className="block text-xs font-medium text-[#475569] mb-1">
-                    agy 推理模型
-                  </label>
-                  {agyStatus && agyStatus.models.length > 0 ? (
-                    <select
-                      id="agy-model-select"
-                      value={draftProfile.model}
-                      onChange={(e) => setDraftProfile((prev) => ({ ...prev, model: e.target.value }))}
-                      className="w-full rounded-md border border-[#DCE1E8] bg-white px-3 py-2 text-xs text-[#111827] focus:border-[#18181B] focus:outline-none"
-                    >
-                      {!agyStatus.models.some((m) => m.id === draftProfile.model) && draftProfile.model && (
-                        <option value={draftProfile.model}>{draftProfile.model}</option>
-                      )}
-                      {agyStatus.models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label} ({m.id})
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      id="agy-model-select"
-                      type="text"
-                      value={draftProfile.model}
-                      onChange={(e) => setDraftProfile((prev) => ({ ...prev, model: e.target.value }))}
-                      placeholder="例如：gemini-4-hydrogen-medium"
-                      className="w-full rounded-md border border-[#DCE1E8] bg-white px-3 py-2 font-mono text-xs text-[#111827] focus:border-[#18181B] focus:outline-none"
-                    />
-                  )}
-                </div>
-              </div>
-            ) : (
               <div className="space-y-4">
                 <div>
                   <label htmlFor="llm-base-url" className="block text-xs font-medium text-[#475569] mb-1">
@@ -648,7 +557,6 @@ export function DesktopLlmSettingsPanel({
                   {modelsNote && <p className="text-[11px] text-[#64748B] mt-1">{modelsNote}</p>}
                 </div>
               </div>
-            )}
 
             <div className="pt-1">
               <label htmlFor="llm-cost-per-call" className="block text-xs font-medium text-[#475569] mb-1">

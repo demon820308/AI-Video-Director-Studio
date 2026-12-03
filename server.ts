@@ -4,7 +4,15 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { Type } from '@google/genai';
+
+const Type = {
+  OBJECT: 'OBJECT',
+  STRING: 'STRING',
+  ARRAY: 'ARRAY',
+  NUMBER: 'NUMBER',
+  INTEGER: 'INTEGER',
+  BOOLEAN: 'BOOLEAN',
+} as const;
 import {
   callStructuredLlmJson,
   fetchProviderModels,
@@ -170,12 +178,12 @@ export function createServerApp(options?: {
 
   app.get('/api/health', (_req, res) => {
     const providers = getProvidersSummary();
-    const gemini = providers.find((p) => p.id === 'gemini');
+    const defaultProvider = providers.find((p) => p.configured) ?? providers[0];
     res.json({
       ok: true,
       authRequired: true,
       aiConfigured: providers.some((p) => p.configured),
-      model: gemini?.defaultModel ?? 'gemini-4-hydrogen',
+      model: defaultProvider?.defaultModel ?? 'gpt-4.1',
       providers: providers.map((p) => ({
         id: p.id,
         configured: p.configured,
@@ -265,7 +273,7 @@ export function createServerApp(options?: {
       });
 
       res.json({
-        mode: 'gemini',
+        mode: 'llm',
         provider,
         model,
         skillId,
@@ -612,7 +620,7 @@ export function createServerApp(options?: {
 
       res.json({
         mode,
-        source: 'gemini',
+        source: 'llm',
         provider,
         model,
         result: parsed,

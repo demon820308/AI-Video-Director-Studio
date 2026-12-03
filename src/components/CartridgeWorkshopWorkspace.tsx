@@ -281,7 +281,7 @@ export function CartridgeWorkshopWorkspace({
           onRecordMountPointGap(gap);
           setAiProposal({
             mode: aiMode,
-            source: 'gemini',
+            source: 'llm',
             summary: String(r.summary || '检测到挂载点能力缺口，已停止起草。'),
             changes: [],
             budgetPendingCalibration: false,
@@ -1783,7 +1783,7 @@ export function CartridgeWorkshopWorkspace({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-zinc-900 inline-flex items-center gap-1.5">
                     <FileCode2 className="w-4 h-4 text-zinc-600" />
-                    AI 制带提案（{aiProposal.source === 'gemini' ? 'Gemini 规格助手' : '本地中立规格引擎'}）
+                    AI 制带提案（{aiProposal.source === 'llm' ? 'AI 规格助手' : '本地中立规格引擎'}）
                   </span>
                   {aiProposal.budgetPendingCalibration && (
                     <span className="text-[11px] font-semibold text-[#C2410C]">

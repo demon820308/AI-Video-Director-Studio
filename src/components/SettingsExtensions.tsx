@@ -37,7 +37,6 @@ import {
 import { storageAdapter } from '../lib/storageAdapter';
 import {
   DEFAULT_LLM_STORE,
-  type AgyStatus,
   type LlmConfigStore,
 } from '../lib/llmClient';
 import { DesktopLlmSettingsPanel } from './DesktopLlmSettingsPanel';
@@ -61,10 +60,8 @@ interface SettingsExtensionsProps {
   onResetWorkspace: () => void;
   workspaceDir?: string | null;
   llmStore?: LlmConfigStore;
-  agyStatus?: AgyStatus | null;
   onChangeWorkspaceDir?: (dir: string, migrate?: boolean) => Promise<void>;
   onSaveLlmStore?: (store: LlmConfigStore) => Promise<void>;
-  onRefreshAgyStatus?: () => Promise<void>;
 }
 
 interface ProviderDraft {
@@ -74,23 +71,6 @@ interface ProviderDraft {
 }
 
 const FALLBACK_PROVIDERS: AIProviderStatusItem[] = [
-  {
-    id: 'agy',
-    label: 'Antigravity CLI (agy)',
-    protocol: '本机 AGY CLI 推理引擎（免密钥）',
-    configured: false,
-    defaultModel: 'gemini-4-neon-medium',
-    defaultBaseUrl: '',
-    endpointHost: 'local-agy-cli',
-    presetModels: [
-      'gemini-4-neon-medium',
-      'gemini-4-hydrogen-medium',
-      'gemini-4-carbon-medium',
-      'claude-sonnet-5-5-medium',
-    ],
-    requiredEnvVar: '',
-    optionalEnvVars: [],
-  },
   {
     id: 'openai',
     label: 'OpenAI 协议',
@@ -122,13 +102,9 @@ function pickPreferredModel(provider: AIProviderType, models: string[], currentM
     return currentModel;
   }
   const preferredOrder =
-    provider === 'agy'
-      ? ['gemini-4-neon-medium', 'gemini-4-hydrogen-medium', 'claude-sonnet-5-5-medium']
-      : provider === 'openai'
-        ? ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini']
-        : provider === 'anthropic'
-          ? ['claude-sonnet-4-5', 'claude-3-7-sonnet', 'claude-3-5-sonnet']
-          : ['gemini-4-hydrogen', 'gemini-2.5-flash'];
+    provider === 'openai'
+      ? ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini']
+      : ['claude-sonnet-4-5', 'claude-3-7-sonnet', 'claude-3-5-sonnet'];
   for (const hint of preferredOrder) {
     const exact = models.find((m) => m === hint);
     if (exact) return exact;
@@ -156,10 +132,8 @@ export function SettingsExtensions({
   onResetWorkspace,
   workspaceDir = null,
   llmStore = DEFAULT_LLM_STORE,
-  agyStatus = null,
   onChangeWorkspaceDir,
   onSaveLlmStore,
-  onRefreshAgyStatus,
 }: SettingsExtensionsProps) {
   const isDesktop = storageAdapter.isDesktop();
   const [workspaceInput, setWorkspaceInput] = useState(workspaceDir ?? '');
@@ -178,16 +152,6 @@ export function SettingsExtensions({
 
   // Per-provider in-memory drafts (so switching tabs retains URL, key, and model selection)
   const [providerDrafts, setProviderDrafts] = useState<Record<AIProviderType, ProviderDraft>>(() => ({
-    agy: {
-      model: aiModelConfig.provider === 'agy' ? aiModelConfig.model : 'gemini-4-neon-medium',
-      baseUrl: '',
-      apiKey: '',
-    },
-    gemini: {
-      model: aiModelConfig.provider === 'gemini' ? aiModelConfig.model : 'gemini-4-hydrogen',
-      baseUrl: 'https://generativelanguage.googleapis.com',
-      apiKey: aiModelConfig.provider === 'gemini' ? aiModelConfig.apiKey ?? '' : '',
-    },
     openai: {
       model: aiModelConfig.provider === 'openai' ? aiModelConfig.model : 'gpt-4.1',
       baseUrl:
@@ -231,7 +195,7 @@ export function SettingsExtensions({
         setProviderDrafts((prev) => {
           const next = { ...prev };
           for (const item of list) {
-            if (item.id !== 'gemini' && item.defaultBaseUrl) {
+            if (item.defaultBaseUrl) {
               const isStillDefault =
                 !prev[item.id].baseUrl ||
                 prev[item.id].baseUrl === 'https://api.openai.com/v1' ||
@@ -256,7 +220,6 @@ export function SettingsExtensions({
   const providers = providerList.length > 0 ? providerList : FALLBACK_PROVIDERS;
   const activeProviderMeta =
     providers.find((p) => p.id === aiModelConfig.provider) ?? providers[0];
-  const isAgyProvider = aiModelConfig.provider === 'agy';
   const isThirdParty = aiModelConfig.provider === 'openai' || aiModelConfig.provider === 'anthropic';
   const activeDraft = providerDrafts[aiModelConfig.provider];
   const activeBaseUrl = isThirdParty
@@ -274,16 +237,12 @@ export function SettingsExtensions({
     };
     setProviderDrafts((prev) => ({ ...prev, [provider]: nextDraft }));
     setTestResult(null);
-    if (provider === 'agy') {
-      onChangeAIModelConfig({ provider: 'agy', model: nextDraft.model });
-    } else {
-      onChangeAIModelConfig({
-        provider,
-        model: nextDraft.model,
-        baseUrl: nextDraft.baseUrl,
-        apiKey: nextDraft.apiKey,
-      });
-    }
+    onChangeAIModelConfig({
+      provider,
+      model: nextDraft.model,
+      baseUrl: nextDraft.baseUrl,
+      apiKey: nextDraft.apiKey,
+    });
   };
 
   const handleSelectProvider = (providerId: AIProviderType) => {
@@ -292,19 +251,12 @@ export function SettingsExtensions({
     setTestResult(null);
     setModelFetchStatus(null);
     setShowApiKey(false);
-    if (providerId === 'agy') {
-      onChangeAIModelConfig({
-        provider: 'agy',
-        model: savedDraft.model || meta?.defaultModel || 'gemini-4-neon-medium',
-      });
-    } else {
-      onChangeAIModelConfig({
-        provider: providerId,
-        model: savedDraft.model || meta?.defaultModel || '',
-        baseUrl: savedDraft.baseUrl || meta?.defaultBaseUrl || '',
-        apiKey: savedDraft.apiKey || '',
-      });
-    }
+    onChangeAIModelConfig({
+      provider: providerId,
+      model: savedDraft.model || meta?.defaultModel || '',
+      baseUrl: savedDraft.baseUrl || meta?.defaultBaseUrl || '',
+      apiKey: savedDraft.apiKey || '',
+    });
   };
 
   const runFetchModels = useCallback(
@@ -313,7 +265,6 @@ export function SettingsExtensions({
       source: 'auto' | 'manual'
     ) => {
       const targetProvider = targetConfig.provider;
-      if (targetProvider === 'gemini') return;
       setIsFetchingModels(true);
       if (source === 'manual') {
         setModelFetchStatus(null);
@@ -369,7 +320,6 @@ export function SettingsExtensions({
 
   // Auto-fetch model list (debounced 650ms) after user enters an API Key & valid HTTPS URL
   useEffect(() => {
-    if (aiModelConfig.provider === 'agy' || aiModelConfig.provider === 'gemini') return;
     const trimmedKey = (aiModelConfig.apiKey ?? '').trim();
     const effectiveUrl = (
       aiModelConfig.baseUrl ??
@@ -409,10 +359,6 @@ export function SettingsExtensions({
   ]);
 
   const handleManualFetchModels = () => {
-    if (isAgyProvider) {
-      void runFetchModels({ provider: 'agy', model: aiModelConfig.model }, 'manual');
-      return;
-    }
     if (!isThirdParty) return;
     const effectiveUrl = (activeBaseUrl || activeProviderMeta.defaultBaseUrl || '').trim();
     const trimmedKey = activeApiKey.trim();
@@ -493,19 +439,17 @@ export function SettingsExtensions({
         </div>
       )}
 
-      {/* 0. Desktop Multi-Profile + AGY LLM & Media/ComfyUI/Canvas Settings, or Web BYOK */}
+      {/* 0. Desktop Multi-Profile LLM & Media/ComfyUI/Canvas Settings, or Web BYOK */}
       {isDesktop ? (
         <div className="space-y-6">
           <section className="space-y-3">
             <h2 className="text-[14px] font-semibold text-zinc-900 flex items-center gap-2">
               <SlidersHorizontal className="w-4 h-4 text-[#C2410C]" />
-              桌面端多模型与 Antigravity CLI (agy) 推理引擎
+              桌面端多模型推理引擎
             </h2>
             <DesktopLlmSettingsPanel
               llmStore={llmStore}
-              agyStatus={agyStatus}
               onSaveLlmStore={onSaveLlmStore}
-              onRefreshAgyStatus={onRefreshAgyStatus}
             />
           </section>
 
@@ -515,7 +459,7 @@ export function SettingsExtensions({
                 图片 / 视频生成与 ComfyUI 设置已统一至 YoYo 画布端
               </h3>
               <p className="text-[12px] text-zinc-500 mt-0.5">
-                云生成（Muse）与本地生成（ComfyUI / AGY / Gemini Web）切换、ComfyUI 工作流导入与生图/生视频均在画布顶部「ComfyUI / 生成设置」中配置；画布 Agent 与当前桌面端 LLM 共用同一份配置。
+                云生成（Muse）与本地生成（ComfyUI）切换、ComfyUI 工作流导入与生图/生视频均在画布顶部「ComfyUI / 生成设置」中配置；画布 Agent 与当前桌面端 LLM 共用同一份配置。
               </p>
             </div>
             <button
@@ -575,10 +519,10 @@ export function SettingsExtensions({
           <div>
             <h2 className="text-[14px] font-semibold text-zinc-900 flex items-center gap-2">
               <SlidersHorizontal className="w-4 h-4 text-[#C2410C]" />
-              AI 推理模型接入（Antigravity CLI / OpenAI 协议 / Anthropic 协议）
+              AI 推理模型接入（OpenAI 协议 / Anthropic 协议）
             </h2>
             <p className="text-[12px] text-zinc-500 mt-0.5">
-              默认直连本机 Antigravity CLI (agy)，免密钥；也可切换 OpenAI / Anthropic 协议，直接在页面填写接口地址与 API Key。
+              支持 OpenAI / Anthropic 协议，直接在页面填写接口地址与 API Key。
             </p>
           </div>
           <button
@@ -592,22 +536,16 @@ export function SettingsExtensions({
           </button>
         </div>
 
-        {/* 3 Protocol Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        {/* Protocol Cards */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {providers.map((item) => {
             const selected = aiModelConfig.provider === item.id;
-            const hasSessionKey =
-              item.id !== 'agy' && item.id !== 'gemini' && Boolean((providerDrafts[item.id]?.apiKey ?? '').trim());
-            const statusText =
-              item.id === 'agy'
-                ? item.configured
-                  ? '本机 CLI 已就绪'
-                  : '未检测到 agy'
-                : hasSessionKey
-                  ? '当前会话密钥已填'
-                  : item.configured
-                    ? '服务端已配置'
-                    : '待填写密钥';
+            const hasSessionKey = Boolean((providerDrafts[item.id]?.apiKey ?? '').trim());
+            const statusText = hasSessionKey
+              ? '当前会话密钥已填'
+              : item.configured
+                ? '服务端已配置'
+                : '待填写密钥';
             return (
               <button
                 key={item.id}
@@ -640,7 +578,7 @@ export function SettingsExtensions({
           })}
         </div>
 
-        {/* Third-Party Base URL & API Key Form (OpenAI / Anthropic only — never for built-in Gemini) */}
+        {/* Third-Party Base URL & API Key Form */}
         {isThirdParty && (
           <div className="border border-zinc-200 rounded-md p-4 bg-zinc-50/60 space-y-3.5">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
@@ -816,36 +754,15 @@ export function SettingsExtensions({
               />
             </div>
             <p className="text-[11px] text-zinc-500">
-              {isThirdParty
-                ? '在页面填写接口地址与 API Key 后会自动拉取模型列表，也可直接手动输入兼容模型 ID。'
-                : 'Antigravity CLI (agy) 直接复用本机登录态，免配置密钥，可刷新本机可用模型列表或手动指定模型 ID。'}
+              在页面填写接口地址与 API Key 后会自动拉取模型列表，也可直接手动输入兼容模型 ID。
             </p>
           </div>
 
           <div className="lg:col-span-5 border border-zinc-200 rounded-md p-3.5 bg-zinc-50/70 space-y-2 text-[11px] text-zinc-600">
-            <div className="font-semibold text-zinc-900">
-              {isThirdParty ? '页面直填说明' : 'Antigravity CLI (agy) 本机接入'}
+            <div className="font-semibold text-zinc-900">页面直填说明</div>
+            <div className="text-zinc-500">
+              在上方直接输入接口地址与 API Key 即可使用，无需设置环境变量；密钥仅保留在当前页面内存中，刷新页面后需重新输入以保护凭据安全。
             </div>
-            {isAgyProvider ? (
-              <>
-                <div className="text-zinc-600">
-                  无需填写 API Key 或配置环境变量，直接调用本机已登录的 <code className="font-mono text-zinc-900">agy</code> CLI 执行筹备、拆场、拆镜与视觉对账。
-                </div>
-                <button
-                  type="button"
-                  disabled={isFetchingModels}
-                  onClick={handleManualFetchModels}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-zinc-300 bg-white text-zinc-800 text-[12px] font-medium hover:bg-zinc-100 disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isFetchingModels ? 'animate-spin' : ''}`} />
-                  {isFetchingModels ? '拉取中…' : '刷新 agy 模型列表'}
-                </button>
-              </>
-            ) : (
-              <div className="text-zinc-500">
-                在上方直接输入接口地址与 API Key 即可使用，无需设置环境变量；密钥仅保留在当前页面内存中，刷新页面后需重新输入以保护凭据安全。
-              </div>
-            )}
           </div>
         </div>
 

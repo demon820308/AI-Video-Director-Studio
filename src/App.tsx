@@ -100,9 +100,7 @@ import {
 import {
   DEFAULT_LLM_STORE,
   getLlmStore,
-  probeAgyStatus,
   saveLlmStore,
-  type AgyStatus,
   type LlmConfigStore,
 } from './lib/llmClient';
 import { DEFAULT_MEDIA_CONFIG, mediaClient } from './lib/mediaClient';
@@ -151,13 +149,11 @@ function loadAIModelConfig(): AIModelConfig {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AIModelConfig>;
       if (
-        (parsed.provider === 'agy' ||
-          parsed.provider === 'openai' ||
-          parsed.provider === 'anthropic') &&
+        (parsed.provider === 'openai' || parsed.provider === 'anthropic') &&
         typeof parsed.model === 'string'
       ) {
         const baseUrl =
-          parsed.provider !== 'agy' && typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim()
+          typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim()
             ? parsed.baseUrl.trim()
             : undefined;
         return baseUrl
@@ -294,7 +290,6 @@ export default function App() {
   const [aiModelConfig, setAiModelConfig] = useState<AIModelConfig>(() => loadAIModelConfig());
   const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
   const [llmStore, setLlmStore] = useState<LlmConfigStore>(DEFAULT_LLM_STORE);
-  const [agyStatus, setAgyStatus] = useState<AgyStatus | null>(null);
   const [mediaConfig, setMediaConfig] = useState<MediaConfig>(DEFAULT_MEDIA_CONFIG);
   const [mediaJobs, setMediaJobs] = useState<MediaGenerationJob[]>([]);
   const handledMediaJobsRef = useRef<Set<string>>(new Set());
@@ -351,9 +346,7 @@ export default function App() {
       const persisted: Pick<AIModelConfig, 'provider' | 'model' | 'baseUrl'> = {
         provider: aiModelConfig.provider,
         model: aiModelConfig.model,
-        ...(aiModelConfig.provider !== 'agy' && aiModelConfig.provider !== 'gemini' && aiModelConfig.baseUrl?.trim()
-          ? { baseUrl: aiModelConfig.baseUrl.trim() }
-          : {}),
+        ...(aiModelConfig.baseUrl?.trim() ? { baseUrl: aiModelConfig.baseUrl.trim() } : {}),
       };
       localStorage.setItem(STORAGE_KEY_AI_MODEL, JSON.stringify(persisted));
     } catch {
@@ -373,17 +366,15 @@ export default function App() {
     let cancelled = false;
     void (async () => {
       try {
-        const [dir, store, agy, mCfg, cStatus] = await Promise.all([
+        const [dir, store, mCfg, cStatus] = await Promise.all([
           storageAdapter.getWorkspaceDir().catch(() => null),
           getLlmStore().catch(() => DEFAULT_LLM_STORE),
-          probeAgyStatus().catch(() => null),
           mediaClient.getConfig().catch(() => DEFAULT_MEDIA_CONFIG),
           yoyoCanvasClient.getStatus().catch(() => null),
         ]);
         if (cancelled) return;
         if (dir) setWorkspaceDir(dir);
         setLlmStore(store);
-        setAgyStatus(agy);
         setMediaConfig(mCfg);
         if (cStatus) setCanvasStatus(cStatus);
       } catch {
@@ -1496,7 +1487,7 @@ export default function App() {
           skillId: expert.id,
           skillName: expert.name,
           cartridgeId: activeCartridge.manifest.id,
-          mode: 'gemini',
+          mode: 'llm',
           summary: String(r.summary || '专家分析已完成'),
           rationale: String(r.rationale || ''),
           recommendations: Array.isArray(r.recommendations) ? r.recommendations : [],
@@ -3662,7 +3653,6 @@ export default function App() {
               onChangeAIModelConfig={setAiModelConfig}
               workspaceDir={workspaceDir}
               llmStore={llmStore}
-              agyStatus={agyStatus}
               onChangeWorkspaceDir={async (dir, migrate) => {
                 const nextDir = await storageAdapter.setWorkspaceDir(dir, migrate);
                 setWorkspaceDir(nextDir);
@@ -3671,10 +3661,6 @@ export default function App() {
               onSaveLlmStore={async (nextStore) => {
                 const saved = await saveLlmStore(nextStore);
                 setLlmStore(saved);
-              }}
-              onRefreshAgyStatus={async () => {
-                const st = await probeAgyStatus();
-                setAgyStatus(st);
               }}
               onNavigate={setActiveView}
               onUpdateExpertMethod={(expertId, method, enabled) => {

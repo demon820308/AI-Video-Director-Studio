@@ -91,7 +91,7 @@ interface ComfyStatus {
 }
 
 interface ComfyConfig {
-  defaultImageEngine: "muse" | "gemini-web" | "agy" | "comfyui";
+  defaultImageEngine: "muse" | "comfyui";
   defaultVideoEngine: "muse" | "comfyui";
   comfyuiUrl: string;
   comfyuiDir: string;
@@ -486,8 +486,6 @@ export function ComfySetupModal({
               options={[
                 { value: "muse", label: "云生成 (Muse 桥)" },
                 { value: "comfyui", label: "本地生成 (ComfyUI)" },
-                { value: "agy", label: "本地生成 (Nano Banana · AGY)" },
-                { value: "gemini-web", label: "网页生成 (Gemini Web)" },
               ]}
             />
           </div>

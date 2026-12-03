@@ -63,10 +63,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaConfig {
-    pub default_image_engine: String, // "muse" | "gemini-web" | "agy" | "comfyui"
+    pub default_image_engine: String, // "muse" | "comfyui"
     pub default_video_engine: String, // "muse" | "comfyui"
-    pub agy_image_model: String,
-    pub gemini_web_enabled: bool,
     #[serde(default = "default_comfyui_url")]
     pub comfyui_url: String,
     #[serde(default)]
@@ -90,8 +88,6 @@ impl Default for MediaConfig {
         Self {
             default_image_engine: "muse".to_string(),
             default_video_engine: "muse".to_string(),
-            agy_image_model: String::new(),
-            gemini_web_enabled: true,
             comfyui_url: default_comfyui_url(),
             comfyui_dir: String::new(),
             comfyui_auto_launch: true,
@@ -149,31 +145,13 @@ pub struct CreatedBridgeProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GeminiWebStatus {
-    pub browser_found: bool,
-    pub browser_name: Option<String>,
-    pub browser_path: Option<String>,
-    pub logged_in: bool,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GeminiWebLoginResult {
-    pub ok: bool,
-    pub logged_in: bool,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct MediaJob {
     pub job_id: String,
     pub project_id: String,
     pub target_type: String, // "asset" | "shot"
     pub target_id: String,
     pub kind: String,        // "image" | "video"
-    pub engine: String,      // "muse" | "gemini-web" | "agy"
+    pub engine: String,      // "muse" | "comfyui"
     pub bridge_kind: Option<String>, // "direct-image" | "task-image" | "task-video"
     pub status: String,      // "queued" | "claimed" | "running" | "succeeded" | "failed" | "cancelled"
     pub prompt: String,
@@ -197,7 +175,7 @@ pub struct MediaGenSubmitRequest {
     pub target_type: String, // "asset" | "shot"
     pub target_id: String,
     pub kind: String,        // "image" | "video"
-    pub engine: String,      // "muse" | "gemini-web" | "agy"
+    pub engine: String,      // "muse" | "comfyui"
     pub prompt: String,
     pub ratio: Option<String>,
     pub duration_sec: Option<u32>,
@@ -984,91 +962,6 @@ async fn handle_bridge_result(
     write_json_response(stream, 200, json!({ "jobId": job_id, "status": "done" })).await
 }
 
-// ---------- Gemini Web Worker Helper ----------
-
-fn resolve_gemini_worker_script(app: Option<&AppHandle>) -> Result<PathBuf, String> {
-    if let Some(handle) = app {
-        if let Ok(res_dir) = handle.path().resource_dir() {
-            let candidate = res_dir.join("resources").join("gemini-web-worker.mjs");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-            let direct = res_dir.join("gemini-web-worker.mjs");
-            if direct.is_file() {
-                return Ok(direct);
-            }
-        }
-    }
-    let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("resources")
-        .join("gemini-web-worker.mjs");
-    if dev_path.is_file() {
-        return Ok(dev_path);
-    }
-    Err("未找到 gemini-web-worker.mjs 脚本资源".to_string())
-}
-
-fn resolve_js_runtime() -> Result<String, String> {
-    for bin in ["node", "bun"] {
-        let mut cmd = std::process::Command::new(bin);
-        cmd.arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if cmd.status().is_ok_and(|s| s.success()) {
-            return Ok(bin.to_string());
-        }
-    }
-    Err("未检测到 node (>=22) 或 bun 运行时，无法启动 Gemini 网页生图".to_string())
-}
-
-async fn run_gemini_worker(
-    app: Option<&AppHandle>,
-    args: &[String],
-    timeout_sec: u64,
-) -> Result<Value, String> {
-    let runtime = resolve_js_runtime()?;
-    let script = resolve_gemini_worker_script(app)?;
-    let mut cmd = Command::new(&runtime);
-    cmd.arg(&script).args(args);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let child = cmd.spawn().map_err(|e| format!("启动 Gemini Worker 失败: {e}"))?;
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_sec),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| format!("Gemini Worker 执行超时（>{timeout_sec}s）"))?
-    .map_err(|e| format!("等待 Gemini Worker 失败: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let last_line = stdout.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("{}");
-    let val: Value = serde_json::from_str(last_line).map_err(|_| {
-        let err_tail = String::from_utf8_lossy(&output.stderr);
-        format!("Gemini Worker 返回无效 JSON: {} {}", last_line, err_tail.trim())
-    })?;
-    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-        let msg = val
-            .get("error")
-            .and_then(|v| v.as_str())
-            .or_else(|| val.get("message").and_then(|v| v.as_str()))
-            .unwrap_or("Gemini 网页生图失败");
-        return Err(msg.to_string());
-    }
-    Ok(val)
-}
-
 // ---------- Tauri Commands ----------
 
 #[tauri::command]
@@ -1227,54 +1120,6 @@ pub fn import_bridge_json(
 }
 
 #[tauri::command]
-pub async fn get_gemini_web_status(
-    state: State<'_, MediaState>,
-    refresh: Option<bool>,
-) -> Result<GeminiWebStatus, String> {
-    let profile_dir = {
-        let g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
-        g.app_data_dir.join("gemini-web-profile")
-    };
-    let app = state.app.clone();
-    let mut args = vec![
-        "status".to_string(),
-        "--profile-dir".to_string(),
-        profile_dir.to_string_lossy().into_owned(),
-    ];
-    if refresh.unwrap_or(false) {
-        args.push("--refresh".to_string());
-    }
-    let val = run_gemini_worker(app.as_ref(), &args, 30).await?;
-    serde_json::from_value::<GeminiWebStatus>(val).map_err(|e| format!("解析状态失败: {e}"))
-}
-
-#[tauri::command]
-pub async fn start_gemini_web_login(
-    state: State<'_, MediaState>,
-) -> Result<GeminiWebLoginResult, String> {
-    let profile_dir = {
-        let g = state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
-        g.app_data_dir.join("gemini-web-profile")
-    };
-    let app = state.app.clone();
-    let args = vec![
-        "login".to_string(),
-        "--profile-dir".to_string(),
-        profile_dir.to_string_lossy().into_owned(),
-    ];
-    let val = run_gemini_worker(app.as_ref(), &args, 300).await?;
-    Ok(GeminiWebLoginResult {
-        ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
-        logged_in: val.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false),
-        message: val
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("登录流程已结束")
-            .to_string(),
-    })
-}
-
-#[tauri::command]
 pub async fn submit_media_generation(
     ws_state: State<'_, WorkspaceState>,
     media_state: State<'_, MediaState>,
@@ -1348,104 +1193,16 @@ pub async fn submit_media_generation(
         updated_at: ts,
     };
 
-    let (app_data_dir, agy_model, media_cfg) = {
+    let (app_data_dir, media_cfg) = {
         let mut g = media_state.inner.lock().map_err(|_| "lock poisoned".to_string())?;
         if req.engine == "muse" && g.bridge_store.profiles.is_empty() {
             return Err("尚未配置 Muse 云端桥账号，请先在设置中新建或导入 bridge.json".to_string());
         }
         g.jobs.insert(0, job.clone());
-        (
-            g.app_data_dir.clone(),
-            g.config.agy_image_model.clone(),
-            g.config.clone(),
-        )
+        (g.app_data_dir.clone(), g.config.clone())
     };
-    let app = media_state.app.clone();
 
-    if req.engine == "gemini-web" {
-        let st = media_state.inner.clone();
-        let ws = ws_dir.clone();
-        let pid = req.project_id.clone();
-        let jid = job_id.clone();
-        tauri::async_runtime::spawn(async move {
-            let out_dir = app_data_dir.join("gemini-web-out");
-            let dl_dir = app_data_dir.join("gemini-web-downloads");
-            let prof_dir = app_data_dir.join("gemini-web-profile");
-            let mut args = vec![
-                "generate".to_string(),
-                "--profile-dir".to_string(),
-                prof_dir.to_string_lossy().into_owned(),
-                "--download-dir".to_string(),
-                dl_dir.to_string_lossy().into_owned(),
-                "--output-dir".to_string(),
-                out_dir.to_string_lossy().into_owned(),
-                "--prompt".to_string(),
-                prompt,
-                "--ratio".to_string(),
-                ratio,
-                "--name".to_string(),
-                jid.clone(),
-            ];
-            for r in &ref_paths {
-                args.push("--ref".to_string());
-                args.push(r.clone());
-            }
-            let res = run_gemini_worker(app.as_ref(), &args, 180).await.and_then(|val| {
-                let fp = val
-                    .get("filePath")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Gemini Worker 未返回图片路径".to_string())?;
-                let bytes = fs::read(fp).map_err(|e| format!("读取生成图片失败: {e}"))?;
-                let fname = Path::new(fp)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("gemini.png");
-                let imported = import_asset_in_dir(&ws, &pid, fname, &bytes)?;
-                let _ = fs::remove_file(fp);
-                Ok(imported)
-            });
-            if let Ok(mut g) = st.lock() {
-                if let Some(j) = g.jobs.iter_mut().find(|x| x.job_id == jid) {
-                    j.updated_at = now_ms();
-                    match res {
-                        Ok(imp) => {
-                            j.status = "succeeded".to_string();
-                            j.output_storage_key = Some(imp.storage_key);
-                            j.output_file_name = Some(imp.file_name);
-                        }
-                        Err(err) => {
-                            j.status = "failed".to_string();
-                            j.error = Some(err);
-                        }
-                    }
-                }
-            }
-        });
-    } else if req.engine == "agy" {
-        let st = media_state.inner.clone();
-        let ws = ws_dir.clone();
-        let pid = req.project_id.clone();
-        let jid = job_id.clone();
-        tauri::async_runtime::spawn(async move {
-            let res = run_agy_image_job(&ws, &pid, &jid, &prompt, &ratio, &ref_paths, &agy_model).await;
-            if let Ok(mut g) = st.lock() {
-                if let Some(j) = g.jobs.iter_mut().find(|x| x.job_id == jid) {
-                    j.updated_at = now_ms();
-                    match res {
-                        Ok(imp) => {
-                            j.status = "succeeded".to_string();
-                            j.output_storage_key = Some(imp.storage_key);
-                            j.output_file_name = Some(imp.file_name);
-                        }
-                        Err(err) => {
-                            j.status = "failed".to_string();
-                            j.error = Some(err);
-                        }
-                    }
-                }
-            }
-        });
-    } else if req.engine == "comfyui" {
+    if req.engine == "comfyui" {
         let st = media_state.inner.clone();
         let canvas = canvas_state.inner().clone();
         let app_dir = app_data_dir.clone();
@@ -1500,83 +1257,6 @@ pub async fn submit_media_generation(
     }
 
     Ok(job)
-}
-
-async fn run_agy_image_job(
-    ws_dir: &Path,
-    project_id: &str,
-    job_id: &str,
-    prompt: &str,
-    ratio: &str,
-    ref_paths: &[String],
-    model: &str,
-) -> Result<crate::ImportedAssetResponse, String> {
-    let bin = llm::resolve_agy_bin()
-        .ok_or_else(|| "未检测到本机 agy CLI，请先安装并登录 agy".to_string())?;
-    let aspect = normalize_image_ratio(Some(ratio));
-    let ref_section = if ref_paths.is_empty() {
-        "无参考图（纯文生图）。".to_string()
-    } else {
-        format!(
-            "ImagePaths: {}\n参考图片路径列表：\n{}",
-            serde_json::to_string(ref_paths).unwrap_or_default(),
-            ref_paths
-                .iter()
-                .enumerate()
-                .map(|(i, p)| format!("{}. {p}", i + 1))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    };
-    let full_prompt = format!(
-        "请调用 invoke_subagent（TypeName 必须为 \"image-generator\"）生成一张图片，不要修改任何代码文件，也不要跳过生图直接编造路径。\n\n\
-        AspectRatio: {aspect}\nImageName: {job_id}\n{ref_section}\n\n画面描述：{prompt}\n\n\
-        拿到 image-generator 返回的已保存图片绝对路径后，严格返回 JSON：{{\"filePath\": \"<图片绝对路径>\"}}。"
-    );
-    let schema = json!({
-        "type": "object",
-        "properties": { "filePath": { "type": "string" } },
-        "required": ["filePath"]
-    });
-    let mut args = vec![
-        "-p".to_string(),
-        full_prompt,
-        "--output-format".to_string(),
-        "json".to_string(),
-        "--disable-slash-commands".to_string(),
-        "--dangerously-skip-permissions".to_string(),
-        "--print-timeout".to_string(),
-        "180s".to_string(),
-        "--json-schema".to_string(),
-        schema.to_string(),
-    ];
-    if !model.trim().is_empty() {
-        args.push("--model".to_string());
-        args.push(model.trim().to_string());
-    }
-    let (_code, stdout, stderr) = llm::run_agy_command(&bin, &args, 190).await?;
-    let env = llm::parse_agy_envelope(&stdout).ok_or_else(|| {
-        let detail = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
-        format!("agy 生图调用失败：{}", detail.chars().take(240).collect::<String>())
-    })?;
-    if env.status.as_deref() != Some("SUCCESS") {
-        return Err(env.error.unwrap_or_else(|| "agy 生图返回失败".to_string()));
-    }
-    let text = env.response.unwrap_or_default();
-    let structured = env.structured_output.or_else(|| llm::extract_json_from_text(&text));
-    let fp = structured
-        .as_ref()
-        .and_then(|v| v.get("filePath"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && Path::new(s).is_file())
-        .ok_or_else(|| "agy 未返回有效的生成图片路径".to_string())?;
-    let bytes = fs::read(fp).map_err(|e| format!("读取 agy 生成图片失败: {e}"))?;
-    let fname = Path::new(fp)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("agy.png");
-    import_asset_in_dir(ws_dir, project_id, fname, &bytes)
 }
 
 #[tauri::command]

@@ -38,7 +38,7 @@ export function SkillProposalModal({
         <div className="px-5 py-4 border-b border-zinc-200 flex items-start justify-between gap-3">
           <div>
             <div className="text-[11px] font-mono text-zinc-500">
-              {cartridge.manifest.name} · {proposal.mode === 'gemini' ? 'Gemini 专家推理' : '本地规则专家引擎'}
+              {cartridge.manifest.name} · {proposal.mode === 'llm' ? 'AI 专家推理' : '本地规则专家引擎'}
             </div>
             <h2 id="skill-proposal-title" className="text-[15px] font-semibold text-zinc-900 mt-0.5">
               {proposal.skillName} · 提案审阅（人工确认后才写入）

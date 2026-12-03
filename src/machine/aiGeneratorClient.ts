@@ -79,8 +79,8 @@ import {
 import { validateStageArtifact, writeCheckpoint } from './governanceEngine';
 
 export const DEFAULT_AI_MODEL_CONFIG: AIModelConfig = {
-  provider: 'agy',
-  model: 'gemini-4-neon-medium',
+  provider: 'openai',
+  model: 'gpt-4.1',
 };
 
 const VALID_SCALES = new Set<ShotScale>(['EWS', 'WS', 'MS', 'MCU', 'CU', 'ECU']);
@@ -1677,15 +1677,10 @@ export async function requestAIShotStoryboard(params: {
       }).supported;
     } else {
       const cfg = aiConfig ?? DEFAULT_AI_MODEL_CONFIG;
-      // server.ts passes allowVisionFallback: true and callAgyJsonWithRetry drops images in that mode,
-      // so skip reading/uploading base64 reference images for agy.
-      visionSupported =
-        cfg.provider === 'agy'
-          ? false
-          : isVisionCapableLlmConfig({
-              provider: cfg.provider,
-              model: cfg.model,
-            }).supported;
+      visionSupported = isVisionCapableLlmConfig({
+        provider: cfg.provider,
+        model: cfg.model,
+      }).supported;
     }
   }
 

@@ -33,9 +33,7 @@ import {
   type CanvasNode,
 } from "../types";
 import { NODE_DEFAULTS } from "./use-node-ops";
-import { useAgyStatus } from "./use-agy";
 import { useComfyStatus } from "./use-comfy";
-import { useGeminiWebStatus } from "./use-gemini-web";
 
 type Viewport = { x: number; y: number; zoom: number };
 
@@ -79,9 +77,7 @@ export function useGeneration({
   onOpenMaskEditor?: (node: CanvasNode) => void;
 }) {
 const queryClient = useQueryClient();
-const agy = useAgyStatus();
 const comfy = useComfyStatus();
-const geminiWeb = useGeminiWebStatus();
 const [genBusyId, setGenBusyId] = useState<string | null>(null);
 // Node whose generation request is in flight from THIS page (the
 // server's genStatus only becomes visible after the action call
@@ -276,24 +272,16 @@ const runGeneration = useCallback(
       const isVideoGen =
         node.type === "video" ||
         (node.type === "config" && (node.genMode ?? "image") === "video");
-      const hasExplicitEngine = Boolean(agy.status?.nodeEngines?.[node.id]);
+      const hasExplicitEngine = Boolean(comfy.nodeEngines?.[node.id]);
       const defaultEngine = isImageGen
         ? comfy.config?.defaultImageEngine === "comfyui"
           ? "comfyui"
-          : geminiWeb.ready
-            ? "gemini-web"
-            : agy.ready
-              ? "agy"
-              : "muse"
+          : "muse"
         : isVideoGen && comfy.config?.defaultVideoEngine === "comfyui"
           ? "comfyui"
           : "muse";
       const engine = hasExplicitEngine
-        ? agy.effectiveEngineFor(
-            node.id,
-            defaultEngine,
-            isImageGen ? geminiWeb.ready : false,
-          )
+        ? comfy.effectiveEngineFor(node.id, defaultEngine)
         : undefined;
       const nodeInputs =
         buildInputsByNodeId(nodesRef.current, edgesRef.current).get(node.id) ?? [];
@@ -356,12 +344,11 @@ const runGeneration = useCallback(
       }
       setGenBusyId(null);
       setDirectGenId(null);
-      void queryClient.invalidateQueries({ queryKey: ["agy-status"] });
-      void queryClient.invalidateQueries({ queryKey: ["gemini-web-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["comfy-status"] });
       void refreshGraphFromServer();
     }
   },
-  [agy, beginRunFeedback, flushSave, queryClient, refreshGraphFromServer, settleRunFeedback, showToast],
+  [comfy, beginRunFeedback, flushSave, queryClient, refreshGraphFromServer, settleRunFeedback, showToast],
 );
 
 const runTool = useCallback(

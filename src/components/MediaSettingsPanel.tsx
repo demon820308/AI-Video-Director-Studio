@@ -4,31 +4,26 @@ import type {
   BridgeStatus,
   ComfyStatus,
   ComfyWorkflowProfile,
-  GeminiWebStatus,
   MediaConfig,
   MediaEngineId,
 } from '../types/studio';
-import type { AgyStatus } from '../lib/llmClient';
 import { DEFAULT_MEDIA_CONFIG, mediaClient } from '../lib/mediaClient';
 import { storageAdapter } from '../lib/storageAdapter';
 import { yoyoCanvasClient, type CanvasConfig, type CanvasStatus } from '../lib/yoyoCanvasClient';
 import { ComfyWorkflowSection } from './ComfyWorkflowSection';
 
 interface MediaSettingsPanelProps {
-  agyStatus?: AgyStatus | null;
   onConfigChanged?: (cfg: MediaConfig) => void;
 }
 
-export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaSettingsPanelProps) {
+export function MediaSettingsPanel({ onConfigChanged }: MediaSettingsPanelProps) {
   const isDesktop = storageAdapter.isDesktop();
   const [config, setConfig] = useState<MediaConfig>(DEFAULT_MEDIA_CONFIG);
   const [bridge, setBridge] = useState<BridgeStatus | null>(null);
-  const [gemini, setGemini] = useState<GeminiWebStatus | null>(null);
   const [newLabel, setNewLabel] = useState('');
   const [createdToken, setCreatedToken] = useState<string | null>(null);
   const [importPath, setImportPath] = useState('G:\\YoYo-Local-For-Muse\\data\\bridge.json');
   const [busy, setBusy] = useState(false);
-  const [geminiBusy, setGeminiBusy] = useState(false);
   const [canvasConfig, setCanvasConfig] = useState<CanvasConfig>({
     canvasUrl: 'http://127.0.0.1:3737',
     canvasDir: '',
@@ -40,7 +35,7 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
   const [comfyWorkflows, setComfyWorkflows] = useState<ComfyWorkflowProfile[]>([]);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const loadAll = async (refreshGemini = false) => {
+  const loadAll = async () => {
     if (!isDesktop) return;
     try {
       const [cfg, br, cCfg, cSt, cmfSt, cmfWfs] = await Promise.all([
@@ -58,17 +53,13 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
       setComfyStatus(cmfSt);
       setComfyWorkflows(cmfWfs);
       onConfigChanged?.(cfg);
-      mediaClient
-        .getGeminiWebStatus(refreshGemini)
-        .then(setGemini)
-        .catch(() => {});
     } catch (err) {
       setFeedback({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
     }
   };
 
   useEffect(() => {
-    void loadAll(false);
+    void loadAll();
   }, []);
 
   const handleSaveConfig = async (next: MediaConfig) => {
@@ -128,24 +119,10 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
     reader.readAsText(file);
   };
 
-  const handleGeminiLogin = async () => {
-    setGeminiBusy(true);
-    setFeedback(null);
-    try {
-      const res = await mediaClient.startGeminiWebLogin();
-      setFeedback({ kind: res.ok ? 'ok' : 'err', text: res.message });
-      setGemini(await mediaClient.getGeminiWebStatus(true));
-    } catch (err) {
-      setFeedback({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setGeminiBusy(false);
-    }
-  };
-
   if (!isDesktop) {
     return (
       <div className="bg-amber-50 border border-amber-200 rounded-lg p-5 text-sm text-amber-900">
-        当前处于浏览器预览模式。Muse 云端桥、Gemini 网页无头生图与 Agy CLI 生图仅在 Tauri 桌面端应用中可用。
+        当前处于浏览器预览模式。Muse 云端桥与 ComfyUI 本地生图仅在 Tauri 桌面端应用中可用。
       </div>
     );
   }
@@ -173,7 +150,7 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
               <span>YoYo无限画布 · 统一媒体执行底座（3737 端口）</span>
             </h2>
             <p className="text-xs text-[#64748B] mt-0.5">
-              生图、出视频、Muse 云端桥、AGY、Gemini 网页无头版与 ffmpeg 成片合成均统一由 YoYo画布执行。
+              生图、出视频、Muse 云端桥与 ffmpeg 成片合成均统一由 YoYo画布执行。
             </p>
           </div>
           {canvasStatus?.running ? (
@@ -238,7 +215,7 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
           </button>
           <button
             type="button"
-            onClick={() => void loadAll(false)}
+            onClick={() => void loadAll()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] text-xs text-[#334155] hover:bg-[#F8FAFC]"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -258,7 +235,7 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
           </div>
           <button
             type="button"
-            onClick={() => void loadAll(true)}
+            onClick={() => void loadAll()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DCE1E8] text-xs text-[#334155] hover:bg-[#F8FAFC]"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -340,8 +317,6 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
               className="w-full px-3 py-2 text-xs rounded-md border border-[#DCE1E8] bg-white"
             >
               <option value="muse">Muse 云端桥（支持文生图 / 参考图）</option>
-              <option value="gemini-web">Gemini 网页无头版（Chrome / Edge）</option>
-              <option value="agy">Antigravity CLI（Nano Banana）</option>
               <option value="comfyui">本地 ComfyUI（自定义工作流）</option>
             </select>
           </div>
@@ -362,18 +337,6 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
               <option value="comfyui">本地 ComfyUI（自定义视频工作流）</option>
             </select>
           </div>
-
-          <div>
-            <label className="block text-xs font-medium text-[#475569] mb-1">Agy 生图模型（可选留空）</label>
-            <input
-              type="text"
-              value={config.agyImageModel}
-              onChange={(e) => setConfig({ ...config, agyImageModel: e.target.value })}
-              onBlur={() => void handleSaveConfig(config)}
-              placeholder="留空则使用 agy 默认模型"
-              className="w-full px-3 py-2 text-xs rounded-md border border-[#DCE1E8]"
-            />
-          </div>
         </div>
       </div>
 
@@ -382,7 +345,7 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
         comfyStatus={comfyStatus}
         workflows={comfyWorkflows}
         onSaveConfig={handleSaveConfig}
-        onRefresh={() => loadAll(false)}
+        onRefresh={() => loadAll()}
         onFeedback={setFeedback}
       />
 
@@ -535,67 +498,6 @@ export function MediaSettingsPanel({ agyStatus = null, onConfigChanged }: MediaS
               </div>
             ))
           )}
-        </div>
-      </div>
-
-      {/* Gemini Web & Agy */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-[#111827]">Gemini 网页无头版（生图）</h3>
-            <span
-              className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                gemini?.loggedIn
-                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                  : 'bg-slate-100 text-slate-700'
-              }`}
-            >
-              {gemini?.loggedIn ? '已登录可用' : '未登录 / 未检测'}
-            </span>
-          </div>
-          <p className="text-xs text-[#64748B]">
-            浏览器：{gemini?.browserName ?? '未检测到 Chrome/Edge'}
-            {gemini?.lastError ? ` · ${gemini.lastError}` : ''}
-          </p>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={geminiBusy}
-              onClick={() => void handleGeminiLogin()}
-              className="px-3 py-1.5 rounded-md bg-[#18181B] text-white text-xs hover:bg-[#27272A] disabled:opacity-50"
-            >
-              {geminiBusy ? '等待登录中...' : '打开浏览器登录 Gemini'}
-            </button>
-            <button
-              type="button"
-              onClick={() => void mediaClient.getGeminiWebStatus(true).then(setGemini)}
-              className="px-3 py-1.5 rounded-md border border-[#DCE1E8] text-xs text-[#334155] hover:bg-[#F8FAFC]"
-            >
-              验证登录态
-            </button>
-          </div>
-        </div>
-
-        <div className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-[#111827]">Antigravity CLI（Nano Banana 生图）</h3>
-            <span
-              className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                agyStatus?.installed && agyStatus?.loggedIn
-                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                  : 'bg-slate-100 text-slate-700'
-              }`}
-            >
-              {agyStatus?.installed
-                ? agyStatus.loggedIn
-                  ? '已就绪'
-                  : '已安装未登录'
-                : '未检测到 agy'}
-            </span>
-          </div>
-          <p className="text-xs text-[#64748B]">
-            复用本机 `agy` CLI 调用内置 `image-generator` 生成图片（支持参考图融合）。
-          </p>
         </div>
       </div>
     </div>

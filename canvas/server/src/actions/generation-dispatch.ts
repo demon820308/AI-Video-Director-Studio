@@ -171,85 +171,16 @@ async function dispatchLocalImageGeneration(
   node: NodeRow,
   prompt: string,
   refs: GenResource[],
-  provider: "agy" | "gemini-web" | "comfyui",
 ): Promise<GenDispatch> {
-  if (provider === "comfyui") {
-    const comfy = ctx.localComfyui;
-    if (!comfy || !(await comfy.isReady())) {
-      const message = "ComfyUI 未运行或未配置工作流，请先在顶部「ComfyUI」完成配置";
-      await markFailed(db, node.id, message);
-      return { status: "failed", error: message };
-    }
-    const missing = refs.filter((r) => !r.filePath);
-    if (missing.length > 0) {
-      const message = `有 ${missing.length} 张参考图还没同步进项目目录，暂时无法带参考生成`;
-      await markFailed(db, node.id, message);
-      return { status: "failed", error: message };
-    }
-    const project = await getProjectRow(db, node.projectId);
-    const outputDir = project
-      ? expandHome(project.workspaceDir)
-      : expandHome("~/workspace/yoyo-canvas-projects");
-    const ratio = normalizeImageRatio(node.genRatio);
-    const refFilePaths = refs.map((r) => expandHome(r.filePath!));
-    const capability = refFilePaths.length > 0 ? "i2i" : "t2i";
-    const title = node.title ? `${node.title} · ComfyUI` : "ComfyUI 生图";
-    let taskId = "";
-    taskId = comfy.startTask(async ({ signal, taskId: assignedTaskId }) => {
-      try {
-        const produced = await comfy.generate({
-          capability,
-          taskId: assignedTaskId,
-          prompt,
-          ratio,
-          refFilePaths,
-          outputDir,
-          fileNameBase: `cf-${node.id.slice(0, 8)}`,
-          signal,
-        });
-        if (signal.aborted) return;
-        const current = await getNodeRow(db, node.id);
-        if (!current || (current.genStatus !== "working" && current.genStatus !== "queued") || current.genTaskId !== taskId) {
-          return;
-        }
-        const { deliverGeneratedFile } = await import("./generation");
-        await deliverGeneratedFile(ctx, db, { nodeId: node.id, filePath: produced.filePath, title, prompt }, "image");
-      } catch (err) {
-        if (signal.aborted) return;
-        const current = await getNodeRow(db, node.id);
-        if (!current || (current.genStatus !== "working" && current.genStatus !== "queued") || current.genTaskId !== taskId) {
-          return;
-        }
-        await markFailed(db, node.id, err instanceof Error ? err.message : String(err));
-      }
-    });
-    await db
-      .update(schema.canvasNodes)
-      .set({
-        genStatus: "working",
-        genKind: "image",
-        genError: null,
-        genRatio: ratio,
-        genTaskId: taskId,
-        genStartedAt: new Date(),
-        status: "loading",
-        updatedAt: new Date(),
-      })
-      .where(eq(schema.canvasNodes.id, node.id));
-    return { status: "working", error: null };
-  }
-  const client = provider === "agy" ? ctx.localAgy : ctx.localGeminiWeb;
-  if (!client || !(await client.isReady())) {
-    const message =
-      provider === "agy"
-        ? "AGY CLI 尚未部署、登录或启用，请先在顶部「AGY 引擎」完成配置"
-        : "Gemini 网页版尚未登录或启用，请先在顶部「Gemini 网页」完成一键登录";
+  const comfy = ctx.localComfyui;
+  if (!comfy || !(await comfy.isReady())) {
+    const message = "ComfyUI 未运行或未配置工作流，请先在顶部「ComfyUI」完成配置";
     await markFailed(db, node.id, message);
     return { status: "failed", error: message };
   }
   const missing = refs.filter((r) => !r.filePath);
   if (missing.length > 0) {
-    const message = `有 ${missing.length} 张参考图还没同步进项目目录，暂时无法带参考生成；打开画布稍等同步完成后再试`;
+    const message = `有 ${missing.length} 张参考图还没同步进项目目录，暂时无法带参考生成`;
     await markFailed(db, node.id, message);
     return { status: "failed", error: message };
   }
@@ -259,48 +190,35 @@ async function dispatchLocalImageGeneration(
     : expandHome("~/workspace/yoyo-canvas-projects");
   const ratio = normalizeImageRatio(node.genRatio);
   const refFilePaths = refs.map((r) => expandHome(r.filePath!));
-  const label = provider === "agy" ? "Nano Banana" : "Gemini 网页";
-  const prefix = provider === "agy" ? "nb" : "gw";
-  const title = node.title ? `${node.title} · ${label}` : `${label} 生图`;
+  const capability = refFilePaths.length > 0 ? "i2i" : "t2i";
+  const title = node.title ? `${node.title} · ComfyUI` : "ComfyUI 生图";
   let taskId = "";
-  taskId = client.startTask(async ({ signal }) => {
+  taskId = comfy.startTask(async ({ signal, taskId: assignedTaskId }) => {
     try {
-      const produced = await client.generateImage({
+      const produced = await comfy.generate({
+        capability,
+        taskId: assignedTaskId,
         prompt,
         ratio,
         refFilePaths,
         outputDir,
-        fileNameBase: `${prefix}-${node.id.slice(0, 8)}`,
+        fileNameBase: `cf-${node.id.slice(0, 8)}`,
         signal,
       });
       if (signal.aborted) return;
       const current = await getNodeRow(db, node.id);
-      if (
-        !current ||
-        (current.genStatus !== "working" && current.genStatus !== "queued") ||
-        current.genTaskId !== taskId
-      ) {
+      if (!current || (current.genStatus !== "working" && current.genStatus !== "queued") || current.genTaskId !== taskId) {
         return;
       }
       const { deliverGeneratedFile } = await import("./generation");
-      await deliverGeneratedFile(
-        ctx,
-        db,
-        { nodeId: node.id, filePath: produced.filePath, title, prompt },
-        "image",
-      );
+      await deliverGeneratedFile(ctx, db, { nodeId: node.id, filePath: produced.filePath, title, prompt }, "image");
     } catch (err) {
       if (signal.aborted) return;
       const current = await getNodeRow(db, node.id);
-      if (
-        !current ||
-        (current.genStatus !== "working" && current.genStatus !== "queued") ||
-        current.genTaskId !== taskId
-      ) {
+      if (!current || (current.genStatus !== "working" && current.genStatus !== "queued") || current.genTaskId !== taskId) {
         return;
       }
-      const message = err instanceof Error ? err.message : String(err);
-      await markFailed(db, node.id, message);
+      await markFailed(db, node.id, err instanceof Error ? err.message : String(err));
     }
   });
   await db
@@ -319,11 +237,12 @@ async function dispatchLocalImageGeneration(
   return { status: "working", error: null };
 }
 
+
 export async function dispatchImageGeneration(
   ctx: Ctx,
   db: Db,
   node: NodeRow,
-  engineOverride?: "muse" | "agy" | "gemini-web" | "comfyui",
+  engineOverride?: "muse" | "comfyui",
   maskMode?: MaskEditMode,
 ): Promise<GenDispatch> {
   const rawPrompt = nodeOwnPrompt(node);
@@ -344,29 +263,18 @@ export async function dispatchImageGeneration(
   }
   await ensureRefFilesSynced(ctx, db, node.projectId, context.imageRefs);
   const comfyDefaults = ctx.localComfyui?.getDefaultEngines?.();
-  const agyReady = Boolean(ctx.localAgy && (await ctx.localAgy.isReady()));
-  const gwebReady = Boolean(
-    ctx.localGeminiWeb && (await ctx.localGeminiWeb.isReady()),
-  );
-  const fallbackEngine = gwebReady
-    ? "gemini-web"
-    : agyReady
-      ? "agy"
-      : "muse";
-  const defaultEngine =
-    comfyDefaults?.image === "comfyui" ? "comfyui" : fallbackEngine;
+  const defaultEngine = comfyDefaults?.image === "comfyui" ? "comfyui" : "muse";
   const engine =
     engineOverride ??
-    ctx.localAgy?.getNodeEngine(node.id, defaultEngine) ??
+    ctx.localNodeEngines?.getNodeEngine(node.id, defaultEngine) ??
     defaultEngine;
-  if (engine === "agy" || engine === "gemini-web" || engine === "comfyui") {
+  if (engine === "comfyui") {
     return dispatchLocalImageGeneration(
       ctx,
       db,
       node,
       context.prompt,
       context.imageRefs,
-      engine,
     );
   }
   const ratio = normalizeImageRatio(node.genRatio);
@@ -481,7 +389,7 @@ export type VideoDispatchOverride = {
   prompt?: string;
   extraImageRefs?: GenResource[];
   genRatio?: string | null;
-  engineOverride?: "muse" | "agy" | "gemini-web" | "comfyui";
+  engineOverride?: "muse" | "comfyui";
 };
 
 /** The single video-generation path: always a background task;
@@ -514,7 +422,7 @@ export async function dispatchVideoGeneration(
   const videoDefault = comfyDefaults?.video === "comfyui" ? "comfyui" : "muse";
   const pickedEngine =
     override?.engineOverride ??
-    ctx.localAgy?.getNodeEngine(node.id, videoDefault) ??
+    ctx.localNodeEngines?.getNodeEngine(node.id, videoDefault) ??
     videoDefault;
   if (pickedEngine === "comfyui") {
     const comfy = ctx.localComfyui;
@@ -686,7 +594,6 @@ async function dispatchConfigText(
   ctx: Ctx,
   db: Db,
   node: NodeRow,
-  engineOverride?: "muse" | "agy" | "gemini-web",
 ): Promise<GenDispatch> {
   const rawPrompt = nodeOwnPrompt(node);
   const context = await buildGenerationContext(db, node, rawPrompt);
@@ -694,79 +601,6 @@ async function dispatchConfigText(
     const message = "请先在配置节点里填写提示词，或连入文字节";
     await markFailed(db, node.id, message);
     return { status: "failed", error: message };
-  }
-  const defaultEngine =
-    node.type === "image" && ctx.localAgy && (await ctx.localAgy.isReady())
-      ? "agy"
-      : "muse";
-  const engine =
-    engineOverride ??
-    ctx.localAgy?.getNodeEngine(node.id, defaultEngine) ??
-    defaultEngine;
-  if (engine === "agy") {
-    if (!ctx.localAgy || !(await ctx.localAgy.isReady())) {
-      const message =
-        "AGY CLI 尚未部署、登录或启用，请先在顶部「AGY 引擎」完成配置";
-      await markFailed(db, node.id, message);
-      return { status: "failed", error: message };
-    }
-    let taskId = "";
-    taskId = ctx.localAgy.startTask(async ({ signal }) => {
-      try {
-        const res = await ctx.localAgy!.completeText({
-          prompt: [
-            `任务要求：${context.prompt}`,
-            `只输出正文，不要解释你的写作过程。`,
-          ].join("\n\n"),
-          system: "你是一位文字创作者，按用户的要求直接产出可用的文字成品",
-          timeoutMs: INFERENCE_TIMEOUT_SECS * 1000,
-          signal,
-        });
-        if (signal.aborted) return;
-        const current = await getNodeRow(db, node.id);
-        if (
-          !current ||
-          (current.genStatus !== "working" && current.genStatus !== "queued") ||
-          current.genTaskId !== taskId
-        ) {
-          return;
-        }
-        await attachResultNode(db, current, {
-          type: "text",
-          mediaBlobKey: null,
-          mimeType: null,
-          filePath: null,
-          title: current.title ? `${current.title} · 文本` : "生成文本",
-          content: res.text,
-          prompt: res.text,
-        });
-      } catch (err) {
-        if (signal.aborted) return;
-        const current = await getNodeRow(db, node.id);
-        if (
-          !current ||
-          (current.genStatus !== "working" && current.genStatus !== "queued") ||
-          current.genTaskId !== taskId
-        ) {
-          return;
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        await markFailed(db, node.id, message);
-      }
-    });
-    await db
-      .update(schema.canvasNodes)
-      .set({
-        genStatus: "working",
-        genKind: "text",
-        genError: null,
-        genTaskId: taskId,
-        genStartedAt: new Date(),
-        status: "loading",
-        updatedAt: new Date(),
-      })
-      .where(eq(schema.canvasNodes.id, node.id));
-    return { status: "working", error: null };
   }
   try {
     const result = await ctx.inference.complete(
@@ -817,11 +651,11 @@ export async function dispatchConfigGeneration(
   ctx: Ctx,
   db: Db,
   node: NodeRow,
-  engineOverride?: "muse" | "agy" | "gemini-web" | "comfyui",
+  engineOverride?: "muse" | "comfyui",
   maskMode?: MaskEditMode,
 ): Promise<GenDispatch> {
   const mode = node.genMode ?? "image";
-  if (mode === "text") return dispatchConfigText(ctx, db, node, engineOverride as any);
+  if (mode === "text") return dispatchConfigText(ctx, db, node);
   if (mode === "audio") return dispatchAudioGeneration(ctx, db, node);
   if (mode === "video") return dispatchVideoGeneration(ctx, db, node, { engineOverride });
   return dispatchImageGeneration(ctx, db, node, engineOverride, maskMode);
@@ -832,11 +666,11 @@ export async function dispatchGeneration(
   db: Db,
   node: NodeRow,
   kind: "image" | "video" | "audio" | "text",
-  engineOverride?: "muse" | "agy" | "gemini-web" | "comfyui",
+  engineOverride?: "muse" | "comfyui",
 ): Promise<GenDispatch> {
   if (kind === "video") return dispatchVideoGeneration(ctx, db, node, { engineOverride });
   if (kind === "audio") return dispatchAudioGeneration(ctx, db, node);
-  if (kind === "text") return dispatchConfigText(ctx, db, node, engineOverride as any);
+  if (kind === "text") return dispatchConfigText(ctx, db, node);
   return dispatchImageGeneration(ctx, db, node, engineOverride);
 }
 

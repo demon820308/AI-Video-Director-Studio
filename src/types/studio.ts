@@ -892,7 +892,7 @@ export interface SkillProposal {
   skillId: string;
   skillName: string;
   cartridgeId: string;
-  mode: 'gemini' | 'local_engine';
+  mode: 'llm' | 'local_engine';
   summary: string;
   rationale: string;
   recommendations: SkillRecommendation[];
@@ -906,7 +906,7 @@ export interface SkillExecutionRecord {
   skillId: string;
   skillName: string;
   cartridgeId: string;
-  mode: 'gemini' | 'local_engine';
+  mode: 'llm' | 'local_engine';
   targetLabel: string;
   summary: string;
   appliedCount: number;
@@ -1123,7 +1123,7 @@ export interface AICartridgeChangeItem {
 
 export interface AICartridgeProposal {
   mode: AICartridgeAssistMode;
-  source: 'gemini' | 'local_spec_engine';
+  source: 'llm' | 'local_spec_engine';
   summary: string;
   clarifyingQuestions?: { id: string; question: string; placeholder: string }[];
   changes: AICartridgeChangeItem[];
@@ -1282,7 +1282,7 @@ export interface LlmImageAttachment {
   base64: string;
 }
 
-export type AIProviderType = 'agy' | 'gemini' | 'openai' | 'anthropic';
+export type AIProviderType = 'openai' | 'anthropic';
 
 export interface AIModelConfig {
   provider: AIProviderType;
@@ -1331,13 +1331,11 @@ export interface CanvasBinding {
   lastSyncedAt?: string;
 }
 
-export type MediaEngineId = 'muse' | 'gemini-web' | 'agy' | 'comfyui';
+export type MediaEngineId = 'muse' | 'comfyui';
 
 export interface MediaConfig {
   defaultImageEngine: MediaEngineId;
   defaultVideoEngine: 'muse' | 'comfyui';
-  agyImageModel: string;
-  geminiWebEnabled: boolean;
   comfyuiUrl: string;
   comfyuiDir: string;
   comfyuiAutoLaunch: boolean;
@@ -1496,14 +1494,6 @@ export interface BridgeStatus {
   activeProfileId: string | null;
   profiles: BridgeProfilePublic[];
   tunnelHostname: string | null;
-}
-
-export interface GeminiWebStatus {
-  browserFound: boolean;
-  browserName: string | null;
-  browserPath: string | null;
-  loggedIn: boolean;
-  lastError: string | null;
 }
 
 export interface MediaGenerationJob {

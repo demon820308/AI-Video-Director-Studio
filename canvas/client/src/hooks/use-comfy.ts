@@ -1,9 +1,11 @@
 import { useCallback } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+export type LocalNodeEngine = "muse" | "comfyui";
+
 export type ComfyMediaConfig = {
-  defaultImageEngine: "muse" | "gemini-web" | "agy" | "comfyui";
-  defaultVideoEngine: "muse" | "comfyui";
+  defaultImageEngine: LocalNodeEngine;
+  defaultVideoEngine: LocalNodeEngine;
   comfyuiUrl: string;
   comfyuiDir: string;
   comfyuiAutoLaunch: boolean;
@@ -28,13 +30,15 @@ type ComfyStateSnapshot = {
   config: ComfyMediaConfig;
   status: ComfyStatus;
   workflowCount: number;
+  nodeEngines: Record<string, LocalNodeEngine>;
 };
 
 async function fetchComfySnapshot(): Promise<ComfyStateSnapshot> {
-  const [statusRes, configRes, wfRes] = await Promise.all([
+  const [statusRes, configRes, wfRes, neRes] = await Promise.all([
     fetch("/comfyui/status"),
     fetch("/comfyui/config"),
     fetch("/comfyui/workflows"),
+    fetch("/node-engines").catch(() => null),
   ]);
   if (!statusRes.ok || !configRes.ok || !wfRes.ok) {
     throw new Error("获取 ComfyUI 状态失败");
@@ -42,10 +46,14 @@ async function fetchComfySnapshot(): Promise<ComfyStateSnapshot> {
   const status = (await statusRes.json()) as ComfyStatus;
   const config = (await configRes.json()) as ComfyMediaConfig;
   const wfJson = (await wfRes.json()) as { workflows?: unknown[] };
+  const neJson = neRes && neRes.ok
+    ? ((await neRes.json().catch(() => ({}))) as { nodeEngines?: Record<string, LocalNodeEngine> })
+    : {};
   return {
     config,
     status,
     workflowCount: Array.isArray(wfJson.workflows) ? wfJson.workflows.length : 0,
+    nodeEngines: neJson.nodeEngines ?? {},
   };
 }
 
@@ -101,12 +109,44 @@ export function useComfyStatus() {
     [queryClient],
   );
 
+  const nodeEngines = snapshot?.nodeEngines ?? {};
+
+  const effectiveEngineFor = useCallback(
+    (nodeId: string, defaultEngine: LocalNodeEngine = "muse"): LocalNodeEngine => {
+      const explicit = nodeEngines[nodeId];
+      if (explicit === "comfyui" || explicit === "muse") return explicit;
+      return defaultEngine;
+    },
+    [nodeEngines],
+  );
+
+  const setNodeEngine = useCallback(
+    async (nodeId: string, engine: LocalNodeEngine) => {
+      queryClient.setQueryData<ComfyStateSnapshot | undefined>(
+        ["comfy-status"],
+        (prev) => (prev ? { ...prev, nodeEngines: { ...prev.nodeEngines, [nodeId]: engine } } : prev),
+      );
+      const res = await fetch("/node-engines", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nodeId, engine }),
+      });
+      if (!res.ok) {
+        await queryClient.invalidateQueries({ queryKey: ["comfy-status"] });
+      }
+    },
+    [queryClient],
+  );
+
   return {
     config,
     status,
     workflowCount,
     ready,
     isLocalMode,
+    nodeEngines,
+    effectiveEngineFor,
+    setNodeEngine,
     refresh,
     setLocalMode,
   };
@@ -116,38 +156,15 @@ export function buildNodeEngineOptions(params: {
   mode: "image" | "video" | "text" | "audio";
   comfyLocalMode: boolean;
   comfyReady: boolean;
-  agyReady: boolean;
-  agyShortModelName: string;
-  geminiWebReady: boolean;
-  effectiveEngine: "muse" | "agy" | "gemini-web" | "comfyui";
+  effectiveEngine: LocalNodeEngine;
 }): { value: string; label: string; disabled?: boolean }[] {
-  const {
-    mode,
-    comfyLocalMode,
-    comfyReady,
-    agyReady,
-    agyShortModelName,
-    geminiWebReady,
-    effectiveEngine,
-  } = params;
+  const { mode, comfyLocalMode, comfyReady, effectiveEngine } = params;
 
-  const labelFor = (eng: string): string => {
+  const labelFor = (eng: LocalNodeEngine): string => {
     if (eng === "comfyui") {
       return comfyLocalMode ? "本地生成 (ComfyUI · 默认)" : "本地生成 (ComfyUI)";
     }
-    if (eng === "agy") {
-      return mode === "image"
-        ? `Nano Banana · AGY${!comfyLocalMode && !geminiWebReady && agyReady ? "（默认）" : ""}`
-        : agyReady
-          ? `${agyShortModelName} · AGY`
-          : "AGY";
-    }
-    if (eng === "gemini-web") {
-      return `Gemini 网页版 (Pro)${!comfyLocalMode && geminiWebReady ? "（默认）" : ""}`;
-    }
-    return mode === "image" && !comfyLocalMode && (agyReady || geminiWebReady)
-      ? "Muse 桥"
-      : "Muse 桥（默认）";
+    return "Muse 桥（默认）";
   };
 
   if (comfyLocalMode && (mode === "image" || mode === "video")) {
@@ -160,33 +177,11 @@ export function buildNodeEngineOptions(params: {
     return opts;
   }
 
-  if (mode === "video") {
-    const opts: { value: string; label: string; disabled?: boolean }[] = [
-      { value: "muse", label: "Muse 桥（默认）" },
-    ];
-    if (comfyReady || effectiveEngine === "comfyui") {
-      opts.push({ value: "comfyui", label: labelFor("comfyui") });
-    }
-    return opts;
-  }
-
   const opts: { value: string; label: string; disabled?: boolean }[] = [
-    { value: "muse", label: labelFor("muse") },
-    {
-      value: "agy",
-      label: `${labelFor("agy")}${!agyReady ? "（未就绪）" : ""}`,
-      disabled: !agyReady,
-    },
+    { value: "muse", label: "Muse 桥（默认）" },
   ];
-  if (mode === "image") {
-    opts.push({
-      value: "gemini-web",
-      label: `Gemini 网页版 (Pro)${geminiWebReady ? "（默认）" : "（需登录）"}`,
-      disabled: !geminiWebReady,
-    });
-    if (comfyReady || effectiveEngine === "comfyui") {
-      opts.push({ value: "comfyui", label: labelFor("comfyui") });
-    }
+  if ((mode === "image" || mode === "video") && (comfyReady || effectiveEngine === "comfyui")) {
+    opts.push({ value: "comfyui", label: labelFor("comfyui") });
   }
   return opts;
 }

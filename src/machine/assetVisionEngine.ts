@@ -1135,7 +1135,7 @@ export function validateAssetGranularity(
 
 /**
  * A3: Determines whether the user's configured provider + model supports multimodal vision input.
- * Text-only engines (e.g. deepseek-chat, MiniMax-M2.5, agy CLI, qwen-plus) run on A2 visual fact sheet route.
+ * Text-only engines (e.g. deepseek-chat, MiniMax-M2.5, qwen-plus) run on A2 visual fact sheet route.
  */
 export function isVisionCapableLlmConfig(config: {
   provider?: string;
@@ -1145,15 +1145,8 @@ export function isVisionCapableLlmConfig(config: {
   const protocol = (config.protocol || config.provider || '').trim().toLowerCase();
   const model = (config.model || '').trim().toLowerCase();
 
-  if (protocol === 'agy') {
-    return {
-      supported: false,
-      reason: 'Antigravity CLI (agy) 当前仅支持文本输入，拆镜自动走 A2 视觉事实表主路线',
-    };
-  }
-
   const explicitlyTextOnly =
-    /deepseek|minimax|qwen-(?:plus|max|turbo|long)|glm-4-(?:air|flash|plus)(?!v)|o1-mini|gemini-1\.0-pro/.test(
+    /deepseek|minimax|qwen-(?:plus|max|turbo|long)|glm-4-(?:air|flash|plus)(?!v)|o1-mini/.test(
       model
     );
   if (explicitlyTextOnly) {
@@ -1164,8 +1157,7 @@ export function isVisionCapableLlmConfig(config: {
   }
 
   const explicitlyVision =
-    protocol === 'gemini' ||
-    /gemini|gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-4-vision|o1|o3|o4|claude-3|claude-sonnet-4|claude-opus-4|claude-haiku-4|vl|vision|pixtral|llava|internvl|glm-4v|minicpm-v/.test(
+    /gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-4-vision|o1|o3|o4|claude-3|claude-sonnet-4|claude-opus-4|claude-haiku-4|vl|vision|pixtral|llava|internvl|glm-4v|minicpm-v/.test(
       model
     );
 

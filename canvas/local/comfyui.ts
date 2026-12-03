@@ -98,7 +98,7 @@ export type ComfyWorkflowProfile = {
 };
 
 export type ComfyMediaConfig = {
-  defaultImageEngine: "muse" | "gemini-web" | "agy" | "comfyui";
+  defaultImageEngine: "muse" | "comfyui";
   defaultVideoEngine: "muse" | "comfyui";
   comfyuiUrl: string;
   comfyuiDir: string;
@@ -273,7 +273,8 @@ export function loadComfyMediaConfig(): ComfyMediaConfig {
     if (existsSync(MEDIA_CONFIG_PATH)) {
       const raw = JSON.parse(readFileSync(MEDIA_CONFIG_PATH, "utf8")) as Partial<ComfyMediaConfig>;
       return {
-        defaultImageEngine: raw.defaultImageEngine ?? DEFAULT_CFG.defaultImageEngine,
+        defaultImageEngine:
+          raw.defaultImageEngine === "comfyui" ? "comfyui" : DEFAULT_CFG.defaultImageEngine,
         defaultVideoEngine: raw.defaultVideoEngine ?? DEFAULT_CFG.defaultVideoEngine,
         comfyuiUrl: normalizeUrl(raw.comfyuiUrl),
         comfyuiDir: raw.comfyuiDir ?? "",

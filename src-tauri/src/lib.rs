@@ -544,12 +544,6 @@ pub fn run() {
                 write_lock: Mutex::new(()),
             });
             let llm_state = llm::LlmState::load(llm_config_path);
-            if let Some(active) = llm_state.active_profile_snapshot() {
-                let daemon = llm_state.agy_daemon.clone();
-                tauri::async_runtime::spawn(async move {
-                    daemon.sync_with_profile(&active).await;
-                });
-            }
             app.manage(llm_state);
             app.manage(canvas_state.clone());
             app.manage(media_state.clone());
@@ -577,7 +571,6 @@ pub fn run() {
             delete_asset_file,
             llm::get_llm_config,
             llm::save_llm_config,
-            llm::probe_agy_status,
             llm::fetch_llm_models,
             llm::llm_complete,
             media::get_media_config,
@@ -587,8 +580,6 @@ pub fn run() {
             media::activate_bridge_profile,
             media::delete_bridge_profile,
             media::import_bridge_json,
-            media::get_gemini_web_status,
-            media::start_gemini_web_login,
             media::submit_media_generation,
             media::list_media_jobs,
             media::cancel_media_job,

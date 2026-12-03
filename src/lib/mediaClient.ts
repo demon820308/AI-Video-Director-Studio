@@ -7,7 +7,6 @@ import type {
   ComfySlotBindings,
   ComfyStatus,
   ComfyWorkflowProfile,
-  GeminiWebStatus,
   MediaConfig,
   MediaEngineId,
   MediaGenerationJob,
@@ -17,8 +16,6 @@ import { formatTauriError } from './llmClient';
 export const DEFAULT_MEDIA_CONFIG: MediaConfig = {
   defaultImageEngine: 'muse',
   defaultVideoEngine: 'muse',
-  agyImageModel: '',
-  geminiWebEnabled: true,
   comfyuiUrl: 'http://127.0.0.1:8188',
   comfyuiDir: '',
   comfyuiAutoLaunch: true,
@@ -40,7 +37,7 @@ export interface MediaGenSubmitInput {
 
 function assertDesktop(): void {
   if (!isTauri()) {
-    throw new Error('本地媒体生成（Muse 云端桥 / Gemini 网页版 / Agy）仅在桌面端应用中可用。');
+    throw new Error('本地媒体生成（Muse 云端桥 / ComfyUI）仅在桌面端应用中可用。');
   }
 }
 
@@ -82,16 +79,6 @@ export const mediaClient = {
   async importBridgeJson(pathOrJson: string): Promise<BridgeStatus> {
     assertDesktop();
     return invoke<BridgeStatus>('import_bridge_json', { pathOrJson });
-  },
-
-  async getGeminiWebStatus(refresh = false): Promise<GeminiWebStatus> {
-    assertDesktop();
-    return invoke<GeminiWebStatus>('get_gemini_web_status', { refresh });
-  },
-
-  async startGeminiWebLogin(): Promise<{ ok: boolean; loggedIn: boolean; message: string }> {
-    assertDesktop();
-    return invoke<{ ok: boolean; loggedIn: boolean; message: string }>('start_gemini_web_login');
   },
 
   async submitGeneration(req: MediaGenSubmitInput): Promise<MediaGenerationJob> {

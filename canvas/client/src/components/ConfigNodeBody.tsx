@@ -19,9 +19,7 @@ import {
 } from "../types";
 import { CustomSelect } from "./CustomSelect";
 import { IconCheck, IconPlay } from "../icons";
-import { useAgyStatus, type AgyEngine } from "../hooks/use-agy";
-import { buildNodeEngineOptions, useComfyStatus } from "../hooks/use-comfy";
-import { useGeminiWebStatus } from "../hooks/use-gemini-web";
+import { buildNodeEngineOptions, useComfyStatus, type LocalNodeEngine } from "../hooks/use-comfy";
 
 /** 生成配置 node body, structured after the user's spec sheet: mode
  * tabs on top, live reference-count chips (counted from the node's
@@ -52,31 +50,13 @@ export function ConfigNodeBody({
   onStopNode: (node: CanvasNode) => void;
   onOpenComposer: (node: CanvasNode) => void;
 }) {
-  const agy = useAgyStatus();
   const comfy = useComfyStatus();
-  const geminiWeb = useGeminiWebStatus();
   const mode: GenMode = node.genMode ?? "image";
-  const supportsEngineSwitch = mode === "image" || mode === "text" || mode === "video";
-  const defaultEngine: AgyEngine =
-    mode === "image"
-      ? comfy.isLocalMode
-        ? "comfyui"
-        : geminiWeb.ready
-          ? "gemini-web"
-          : agy.ready
-            ? "agy"
-            : "muse"
-      : mode === "video"
-        ? comfy.isLocalMode
-          ? "comfyui"
-          : "muse"
-        : "muse";
-  const engine: AgyEngine = supportsEngineSwitch
-    ? agy.effectiveEngineFor(
-        node.id,
-        defaultEngine,
-        mode === "image" ? geminiWeb.ready : false,
-      )
+  const supportsEngineSwitch = mode === "image" || mode === "video";
+  const defaultEngine: LocalNodeEngine =
+    (mode === "image" || mode === "video") && comfy.isLocalMode ? "comfyui" : "muse";
+  const engine: LocalNodeEngine = supportsEngineSwitch
+    ? comfy.effectiveEngineFor(node.id, defaultEngine)
     : "muse";
   const textCount = inputs.filter((n) => n.type === "text").length;
   const imageCount = inputs.filter((n) => n.type === "image").length;
@@ -157,15 +137,12 @@ export function ConfigNodeBody({
             <CustomSelect
               ariaLabel="选择生成通道"
               value={engine}
-              onChange={(next) => void agy.setNodeEngine(node.id, next as AgyEngine)}
+              onChange={(next) => void comfy.setNodeEngine(node.id, next as LocalNodeEngine)}
               className="w-auto max-w-[165px] rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[11px]"
               options={buildNodeEngineOptions({
                 mode,
                 comfyLocalMode: comfy.isLocalMode,
                 comfyReady: comfy.ready,
-                agyReady: agy.ready,
-                agyShortModelName: agy.shortModelName,
-                geminiWebReady: geminiWeb.ready,
                 effectiveEngine: engine,
               })}
             />

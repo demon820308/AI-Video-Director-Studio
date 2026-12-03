@@ -1,10 +1,4 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { GoogleGenAI } from '@google/genai';
-
-export type AIProviderType = 'agy' | 'gemini' | 'openai' | 'anthropic';
+export type AIProviderType = 'openai' | 'anthropic';
 
 export interface LlmImageInput {
   label?: string;
@@ -174,126 +168,14 @@ export class InvalidAIConfigError extends Error {
 }
 
 const DEFAULT_MODELS: Record<AIProviderType, string> = {
-  agy: 'gemini-4-neon-medium',
-  gemini: 'gemini-4-hydrogen',
   openai: 'gpt-4.1',
   anthropic: 'claude-sonnet-4-5',
 };
 
 const PRESET_MODELS: Record<AIProviderType, string[]> = {
-  agy: [
-    'gemini-4-neon-medium',
-    'gemini-4-hydrogen-medium',
-    'gemini-4-carbon-medium',
-    'claude-sonnet-5-5-medium',
-  ],
-  gemini: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-2.5-flash'],
   openai: ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'o4-mini'],
   anthropic: ['claude-sonnet-4-5', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
 };
-
-function resolveAgyBin(): string | null {
-  const isWin = process.platform === 'win32';
-  const exe = isWin ? 'agy.exe' : 'agy';
-  const pathSep = isWin ? ';' : ':';
-  for (const dir of (process.env.PATH ?? '').split(pathSep)) {
-    const trimmed = dir.trim();
-    if (!trimmed) continue;
-    const candidate = join(trimmed, exe);
-    if (existsSync(candidate)) return candidate;
-  }
-  const home = homedir();
-  const fallbacks = isWin
-    ? [join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'agy', 'bin', 'agy.exe')]
-    : [join(home, '.local', 'bin', 'agy'), '/usr/local/bin/agy'];
-  for (const p of fallbacks) {
-    if (p && existsSync(p)) return p;
-  }
-  return null;
-}
-
-function parseAgyModelsOutput(raw: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || /^fetching\b/i.test(trimmed)) continue;
-    const tabIdx = trimmed.indexOf('\t');
-    let id = '';
-    if (tabIdx > 0) {
-      id = trimmed.slice(0, tabIdx).trim();
-    } else {
-      const m = trimmed.match(/^([a-z0-9][a-z0-9._-]+)\s{2,}/i);
-      if (m?.[1]) id = m[1].trim();
-    }
-    if (id && MODEL_ID_REGEX.test(id) && !seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  return out;
-}
-
-function execAgy(
-  bin: string,
-  args: string[],
-  timeoutMs: number
-): Promise<{ code: number | null; out: string; err: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    let out = '';
-    let err = '';
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.kill();
-      reject(new Error(`agy CLI 请求超时（>${Math.round(timeoutMs / 1000)}s）。`));
-    }, timeoutMs);
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      out += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      err += chunk.toString('utf8');
-    });
-    child.on('error', (spawnErr) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(spawnErr);
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ code, out, err });
-    });
-  });
-}
-
-function parseAgyEnvelope(stdout: string): { status?: string; response?: string; structured_output?: unknown; error?: string } | null {
-  const trimmed = stdout.trim();
-  if (!trimmed) return null;
-  try {
-    return JSON.parse(trimmed) as { status?: string; response?: string; structured_output?: unknown; error?: string };
-  } catch {
-    const lines = trimmed.split(/\r?\n/).reverse();
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t.startsWith('{')) continue;
-      try {
-        return JSON.parse(t) as { status?: string; response?: string; structured_output?: unknown; error?: string };
-      } catch {
-        // continue
-      }
-    }
-  }
-  return null;
-}
 
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._:/-]{1,160}$/;
 
@@ -382,12 +264,6 @@ function buildAnthropicEndpoint(baseUrl: string, resource: 'messages' | 'models'
 }
 
 function getEnvApiKey(provider: AIProviderType): string | null {
-  if (provider === 'agy') return null;
-  if (provider === 'gemini') {
-    const key = process.env.GEMINI_API_KEY?.trim();
-    if (!key || key === 'MY_GEMINI_API_KEY') return null;
-    return key;
-  }
   if (provider === 'openai') {
     const key = process.env.OPENAI_API_KEY?.trim();
     if (!key || key === 'MY_OPENAI_API_KEY') return null;
@@ -412,14 +288,9 @@ function getDefaultModelForProvider(provider: AIProviderType): string {
 
 export function resolveAIConfig(incoming?: IncomingAIConfig): ResolvedAIConfig {
   const rawProvider =
-    typeof incoming?.provider === 'string' ? incoming.provider.trim().toLowerCase() : 'agy';
+    typeof incoming?.provider === 'string' ? incoming.provider.trim().toLowerCase() : 'openai';
   const provider: AIProviderType =
-    rawProvider === 'agy' ||
-    rawProvider === 'openai' ||
-    rawProvider === 'anthropic' ||
-    rawProvider === 'gemini'
-      ? rawProvider
-      : 'agy';
+    rawProvider === 'openai' || rawProvider === 'anthropic' ? rawProvider : 'openai';
 
   const rawModel = typeof incoming?.model === 'string' ? incoming.model.trim() : '';
   let model = getDefaultModelForProvider(provider);
@@ -431,17 +302,12 @@ export function resolveAIConfig(incoming?: IncomingAIConfig): ResolvedAIConfig {
   }
 
   let baseUrl: string | undefined;
-  if (
-    provider !== 'agy' &&
-    provider !== 'gemini' &&
-    typeof incoming?.baseUrl === 'string' &&
-    incoming.baseUrl.trim()
-  ) {
+  if (typeof incoming?.baseUrl === 'string' && incoming.baseUrl.trim()) {
     baseUrl = incoming.baseUrl.trim();
   }
 
   let apiKeyOverride: string | undefined;
-  if (provider !== 'agy' && typeof incoming?.apiKey === 'string' && incoming.apiKey.trim()) {
+  if (typeof incoming?.apiKey === 'string' && incoming.apiKey.trim()) {
     const candidateKey = incoming.apiKey.trim();
     if (/[\r\n]/.test(candidateKey) || candidateKey.length > 512) {
       throw new InvalidAIConfigError('API Key 格式不合法。');
@@ -456,19 +322,9 @@ function resolveEffectiveApiKey(resolved: ResolvedAIConfig, featureLabel: string
   const apiKey = resolved.apiKeyOverride || getEnvApiKey(resolved.provider);
 
   if (!apiKey) {
-    const envVar =
-      resolved.provider === 'openai'
-        ? 'OPENAI_API_KEY'
-        : resolved.provider === 'anthropic'
-        ? 'ANTHROPIC_API_KEY'
-        : 'GEMINI_API_KEY';
-    const providerLabel =
-      resolved.provider === 'openai'
-        ? 'OpenAI 协议'
-        : resolved.provider === 'anthropic'
-        ? 'Anthropic 协议'
-        : 'Gemini API';
-    const hint = `请进入左侧「专家与机器设置 → AI 推理模型接入」填写 API Key，或切换为本机 Antigravity CLI (agy)。`;
+    const envVar = resolved.provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY';
+    const providerLabel = resolved.provider === 'openai' ? 'OpenAI 协议' : 'Anthropic 协议';
+    const hint = `请进入左侧「专家与机器设置 → AI 推理模型接入」填写 API Key。`;
     throw new MissingApiKeyError(
       resolved.provider,
       `尚未配置 ${providerLabel} 密钥（缺少 ${envVar}），无法执行${featureLabel}。${hint}`
@@ -491,18 +347,6 @@ export function getProvidersSummary(): ProviderSummaryItem[] {
   const anthropicUrl = safeUrlInfo(process.env.ANTHROPIC_BASE_URL, 'https://api.anthropic.com');
 
   return [
-    {
-      id: 'agy',
-      label: 'Antigravity CLI (agy)',
-      protocol: '本机 AGY CLI 推理引擎（免密钥）',
-      configured: Boolean(resolveAgyBin()),
-      defaultModel: getDefaultModelForProvider('agy'),
-      endpointHost: 'local-agy-cli',
-      defaultBaseUrl: '',
-      presetModels: PRESET_MODELS.agy,
-      requiredEnvVar: '',
-      optionalEnvVars: [],
-    },
     {
       id: 'openai',
       label: 'OpenAI 协议',
@@ -930,292 +774,15 @@ async function callAnthropicJsonWithRetry(params: {
   throw lastError;
 }
 
-async function callGeminiJsonWithRetry(params: {
-  apiKey: string;
-  model: string;
-  systemInstruction: string;
-  contents: string;
-  images?: LlmImageInput[];
-  responseSchema: Record<string, unknown>;
-  maxTokens: number;
-  timeoutMs: number;
-}): Promise<Record<string, unknown>> {
-  const ai = new GoogleGenAI({
-    apiKey: params.apiKey,
-    httpOptions: {
-      timeout: params.timeoutMs,
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-
-  const contentsPayload =
-    params.images && params.images.length > 0
-      ? [
-          ...params.images.flatMap((img) => [
-            ...(img.label ? [{ text: `[参考图标签] ${img.label}` }] : []),
-            { inlineData: { mimeType: img.mimeType, data: img.base64 } },
-          ]),
-          { text: params.contents },
-        ]
-      : params.contents;
-
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const response = await ai.models.generateContent({
-        model: params.model,
-        contents: contentsPayload,
-        config: {
-          systemInstruction: params.systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: params.responseSchema,
-          ...(params.maxTokens > 0 ? { maxOutputTokens: params.maxTokens } : {}),
-        },
-      });
-      const rawText = typeof response.text === 'string' ? response.text : '';
-      return validateSchemaRequiredFields(extractJsonObject(rawText), params.responseSchema);
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const retryable = RETRYABLE_LLM_ERROR_REGEX.test(msg);
-      if (!retryable || attempt === 2) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
-    }
-  }
-  throw lastError;
-}
-
 /**
  * Live model discovery for OpenAI-compatible (/models) and Anthropic (/v1/models) endpoints.
  */
-function execAgyStreamJson(
-  bin: string,
-  args: string[],
-  prompt: string,
-  timeoutMs: number
-): Promise<{
-  envelope: { status?: string; response?: string; structured_output?: unknown; error?: string } | null;
-  code: number | null;
-  out: string;
-  err: string;
-}> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    let out = '';
-    let err = '';
-    let buffer = '';
-    let settled = false;
-    let resultEnvelope: { status?: string; response?: string; structured_output?: unknown; error?: string } | null = null;
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.kill();
-      reject(new Error(`agy CLI 请求超时（>${Math.round(timeoutMs / 1000)}s）。`));
-    }, timeoutMs);
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      out += text;
-      buffer += text;
-      let nl = buffer.indexOf('\n');
-      while (nl >= 0) {
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        if (line.startsWith('{')) {
-          try {
-            const parsed = JSON.parse(line) as {
-              event?: string;
-              result?: { status?: string; response?: string; structured_output?: unknown; error?: string };
-            };
-            if (parsed.event === 'result' && parsed.result) {
-              resultEnvelope = parsed.result;
-            }
-          } catch {
-            // ignore non-json line
-          }
-        }
-        nl = buffer.indexOf('\n');
-      }
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      err += chunk.toString('utf8');
-    });
-    child.on('error', (spawnErr) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(spawnErr);
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ envelope: resultEnvelope ?? parseAgyEnvelope(out), code, out, err });
-    });
-
-    const payload = JSON.stringify({
-      event: 'user',
-      message: { role: 'user', content: prompt },
-    });
-    child.stdin.write(`${payload}\n`);
-    child.stdin.end();
-  });
-}
-
-async function callAgyJsonWithRetry(params: {
-  model: string;
-  systemInstruction: string;
-  contents: string;
-  images?: LlmImageInput[];
-  allowVisionFallback?: boolean;
-  responseSchema: Record<string, unknown>;
-  timeoutMs: number;
-}): Promise<Record<string, unknown>> {
-  const bin = resolveAgyBin();
-  if (!bin) {
-    throw new MissingApiKeyError(
-      'agy',
-      '未检测到本机 agy CLI（缺少可执行的 agy 程序）。请安装并登录 agy，或在左侧「专家与机器设置 → AI 推理模型接入」切换为 OpenAI / Anthropic 协议并填写 API Key。'
-    );
-  }
-
-  let tempDir: string | null = null;
-  let imageNote = '';
-  const effectiveImages = params.allowVisionFallback ? undefined : params.images;
-  if (effectiveImages && effectiveImages.length > 0) {
-    tempDir = mkdtempSync(join(tmpdir(), 'avds-agy-img-'));
-    const paths: string[] = [];
-    effectiveImages.forEach((img, idx) => {
-      const ext = img.mimeType.includes('png')
-        ? 'png'
-        : img.mimeType.includes('webp')
-        ? 'webp'
-        : img.mimeType.includes('gif')
-        ? 'gif'
-        : 'jpg';
-      const filePath = join(tempDir!, `img_${idx + 1}.${ext}`);
-      writeFileSync(filePath, Buffer.from(img.base64, 'base64'));
-      paths.push(`${img.label ? `[${img.label}] ` : ''}${filePath}`);
-    });
-    imageNote = `\n\n[Attached Images]\n请使用文件读取工具查看以下本地图片文件后再按要求输出 JSON：\n${paths.join('\n')}`;
-  }
-
-  const prompt = [
-    params.systemInstruction.trim() ? `[System Instruction]\n${params.systemInstruction.trim()}` : '',
-    `[Task]\n${params.contents.trim()}${imageNote}`,
-    buildJsonFormatDirective(params.responseSchema),
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
-  const timeoutSecs = Math.max(15, Math.round(params.timeoutMs / 1000));
-  const args = [
-    '--input-format',
-    'stream-json',
-    '--output-format',
-    'stream-json',
-    '--disable-slash-commands',
-    '--dangerously-skip-permissions',
-    '--print-timeout',
-    `${timeoutSecs}s`,
-    '-p=',
-  ];
-  if (params.model.trim()) {
-    args.push('--model', params.model.trim());
-  }
-  if (tempDir) {
-    args.push('--add-dir', tempDir);
-  }
-
-  try {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const attemptPrompt =
-        attempt === 0
-          ? prompt
-          : `${prompt}\n\n[Retry Notice]\n上次返回的 JSON 存在语法错误，请务必输出严格合法、引号正确转义的单个 JSON 对象，不要夹杂任何 Markdown 围栏或多余说明。`;
-      try {
-        const run = await execAgyStreamJson(bin, args, attemptPrompt, params.timeoutMs + 15_000);
-        const envelope = run.envelope;
-        if (!envelope) {
-          const detail = (run.err || run.out).trim().slice(0, 300);
-          if (/authentication required/i.test(detail)) {
-            throw new Error('agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。');
-          }
-          throw new Error(detail || `agy CLI 执行失败（退出码 ${run.code ?? '未知'}）`);
-        }
-        if (envelope.status !== 'SUCCESS') {
-          const errMsg = (envelope.error || run.err || `状态：${envelope.status ?? 'ERROR'}`).trim();
-          if (/authentication required/i.test(errMsg)) {
-            throw new Error('agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。');
-          }
-          throw new Error(`agy CLI 返回失败：${errMsg.slice(0, 300)}`);
-        }
-        const parsed =
-          envelope.structured_output &&
-          typeof envelope.structured_output === 'object' &&
-          !Array.isArray(envelope.structured_output)
-            ? (envelope.structured_output as Record<string, unknown>)
-            : extractJsonObject(envelope.response ?? '');
-        return validateSchemaRequiredFields(parsed, params.responseSchema);
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (attempt === 0 && /JSON|语法|未包含|缺少必填字段|空文本/i.test(msg)) {
-          continue;
-        }
-        throw err;
-      }
-    }
-    throw lastError instanceof Error ? lastError : new Error('agy CLI 返回 JSON 失败');
-  } finally {
-    if (tempDir) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup error
-      }
-    }
-  }
-}
-
 export async function fetchProviderModels(incoming?: IncomingAIConfig): Promise<{
   provider: AIProviderType;
   endpointHost: string;
   models: string[];
 }> {
   const resolved = resolveAIConfig(incoming);
-
-  if (resolved.provider === 'agy') {
-    const bin = resolveAgyBin();
-    if (!bin) {
-      throw new MissingApiKeyError('agy', '未检测到本机 agy CLI，无法拉取本地模型列表。');
-    }
-    const run = await execAgy(bin, ['models'], 20_000);
-    const parsed = parseAgyModelsOutput(run.out);
-    return {
-      provider: 'agy',
-      endpointHost: 'local-agy-cli',
-      models: parsed.length > 0 ? parsed : PRESET_MODELS.agy,
-    };
-  }
-
-  if (resolved.provider === 'gemini') {
-    return {
-      provider: 'gemini',
-      endpointHost: 'generativelanguage.googleapis.com',
-      models: PRESET_MODELS.gemini,
-    };
-  }
-
   const apiKey = resolveEffectiveApiKey(resolved, '拉取模型列表');
 
   if (resolved.provider === 'openai') {
@@ -1359,22 +926,10 @@ export async function callStructuredLlmJson(params: {
   visionFallbackUsed?: boolean;
 }> {
   const resolved = resolveAIConfig(params.aiConfig);
-  const apiKey =
-    resolved.provider === 'agy' ? '' : resolveEffectiveApiKey(resolved, params.featureLabel);
+  const apiKey = resolveEffectiveApiKey(resolved, params.featureLabel);
   const stageOptions = resolveStageLlmOptions(params.stage ?? 'default', params.llmOptions);
 
   const invokeProvider = async (images?: LlmImageInput[]): Promise<Record<string, unknown>> => {
-    if (resolved.provider === 'agy') {
-      return callAgyJsonWithRetry({
-        model: resolved.model,
-        systemInstruction: params.systemInstruction,
-        contents: params.contents,
-        images,
-        allowVisionFallback: params.allowVisionFallback,
-        responseSchema: params.responseSchema,
-        timeoutMs: stageOptions.timeoutMs,
-      });
-    }
     if (resolved.provider === 'openai') {
       return callOpenAIJsonWithRetry({
         apiKey,
@@ -1388,21 +943,9 @@ export async function callStructuredLlmJson(params: {
         timeoutMs: stageOptions.timeoutMs,
       });
     }
-    if (resolved.provider === 'anthropic') {
-      return callAnthropicJsonWithRetry({
-        apiKey,
-        baseUrlOverride: resolved.baseUrl,
-        model: resolved.model,
-        systemInstruction: params.systemInstruction,
-        contents: params.contents,
-        images,
-        responseSchema: params.responseSchema,
-        maxTokens: stageOptions.maxTokens,
-        timeoutMs: stageOptions.timeoutMs,
-      });
-    }
-    return callGeminiJsonWithRetry({
+    return callAnthropicJsonWithRetry({
       apiKey,
+      baseUrlOverride: resolved.baseUrl,
       model: resolved.model,
       systemInstruction: params.systemInstruction,
       contents: params.contents,
@@ -1433,7 +976,7 @@ export async function callStructuredLlmJson(params: {
         };
       }
       throw new InvalidAIConfigError(
-        `当前模型（${resolved.provider}/${resolved.model}）不支持视觉图像输入，无法执行${params.featureLabel}。请切换为支持视觉的多模态模型（如 Gemini、GPT-4o/4.1、Claude 3.5+/4 或 Qwen-VL）。`
+        `当前模型（${resolved.provider}/${resolved.model}）不支持视觉图像输入，无法执行${params.featureLabel}。请切换为支持视觉的多模态模型（如 GPT-4o/4.1、Claude 3.5+/4 或 Qwen-VL）。`
       );
     }
     throw err;

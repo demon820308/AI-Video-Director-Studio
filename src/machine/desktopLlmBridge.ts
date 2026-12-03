@@ -17,7 +17,7 @@ function isDesktopVisionRejection(message: string): boolean {
 
 /**
  * Mirrors server.ts prompt/schema contracts for Tauri desktop mode so all AI
- * endpoints work directly through Rust `llm_complete` (multi-profile + AGY)
+ * endpoints work directly through Rust `llm_complete` (multi-profile)
  * without needing a local Express server.
  */
 export async function callDesktopLlmEndpoint<T>(url: string, body: Record<string, unknown>): Promise<T> {

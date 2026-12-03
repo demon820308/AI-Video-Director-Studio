@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { LlmImageAttachment, SkillProposal } from '../types/studio';
 
-export type LlmProtocol = 'agy' | 'openai_compatible' | 'gemini' | 'anthropic';
+export type LlmProtocol = 'openai_compatible' | 'anthropic';
 
 export interface LlmProfile {
   id: string;
@@ -19,17 +19,9 @@ export interface LlmConfigStore {
   profiles: LlmProfile[];
 }
 
-export interface AgyModelOption {
+export interface LlmModelOption {
   id: string;
   label: string;
-}
-
-export interface AgyStatus {
-  installed: boolean;
-  binPath: string | null;
-  loggedIn: boolean;
-  models: AgyModelOption[];
-  error: string | null;
 }
 
 interface RustLlmCompleteResponse {
@@ -87,15 +79,6 @@ export const LLM_PROFILE_TEMPLATES: {
     model: 'gpt-4.1-mini',
   },
   {
-    id: 'gemini',
-    label: 'Google Gemini',
-    name: 'Gemini 官方接口',
-    vendor: 'Google',
-    protocol: 'gemini',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    model: 'gemini-2.5-flash',
-  },
-  {
     id: 'anthropic',
     label: 'Anthropic Claude',
     name: 'Claude 官方接口',
@@ -113,34 +96,25 @@ export const LLM_PROFILE_TEMPLATES: {
     baseUrl: 'http://localhost:11434/v1',
     model: 'qwen2.5:14b',
   },
-  {
-    id: 'agy',
-    label: 'Antigravity CLI (agy)',
-    name: 'Antigravity CLI',
-    vendor: 'Antigravity CLI',
-    protocol: 'agy',
-    baseUrl: '',
-    model: 'gemini-4-hydrogen-medium',
-  },
 ];
 
 export const DEFAULT_LLM_STORE: LlmConfigStore = {
-  activeProfileId: 'profile-agy-default',
+  activeProfileId: 'profile-openai-default',
   profiles: [
     {
-      id: 'profile-agy-default',
-      name: 'Antigravity CLI 默认',
-      vendor: 'Antigravity CLI',
-      protocol: 'agy',
-      baseUrl: '',
+      id: 'profile-openai-default',
+      name: 'OpenAI 兼容默认',
+      vendor: 'OpenAI',
+      protocol: 'openai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
       apiKey: '',
-      model: 'gemini-4-hydrogen-medium',
+      model: 'gpt-4.1-mini',
     },
   ],
 };
 
 function isProtocol(v: unknown): v is LlmProtocol {
-  return v === 'agy' || v === 'openai_compatible' || v === 'gemini' || v === 'anthropic';
+  return v === 'openai_compatible' || v === 'anthropic';
 }
 
 export function normalizeLlmStore(raw: unknown): LlmConfigStore {
@@ -150,6 +124,7 @@ export function normalizeLlmStore(raw: unknown): LlmConfigStore {
   if (Array.isArray(obj.profiles) && obj.profiles.length > 0) {
     const profiles: LlmProfile[] = obj.profiles
       .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+      .filter((p) => p.protocol !== 'agy' && p.protocol !== 'gemini')
       .map((p, idx) => ({
         id: typeof p.id === 'string' && p.id.trim() ? p.id : `profile-${idx + 1}`,
         name: typeof p.name === 'string' && p.name.trim() ? p.name : `模型配置 ${idx + 1}`,
@@ -172,25 +147,16 @@ export function normalizeLlmStore(raw: unknown): LlmConfigStore {
   if (isProtocol(obj.provider)) {
     const protocol = obj.provider;
     const baseUrl = typeof obj.baseUrl === 'string' ? obj.baseUrl : '';
-    const model =
-      protocol === 'agy' && typeof obj.agyModel === 'string' && obj.agyModel.trim()
-        ? obj.agyModel
-        : typeof obj.model === 'string'
-        ? obj.model
-        : '';
+    const model = typeof obj.model === 'string' ? obj.model : '';
     return {
       activeProfileId: 'profile-migrated',
       profiles: [
         {
           id: 'profile-migrated',
-          name: protocol === 'agy' ? 'Antigravity CLI' : '已迁移配置',
+          name: '已迁移配置',
           vendor:
             baseUrl.includes('minimaxi') || baseUrl.includes('minimax')
               ? 'MiniMax'
-              : protocol === 'agy'
-              ? 'Antigravity CLI'
-              : protocol === 'gemini'
-              ? 'Google'
               : protocol === 'anthropic'
               ? 'Anthropic'
               : 'OpenAI 兼容',
@@ -295,36 +261,19 @@ async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Prom
   }
 }
 
-export async function fetchLlmModels(profile: LlmProfile): Promise<AgyModelOption[]> {
+export async function fetchLlmModels(profile: LlmProfile): Promise<LlmModelOption[]> {
   if (!isTauri()) return [];
-  return invokeTauri<AgyModelOption[]>('fetch_llm_models', { profile });
-}
-
-export async function probeAgyStatus(): Promise<AgyStatus> {
-  if (!isTauri()) {
-    return {
-      installed: false,
-      binPath: null,
-      loggedIn: false,
-      models: [],
-      error: 'agy CLI 仅支持在 Tauri 桌面端调用',
-    };
-  }
-  return invokeTauri<AgyStatus>('probe_agy_status');
+  return invokeTauri<LlmModelOption[]>('fetch_llm_models', { profile });
 }
 
 export function isLlmConfigured(
   store: LlmConfigStore,
-  agyStatus: AgyStatus | null,
   serverAiConfigured: boolean
 ): boolean {
   if (!isTauri()) {
     return serverAiConfigured;
   }
   const profile = getActiveLlmProfile(store);
-  if (profile.protocol === 'agy') {
-    return Boolean(agyStatus?.installed && agyStatus?.loggedIn);
-  }
   const base = profile.baseUrl.trim();
   const isLocal = base.includes('localhost') || base.includes('127.0.0.1');
   return Boolean(
@@ -495,7 +444,7 @@ export function normalizeSkillProposal(
     skillId: skill.id,
     skillName: skill.name,
     cartridgeId: skill.cartridgeId ?? '',
-    mode: 'gemini',
+    mode: 'llm',
     summary,
     rationale,
     recommendations,

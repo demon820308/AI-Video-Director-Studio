@@ -278,7 +278,7 @@ pub struct LlmProfile {
     pub id: String,
     pub name: String,
     pub vendor: String,
-    pub protocol: String, // "agy" | "openai_compatible" | "gemini" | "anthropic"
+    pub protocol: String, // "openai_compatible" | "anthropic"
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -301,22 +301,20 @@ struct LegacyLlmConfig {
     api_key: String,
     #[serde(default)]
     model: String,
-    #[serde(default)]
-    agy_model: String,
 }
 
 impl Default for LlmConfigStore {
     fn default() -> Self {
         Self {
-            active_profile_id: "profile-agy-default".to_string(),
+            active_profile_id: "profile-openai-default".to_string(),
             profiles: vec![LlmProfile {
-                id: "profile-agy-default".to_string(),
-                name: "Antigravity CLI 默认".to_string(),
-                vendor: "Antigravity CLI".to_string(),
-                protocol: "agy".to_string(),
-                base_url: String::new(),
+                id: "profile-openai-default".to_string(),
+                name: "OpenAI 兼容默认".to_string(),
+                vendor: "OpenAI".to_string(),
+                protocol: "openai_compatible".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
                 api_key: String::new(),
-                model: "gemini-4-hydrogen-medium".to_string(),
+                model: "gpt-4.1-mini".to_string(),
             }],
         }
     }
@@ -332,16 +330,6 @@ impl LlmConfigStore {
         if let Ok(legacy) = serde_json::from_str::<LegacyLlmConfig>(raw) {
             let protocol = legacy.provider;
             let (vendor, name, model) = match protocol.as_str() {
-                "agy" => (
-                    "Antigravity CLI".to_string(),
-                    "Antigravity CLI".to_string(),
-                    if legacy.agy_model.trim().is_empty() {
-                        legacy.model
-                    } else {
-                        legacy.agy_model
-                    },
-                ),
-                "gemini" => ("Google".to_string(), "Google Gemini".to_string(), legacy.model),
                 "anthropic" => (
                     if legacy.base_url.contains("minimaxi") || legacy.base_url.contains("minimax") {
                         "MiniMax".to_string()
@@ -385,19 +373,9 @@ impl LlmConfigStore {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct AgyModelOption {
+pub struct LlmModelOption {
     pub id: String,
     pub label: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgyStatus {
-    pub installed: bool,
-    pub bin_path: Option<String>,
-    pub logged_in: bool,
-    pub models: Vec<AgyModelOption>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -431,192 +409,9 @@ pub struct LlmCompleteResponse {
     pub structured_output: Option<Value>,
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct AgyEnvelope {
-    pub(crate) status: Option<String>,
-    pub(crate) response: Option<String>,
-    pub(crate) error: Option<String>,
-    pub(crate) structured_output: Option<Value>,
-}
-
-const AGY_DAEMON_MAX_TURNS: usize = 20;
-
-struct AgyDaemonProcess {
-    model: String,
-    child: Child,
-    stdin: ChildStdin,
-    stdout_lines: Lines<BufReader<ChildStdout>>,
-    turns: usize,
-}
-
-impl AgyDaemonProcess {
-    fn spawn(bin: &Path, model: &str) -> Result<Self, String> {
-        let mut cmd = Command::new(bin);
-        cmd.args([
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--disable-slash-commands",
-            "--dangerously-skip-permissions",
-            "-p=",
-        ]);
-        if !model.is_empty() {
-            cmd.args(["--model", model]);
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("无法启动常驻 agy CLI ({}): {e}", bin.display()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "无法获取 agy CLI stdin 管道".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法获取 agy CLI stdout 管道".to_string())?;
-
-        Ok(Self {
-            model: model.to_string(),
-            child,
-            stdin,
-            stdout_lines: BufReader::new(stdout).lines(),
-            turns: 0,
-        })
-    }
-
-    fn is_reusable(&mut self, model: &str) -> bool {
-        self.model == model
-            && self.turns < AGY_DAEMON_MAX_TURNS
-            && matches!(self.child.try_wait(), Ok(None))
-    }
-
-    async fn send_and_wait(&mut self, full_prompt: &str, timeout_sec: u64) -> Result<AgyEnvelope, String> {
-        let payload = json!({
-            "event": "user",
-            "message": {
-                "role": "user",
-                "content": full_prompt,
-            }
-        });
-        let mut line = serde_json::to_string(&payload)
-            .map_err(|e| format!("序列化 agy 请求失败: {e}"))?;
-        line.push('\n');
-
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("写入 agy 常驻进程失败: {e}"))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| format!("刷新 agy 常驻进程管道失败: {e}"))?;
-
-        let deadline = Duration::from_secs(timeout_sec);
-        let result = tokio::time::timeout(deadline, async {
-            while let Some(raw_line) = self
-                .stdout_lines
-                .next_line()
-                .await
-                .map_err(|e| format!("读取 agy 常驻输出失败: {e}"))?
-            {
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    if val.get("event").and_then(|e| e.as_str()) == Some("result") {
-                        if let Some(res_val) = val.get("result") {
-                            let env = serde_json::from_value::<AgyEnvelope>(res_val.clone())
-                                .map_err(|e| format!("解析 agy 返回结果失败: {e}"))?;
-                            return Ok(env);
-                        }
-                    }
-                }
-            }
-            Err("agy 常驻进程已意外退出".to_string())
-        })
-        .await
-        .map_err(|_| format!("agy CLI 执行超时（>{timeout_sec}s）"))??;
-
-        self.turns += 1;
-        Ok(result)
-    }
-}
-
-pub struct AgyDaemonManager {
-    inner: AsyncMutex<Option<AgyDaemonProcess>>,
-}
-
-impl AgyDaemonManager {
-    pub fn new() -> Self {
-        Self {
-            inner: AsyncMutex::new(None),
-        }
-    }
-
-    pub async fn sync_with_profile(&self, profile: &LlmProfile) {
-        let mut guard = self.inner.lock().await;
-        if profile.protocol != "agy" {
-            *guard = None;
-            return;
-        }
-        let model = profile.model.trim();
-        if let Some(proc) = guard.as_mut() {
-            if proc.is_reusable(model) {
-                return;
-            }
-        }
-        *guard = resolve_agy_bin().and_then(|bin| AgyDaemonProcess::spawn(&bin, model).ok());
-    }
-
-    pub async fn complete(
-        &self,
-        bin: &Path,
-        model: &str,
-        full_prompt: &str,
-        timeout_sec: u64,
-    ) -> Result<AgyEnvelope, String> {
-        let mut guard = self.inner.lock().await;
-        for attempt in 0..2 {
-            let need_spawn = match guard.as_mut() {
-                Some(proc) => !proc.is_reusable(model),
-                None => true,
-            };
-            if need_spawn {
-                *guard = None;
-                *guard = Some(AgyDaemonProcess::spawn(bin, model)?);
-            }
-            let proc = guard.as_mut().expect("daemon just spawned");
-            match proc.send_and_wait(full_prompt, timeout_sec).await {
-                Ok(env) => return Ok(env),
-                Err(err) => {
-                    *guard = None;
-                    // Retry once if an already-warmed daemon died before returning.
-                    if attempt == 0 && err.contains("意外退出") {
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        Err("agy 常驻进程重试失败".to_string())
-    }
-}
-
 pub struct LlmState {
     config_path: PathBuf,
     store: Mutex<LlmConfigStore>,
-    pub(crate) agy_daemon: Arc<AgyDaemonManager>,
 }
 
 impl LlmState {
@@ -640,7 +435,6 @@ impl LlmState {
         Self {
             config_path,
             store: Mutex::new(store),
-            agy_daemon: Arc::new(AgyDaemonManager::new()),
         }
     }
 
@@ -656,127 +450,7 @@ impl LlmState {
     }
 }
 
-pub(crate) fn resolve_agy_bin() -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "agy.exe" } else { "agy" };
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
 
-    let mut fallbacks = Vec::new();
-    if cfg!(windows) {
-        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-            fallbacks.push(PathBuf::from(local_app).join("agy").join("bin").join("agy.exe"));
-        }
-        if let Ok(user_profile) = std::env::var("USERPROFILE") {
-            fallbacks.push(
-                PathBuf::from(user_profile)
-                    .join("AppData")
-                    .join("Local")
-                    .join("agy")
-                    .join("bin")
-                    .join("agy.exe"),
-            );
-        }
-    } else {
-        if let Ok(home) = std::env::var("HOME") {
-            fallbacks.push(PathBuf::from(home).join(".local").join("bin").join("agy"));
-        }
-        fallbacks.push(PathBuf::from("/usr/local/bin/agy"));
-    }
-
-    fallbacks.into_iter().find(|p| p.is_file())
-}
-
-pub fn parse_agy_models_output(raw: &str) -> Vec<AgyModelOption> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("fetching") {
-            continue;
-        }
-        if let Some((id, label)) = trimmed.split_once('\t') {
-            let id = id.trim();
-            let label = label.trim();
-            if !id.is_empty() && seen.insert(id.to_string()) {
-                out.push(AgyModelOption {
-                    id: id.to_string(),
-                    label: if label.is_empty() {
-                        id.to_string()
-                    } else {
-                        label.to_string()
-                    },
-                });
-            }
-            continue;
-        }
-        let mut parts = trimmed.splitn(2, "  ");
-        if let (Some(id), Some(rest)) = (parts.next(), parts.next()) {
-            let id = id.trim();
-            let label = rest.trim();
-            if !id.is_empty() && !label.is_empty() && seen.insert(id.to_string()) {
-                out.push(AgyModelOption {
-                    id: id.to_string(),
-                    label: label.to_string(),
-                });
-            }
-        }
-    }
-    out
-}
-
-fn configure_hidden_cmd(cmd: &mut Command) {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-}
-
-pub(crate) async fn run_agy_command(bin: &Path, args: &[String], timeout_sec: u64) -> Result<(Option<i32>, String, String), String> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args);
-    configure_hidden_cmd(&mut cmd);
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动 agy CLI ({}): {e}", bin.display()))?;
-
-    let output = tokio::time::timeout(Duration::from_secs(timeout_sec), child.wait_with_output())
-        .await
-        .map_err(|_| format!("agy CLI 执行超时（>{timeout_sec}s）"))?
-        .map_err(|e| format!("等待 agy CLI 返回失败: {e}"))?;
-
-    Ok((
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    ))
-}
-
-pub(crate) fn parse_agy_envelope(stdout: &str) -> Option<AgyEnvelope> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(env) = serde_json::from_str::<AgyEnvelope>(trimmed) {
-        return Some(env);
-    }
-    for line in trimmed.lines().rev() {
-        if let Ok(env) = serde_json::from_str::<AgyEnvelope>(line.trim()) {
-            return Some(env);
-        }
-    }
-    None
-}
 
 fn strip_think_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -879,106 +553,6 @@ pub fn extract_json_from_text(text: &str) -> Option<Value> {
         }
     }
     None
-}
-
-async fn complete_with_agy(
-    daemon: &AgyDaemonManager,
-    cfg: &LlmProfile,
-    req: &LlmCompleteRequest,
-) -> Result<LlmCompleteResponse, String> {
-    if !req.images.is_empty() {
-        return Err("当前桌面端 Antigravity CLI (agy) 通道暂不支持直接传图，请切换支持视觉输入的 Gemini / OpenAI / Anthropic 配置，或走 A2 视觉事实表主路线。".to_string());
-    }
-    let bin = resolve_agy_bin().ok_or_else(|| {
-        "未检测到本机 agy CLI（缺少可执行的 agy 程序）。请安装并登录 agy CLI，或进入左侧「专家与机器设置 → 桌面端多模型与 Antigravity CLI (agy) 推理引擎」切换为其它模型配置。".to_string()
-    })?;
-    let timeout_sec = req.timeout_sec.unwrap_or(120).clamp(15, 300);
-
-    let full_prompt = if req.system_instruction.trim().is_empty() {
-        req.prompt.clone()
-    } else {
-        format!(
-            "[System Instruction]\n{}\n\n[Task]\n{}",
-            req.system_instruction.trim(),
-            req.prompt.trim()
-        )
-    };
-
-    let model = cfg.model.trim();
-    let (envelope, stderr_fallback) = if req.json_schema.is_none() {
-        (
-            daemon
-                .complete(&bin, model, &full_prompt, timeout_sec + 10)
-                .await?,
-            String::new(),
-        )
-    } else {
-        let mut args = vec![
-            "-p".to_string(),
-            full_prompt,
-            "--output-format".to_string(),
-            "json".to_string(),
-            "--disable-slash-commands".to_string(),
-            "--dangerously-skip-permissions".to_string(),
-            "--print-timeout".to_string(),
-            format!("{timeout_sec}s"),
-        ];
-
-        if !model.is_empty() {
-            args.push("--model".to_string());
-            args.push(model.to_string());
-        }
-        if let Some(schema) = &req.json_schema {
-            args.push("--json-schema".to_string());
-            args.push(schema.to_string());
-        }
-
-        let (code, stdout, stderr) = run_agy_command(&bin, &args, timeout_sec + 10).await?;
-        let env = parse_agy_envelope(&stdout).ok_or_else(|| {
-            let detail = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else {
-                stdout.trim().to_string()
-            };
-            if detail.to_ascii_lowercase().contains("authentication required") {
-                "agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。".to_string()
-            } else if detail.is_empty() {
-                format!("agy CLI 执行失败（退出码 {:?}）", code)
-            } else {
-                detail.chars().take(300).collect()
-            }
-        })?;
-        (env, stderr)
-    };
-
-    if envelope.status.as_deref() != Some("SUCCESS") {
-        let err_msg = envelope
-            .error
-            .unwrap_or_else(|| stderr_fallback.trim().to_string());
-        if err_msg.to_ascii_lowercase().contains("authentication required") {
-            return Err("agy CLI 未登录或登录已过期，请先在终端运行 agy 完成登录。".to_string());
-        }
-        return Err(format!(
-            "agy CLI 返回失败：{}",
-            err_msg.chars().take(300).collect::<String>()
-        ));
-    }
-
-    let text = envelope.response.unwrap_or_default();
-    let structured_output = envelope
-        .structured_output
-        .or_else(|| extract_json_from_text(&text));
-
-    Ok(LlmCompleteResponse {
-        provider: "agy".to_string(),
-        model: if model.is_empty() {
-            "agy-default".to_string()
-        } else {
-            model.to_string()
-        },
-        text,
-        structured_output,
-    })
 }
 
 fn format_reqwest_error(err: &reqwest::Error) -> String {
@@ -1128,94 +702,6 @@ async fn complete_with_openai_compatible(
 
     Ok(LlmCompleteResponse {
         provider: "openai_compatible".to_string(),
-        model: model.to_string(),
-        text,
-        structured_output,
-    })
-}
-
-async fn complete_with_gemini(
-    cfg: &LlmProfile,
-    req: &LlmCompleteRequest,
-) -> Result<LlmCompleteResponse, String> {
-    let model = cfg.model.trim();
-    let api_key = cfg.api_key.trim();
-    if model.is_empty() || api_key.is_empty() {
-        return Err("尚未配置桌面端 Gemini 模型名称或 API Key。请进入左侧「专家与机器设置 → 桌面端多模型与 Antigravity CLI (agy) 推理引擎」补全配置。".to_string());
-    }
-    let base = if cfg.base_url.trim().is_empty() {
-        "https://generativelanguage.googleapis.com/v1beta"
-    } else {
-        cfg.base_url.trim().trim_end_matches('/')
-    };
-    let endpoint = format!("{base}/models/{model}:generateContent?key={api_key}");
-
-    let mut gen_cfg = json!({});
-    if req.json_schema.is_some() {
-        gen_cfg["responseMimeType"] = json!("application/json");
-    }
-
-    let mut user_parts: Vec<Value> = Vec::new();
-    for img in req.images.iter().take(4) {
-        if let Some(label) = &img.label {
-            user_parts.push(json!({ "text": format!("[参考图标签] {label}") }));
-        }
-        let b64 = img.base64.split("base64,").last().unwrap_or(&img.base64).trim();
-        user_parts.push(json!({
-            "inlineData": {
-                "mimeType": img.mime_type,
-                "data": b64
-            }
-        }));
-    }
-    user_parts.push(json!({ "text": req.prompt }));
-
-    let body = json!({
-        "systemInstruction": {
-            "parts": [{ "text": req.system_instruction }]
-        },
-        "contents": [{
-            "role": "user",
-            "parts": user_parts
-        }],
-        "generationConfig": gen_cfg
-    });
-
-    let timeout_sec = req.timeout_sec.unwrap_or(180);
-    let resp = send_json_post(&endpoint, &[], &body, timeout_sec, " Gemini 接口").await?;
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 Gemini 响应失败 ({status}): {e}"))?;
-
-    if !status.is_success() {
-        let msg = payload
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("Gemini 接口返回错误");
-        return Err(format!("Gemini 接口错误 ({status}): {msg}"));
-    }
-
-    let text = payload
-        .get("candidates")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("content"))
-        .and_then(|c| c.get("parts"))
-        .and_then(|p| p.get(0))
-        .and_then(|p| p.get("text"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let structured_output = req
-        .json_schema
-        .as_ref()
-        .and_then(|_| extract_json_from_text(&text));
-
-    Ok(LlmCompleteResponse {
-        provider: "gemini".to_string(),
         model: model.to_string(),
         text,
         structured_output,
@@ -1425,140 +911,42 @@ pub async fn save_llm_config(
             .map_err(|_| "LLM config lock poisoned".to_string())?;
         *guard = config.clone();
     }
-    let active = config.active_profile();
-    state.agy_daemon.sync_with_profile(&active).await;
     Ok(config)
 }
 
-#[tauri::command]
-pub async fn probe_agy_status() -> Result<AgyStatus, String> {
-    let Some(bin) = resolve_agy_bin() else {
-        return Ok(AgyStatus {
-            installed: false,
-            bin_path: None,
-            logged_in: false,
-            models: Vec::new(),
-            error: Some("未在 PATH 或默认安装目录找到 agy CLI".to_string()),
-        });
-    };
-
-    let bin_str = bin.to_string_lossy().into_owned();
-    let args = vec!["models".to_string()];
-    match run_agy_command(&bin, &args, 15).await {
-        Ok((code, stdout, stderr)) => {
-            let models = if code == Some(0) {
-                parse_agy_models_output(&stdout)
-            } else {
-                Vec::new()
-            };
-            let logged_in = code == Some(0) && !models.is_empty();
-            let err = if logged_in {
-                None
-            } else {
-                let raw = if !stderr.trim().is_empty() {
-                    stderr.trim()
-                } else {
-                    stdout.trim()
-                };
-                Some(if raw.is_empty() {
-                    "agy CLI 尚未登录或无法拉取模型列表".to_string()
-                } else {
-                    raw.chars().take(240).collect()
-                })
-            };
-            Ok(AgyStatus {
-                installed: true,
-                bin_path: Some(bin_str),
-                logged_in,
-                models,
-                error: err,
-            })
-        }
-        Err(err) => Ok(AgyStatus {
-            installed: true,
-            bin_path: Some(bin_str),
-            logged_in: false,
-            models: Vec::new(),
-            error: Some(err),
-        }),
-    }
-}
-
-pub fn parse_models_json(provider: &str, payload: &Value) -> Vec<AgyModelOption> {
+pub fn parse_models_json(_provider: &str, payload: &Value) -> Vec<LlmModelOption> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    match provider {
-        "gemini" => {
-            if let Some(arr) = payload.get("models").and_then(|m| m.as_array()) {
-                for item in arr {
-                    let supports_gen = item
-                        .get("supportedGenerationMethods")
-                        .and_then(|m| m.as_array())
-                        .map(|methods| {
-                            methods
-                                .iter()
-                                .any(|v| v.as_str() == Some("generateContent"))
-                        })
-                        .unwrap_or(true);
-                    if !supports_gen {
-                        continue;
-                    }
-                    let Some(raw_name) = item.get("name").and_then(|n| n.as_str()) else {
-                        continue;
-                    };
-                    let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
-                    if id.is_empty() || !seen.insert(id.to_string()) {
-                        continue;
-                    }
-                    let label = item
-                        .get("displayName")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or(id)
-                        .trim();
-                    out.push(AgyModelOption {
-                        id: id.to_string(),
-                        label: if label.is_empty() {
-                            id.to_string()
-                        } else {
-                            label.to_string()
-                        },
-                    });
-                }
+    let arr = payload
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| payload.get("models").and_then(|m| m.as_array()));
+    if let Some(items) = arr {
+        for item in items {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                continue;
             }
-        }
-        _ => {
-            let arr = payload
-                .get("data")
-                .and_then(|d| d.as_array())
-                .or_else(|| payload.get("models").and_then(|m| m.as_array()));
-            if let Some(items) = arr {
-                for item in items {
-                    let id = item
-                        .get("id")
-                        .or_else(|| item.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if id.is_empty() || !seen.insert(id.to_string()) {
-                        continue;
-                    }
-                    let label = item
-                        .get("display_name")
-                        .or_else(|| item.get("displayName"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(id)
-                        .trim();
-                    out.push(AgyModelOption {
-                        id: id.to_string(),
-                        label: if label.is_empty() {
-                            id.to_string()
-                        } else {
-                            label.to_string()
-                        },
-                    });
-                }
-            }
+            let label = item
+                .get("display_name")
+                .or_else(|| item.get("displayName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .trim();
+            out.push(LlmModelOption {
+                id: id.to_string(),
+                label: if label.is_empty() {
+                    id.to_string()
+                } else {
+                    label.to_string()
+                },
+            });
         }
     }
 
@@ -1566,12 +954,7 @@ pub fn parse_models_json(provider: &str, payload: &Value) -> Vec<AgyModelOption>
 }
 
 #[tauri::command]
-pub async fn fetch_llm_models(profile: LlmProfile) -> Result<Vec<AgyModelOption>, String> {
-    if profile.protocol == "agy" {
-        let status = probe_agy_status().await?;
-        return Ok(status.models);
-    }
-
+pub async fn fetch_llm_models(profile: LlmProfile) -> Result<Vec<LlmModelOption>, String> {
     let base_raw = profile.base_url.trim().trim_end_matches('/');
     let api_key = profile.api_key.trim();
     let client = reqwest::Client::builder()
@@ -1596,21 +979,6 @@ pub async fn fetch_llm_models(profile: LlmProfile) -> Result<Vec<AgyModelOption>
             req.send()
                 .await
                 .map_err(|e| format!("获取模型列表失败: {e}"))?
-        }
-        "gemini" => {
-            if api_key.is_empty() {
-                return Err("请先填写 Gemini API Key。".to_string());
-            }
-            let base = if base_raw.is_empty() {
-                "https://generativelanguage.googleapis.com/v1beta"
-            } else {
-                base_raw
-            };
-            client
-                .get(format!("{base}/models?key={api_key}"))
-                .send()
-                .await
-                .map_err(|e| format!("获取 Gemini 模型列表失败: {e}"))?
         }
         "anthropic" => {
             if api_key.is_empty() {
@@ -1666,9 +1034,7 @@ pub async fn llm_complete(
     };
 
     match profile.protocol.as_str() {
-        "agy" => complete_with_agy(&state.agy_daemon, &profile, &req).await,
         "openai_compatible" => complete_with_openai_compatible(&profile, &req).await,
-        "gemini" => complete_with_gemini(&profile, &req).await,
         "anthropic" => complete_with_anthropic(&profile, &req).await,
         other => Err(format!("不支持的协议类型: {other}")),
     }
@@ -1679,50 +1045,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_agy_models_table_and_skips_fetching_line() {
-        let sample = "\
-Fetching available models...
-gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)
-gemini-4-carbon-medium  Gemini 4 Carbon (Medium)
-gemini-4-hydrogen-medium\tDuplicate Should Skip
-";
-        let parsed = parse_agy_models_output(sample);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].id, "gemini-4-hydrogen-medium");
-        assert_eq!(parsed[0].label, "Gemini 4 Hydrogen (Medium)");
-        assert_eq!(parsed[1].id, "gemini-4-carbon-medium");
-        assert_eq!(parsed[1].label, "Gemini 4 Carbon (Medium)");
-    }
-
-    #[test]
-    fn extracts_json_from_plain_and_fenced_responses() {
-        let plain = r#"{"summary":"ok","recommendations":[]}"#;
-        assert_eq!(extract_json_from_text(plain).unwrap()["summary"], "ok");
-
-        let fenced = "```json\n{\"issues\":[{\"title\":\"t1\"}]}\n```";
-        assert_eq!(
-            extract_json_from_text(fenced).unwrap()["issues"][0]["title"],
-            "t1"
-        );
-
-        let with_think_and_trailing_braces = "<think>let me check {draft}</think>\nHere is the result:\n{\"summary\":\"ok\",\"note\":\"a {b} c\"}\nNote: {ignore this}";
-        assert_eq!(
-            extract_json_from_text(with_think_and_trailing_braces).unwrap()["summary"],
-            "ok"
-        );
-    }
-
-    #[test]
-    fn parses_agy_envelope_from_multiline_stdout() {
-        let out = "warning: something\n{\"status\":\"SUCCESS\",\"response\":\"hello\",\"structured_output\":{\"ok\":true}}\n";
-        let env = parse_agy_envelope(out).unwrap();
-        assert_eq!(env.status.as_deref(), Some("SUCCESS"));
-        assert_eq!(env.response.as_deref(), Some("hello"));
-        assert_eq!(env.structured_output.unwrap()["ok"], true);
-    }
-
-    #[test]
-    fn parses_openai_anthropic_and_gemini_models_json() {
+    fn parses_openai_models_json() {
         let openai = json!({
             "data": [
                 { "id": "deepseek-chat" },
@@ -1733,29 +1056,11 @@ gemini-4-hydrogen-medium\tDuplicate Should Skip
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "deepseek-chat");
         assert_eq!(list[1].label, "DeepSeek R1");
-
-        let gemini = json!({
-            "models": [
-                {
-                    "name": "models/gemini-2.5-flash",
-                    "displayName": "Gemini 2.5 Flash",
-                    "supportedGenerationMethods": ["generateContent"]
-                },
-                {
-                    "name": "models/embedding-001",
-                    "supportedGenerationMethods": ["embedContent"]
-                }
-            ]
-        });
-        let glist = parse_models_json("gemini", &gemini);
-        assert_eq!(glist.len(), 1);
-        assert_eq!(glist[0].id, "gemini-2.5-flash");
-        assert_eq!(glist[0].label, "Gemini 2.5 Flash");
     }
 
     #[test]
     fn migrates_legacy_single_llm_config_to_store() {
-        let legacy = r#"{"provider":"anthropic","baseUrl":"https://api.minimaxi.com/anthropic/v1","apiKey":"sk-test","model":"MiniMax-M2.5","agyModel":""}"#;
+        let legacy = r#"{"provider":"anthropic","baseUrl":"https://api.minimaxi.com/anthropic/v1","apiKey":"sk-test","model":"MiniMax-M2.5"}"#;
         let store = LlmConfigStore::from_json_str(legacy);
         assert_eq!(store.profiles.len(), 1);
         assert_eq!(store.profiles[0].vendor, "MiniMax");

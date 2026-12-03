@@ -308,50 +308,18 @@ export type SpaceQueryInvalidationInput =
   | SpaceQueryInvalidation
   | SpaceQueryInvalidationBatch;
 
-export type LocalNodeEngine = "muse" | "agy" | "gemini-web" | "comfyui";
+export type LocalNodeEngine = "muse" | "comfyui";
 
-export interface LocalAgyClient {
-  isReady(): Promise<boolean>;
+export interface LocalNodeEnginesClient {
   getNodeEngine(nodeId: string, defaultEngine?: LocalNodeEngine): LocalNodeEngine;
   setNodeEngine(nodeId: string, engine: LocalNodeEngine): void;
   copyNodeEngine(fromNodeId: string, toNodeId: string): void;
-  startTask(runner: (opts: { signal: AbortSignal }) => Promise<void>): string;
-  cancelTask(taskId: string): void;
-  generateImage(opts: {
-    prompt: string;
-    ratio: string | null;
-    refFilePaths: string[];
-    outputDir: string;
-    fileNameBase: string;
-    signal?: AbortSignal;
-  }): Promise<{ filePath: string }>;
-  completeText(opts: {
-    prompt: string;
-    system?: string;
-    addDirs?: string[];
-    timeoutMs?: number;
-    signal?: AbortSignal;
-  }): Promise<{ text: string }>;
-}
-
-export interface LocalGeminiWebClient {
-  isReady(): Promise<boolean>;
-  startTask(runner: (opts: { signal: AbortSignal }) => Promise<void>): string;
-  cancelTask(taskId: string): void;
-  generateImage(opts: {
-    prompt: string;
-    ratio: string | null;
-    refFilePaths: string[];
-    outputDir: string;
-    fileNameBase: string;
-    signal?: AbortSignal;
-  }): Promise<{ filePath: string }>;
 }
 
 export interface LocalComfyClient {
   isReady(): Promise<boolean>;
   getDefaultEngines?: () => {
-    image: "muse" | "gemini-web" | "agy" | "comfyui";
+    image: "muse" | "comfyui";
     video: "muse" | "comfyui";
   };
   startTask(runner: (opts: { signal: AbortSignal; taskId: string }) => Promise<void>): string;
@@ -375,8 +343,7 @@ export interface Ctx extends PortableCtx {
   readonly agent: AgentClient;
   readonly inference: InferenceClient;
   readonly tool: SpaceToolClient;
-  readonly localAgy?: LocalAgyClient;
-  readonly localGeminiWeb?: LocalGeminiWebClient;
+  readonly localNodeEngines?: LocalNodeEnginesClient;
   readonly localComfyui?: LocalComfyClient;
   emit(data: JsonValue): void;
   invalidateQueries(invalidation?: SpaceQueryInvalidationInput): void;

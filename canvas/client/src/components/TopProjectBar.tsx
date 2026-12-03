@@ -12,8 +12,6 @@ import {
   IconX,
 } from "../icons";
 import type { BridgeSummary } from "./BridgeSetupModal";
-import type { AgyStatus } from "../hooks/use-agy";
-import type { GeminiWebStatus } from "../hooks/use-gemini-web";
 import type { ProjectDialogState } from "./AppDialogs";
 import { ProjectMenuItem } from "./ProjectChrome";
 
@@ -52,10 +50,6 @@ export function TopProjectBar(props: {
   bridgeSummary: BridgeSummary | null;
   bridgeSummaryTimeout: boolean;
   onOpenBridgeModal: () => void;
-  agyStatus: AgyStatus | null;
-  onOpenAgyModal: () => void;
-  geminiWebStatus: GeminiWebStatus | null;
-  onOpenGeminiWebModal: () => void;
   comfyLocalMode: boolean;
   comfyReady: boolean;
   onToggleComfyLocalMode: (local: boolean) => void;
@@ -84,10 +78,6 @@ export function TopProjectBar(props: {
     bridgeSummary,
     bridgeSummaryTimeout,
     onOpenBridgeModal,
-    agyStatus,
-    onOpenAgyModal,
-    geminiWebStatus,
-    onOpenGeminiWebModal,
     comfyLocalMode,
     comfyReady,
     onToggleComfyLocalMode,
@@ -278,126 +268,53 @@ export function TopProjectBar(props: {
           )}
         </div>
         <span className="flex-1" />
-        {(() => {
-          const agyReady = Boolean(agyStatus?.ready);
-          const agyInstalled = Boolean(agyStatus?.installed);
-          const agyLabel = agyReady
-            ? "AGY 已就绪"
-            : agyInstalled
-              ? agyStatus?.loggedIn
-                ? "AGY 待启用"
-                : "AGY 待登录"
-              : "AGY 引擎";
-          return (
-            <>
-            <div
-              className="pointer-events-auto mr-1.5 flex h-8 shrink-0 items-center rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5 text-[12px] font-medium shadow-sm"
-              role="group"
-              aria-label="默认生成模式切换"
-            >
-              <button
-                type="button"
-                onClick={() => onToggleComfyLocalMode(false)}
-                className={`h-7 rounded-md px-2.5 transition-colors ${
-                  !comfyLocalMode
-                    ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                    : "text-[var(--dim)] hover:text-[var(--text)]"
-                }`}
-                title="默认使用 Muse / AGY / Gemini 生成（已有单独设置的节点保持不变）"
-              >
-                Muse / AGY / Gemini
-              </button>
-              <button
-                type="button"
-                onClick={() => onToggleComfyLocalMode(true)}
-                className={`flex h-7 items-center gap-1.5 rounded-md px-2.5 transition-colors ${
-                  comfyLocalMode
-                    ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                    : "text-[var(--dim)] hover:text-[var(--text)]"
-                }`}
-                title={
-                  comfyReady
-                    ? "默认使用本地 ComfyUI 生成（已有单独设置的节点保持不变）"
-                    : "切换到本地 ComfyUI（需先在右侧「ComfyUI / 生成设置」导入工作流）"
-                }
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    comfyReady ? "bg-[var(--teal)]" : "bg-[var(--dim)]"
-                  }`}
-                />
-                <span>本地 ComfyUI</span>
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenComfyModal}
-              className="hit-40 pointer-events-auto mr-1.5 flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text)] shadow-sm transition-colors hover:bg-[var(--hover)]"
-              title="图片/视频生成与 ComfyUI 工作流设置（云生成 / 本地生成切换）"
-            >
-              <span>ComfyUI / 生成设置</span>
-            </button>
-            <button
-              type="button"
-              onClick={onOpenAgyModal}
-              className="hit-40 pointer-events-auto mr-1.5 flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text)] shadow-sm transition-colors hover:bg-[var(--hover)]"
-              aria-label={agyLabel}
-              title={
-                agyReady
-                  ? `AGY 本地引擎已就绪（模型：${agyStatus?.model}），可切换 Nano Banana 生图与本地推理`
-                  : "一键部署并登录本地 agy CLI，解锁 Nano Banana 生图与本地模型"
-              }
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  agyReady
-                    ? "bg-[var(--teal)]"
-                    : agyInstalled
-                      ? "bg-[var(--accent)]"
-                      : "bg-[var(--dim)]"
-                }`}
-              />
-              <span>{agyLabel}</span>
-            </button>
-            </>
-          );
-        })()}
-        {(() => {
-          const gwReady = Boolean(geminiWebStatus?.ready);
-          const gwLoggedIn = Boolean(geminiWebStatus?.loggedIn);
-          const gwBrowser = Boolean(geminiWebStatus?.browserFound);
-          const gwLabel = gwReady
-            ? "Gemini 网页已就绪"
-            : gwLoggedIn
-              ? "Gemini 网页待启用"
-              : gwBrowser
-                ? "Gemini 网页"
-                : "Gemini 网页(无浏览器)";
-          return (
-            <button
-              type="button"
-              onClick={onOpenGeminiWebModal}
-              className="hit-40 pointer-events-auto mr-1.5 flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text)] shadow-sm transition-colors hover:bg-[var(--hover)]"
-              aria-label={gwLabel}
-              title={
-                gwReady
-                  ? "Gemini 网页版（Pro 会员）已就绪，免 API Key 按需无头生图"
-                  : "一键登录 Google AI Pro 账号，免 API Key 在后台按需调用 gemini.google.com 生图"
-              }
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  gwReady
-                    ? "bg-[var(--teal)]"
-                    : gwBrowser
-                      ? "bg-[var(--accent)]"
-                      : "bg-[var(--dim)]"
-                }`}
-              />
-              <span>{gwLabel}</span>
-            </button>
-          );
-        })()}
+        <div
+          className="pointer-events-auto mr-1.5 flex h-8 shrink-0 items-center rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5 text-[12px] font-medium shadow-sm"
+          role="group"
+          aria-label="默认生成模式切换"
+        >
+          <button
+            type="button"
+            onClick={() => onToggleComfyLocalMode(false)}
+            className={`h-7 rounded-md px-2.5 transition-colors ${
+              !comfyLocalMode
+                ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                : "text-[var(--dim)] hover:text-[var(--text)]"
+            }`}
+            title="默认使用 Muse 桥生成（已有单独设置的节点保持不变）"
+          >
+            Muse 桥
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleComfyLocalMode(true)}
+            className={`flex h-7 items-center gap-1.5 rounded-md px-2.5 transition-colors ${
+              comfyLocalMode
+                ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                : "text-[var(--dim)] hover:text-[var(--text)]"
+            }`}
+            title={
+              comfyReady
+                ? "默认使用本地 ComfyUI 生成（已有单独设置的节点保持不变）"
+                : "切换到本地 ComfyUI（需先在右侧「ComfyUI / 生成设置」导入工作流）"
+            }
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                comfyReady ? "bg-[var(--teal)]" : "bg-[var(--dim)]"
+              }`}
+            />
+            <span>本地 ComfyUI</span>
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenComfyModal}
+          className="hit-40 pointer-events-auto mr-1.5 flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text)] shadow-sm transition-colors hover:bg-[var(--hover)]"
+          title="图片/视频生成与 ComfyUI 工作流设置（云生成 / 本地生成切换）"
+        >
+          <span>ComfyUI / 生成设置</span>
+        </button>
         {(() => {
           const isLoading = bridgeSummary === null && !bridgeSummaryTimeout;
           const bState = bridgeSummary?.state ?? null;

@@ -37,9 +37,7 @@ import {
 } from "../types";
 import { CustomSelect } from "./CustomSelect";
 import { RatioSelect } from "./RatioSelect";
-import { useAgyStatus, type AgyEngine } from "../hooks/use-agy";
-import { buildNodeEngineOptions, useComfyStatus } from "../hooks/use-comfy";
-import { useGeminiWebStatus } from "../hooks/use-gemini-web";
+import { buildNodeEngineOptions, useComfyStatus, type LocalNodeEngine } from "../hooks/use-comfy";
 import {
   classifyMaskFromUpstreams,
   closestImageRatio,
@@ -92,9 +90,7 @@ export function GenerationPanel({
   busy: boolean;
   feedback?: NodeRunFeedback;
 }) {
-  const agy = useAgyStatus();
   const comfy = useComfyStatus();
-  const geminiWeb = useGeminiWebStatus();
   const isConfig = node.type === "config";
   const mode: GenMode = isConfig ? (node.genMode ?? "image") : node.type === "video" ? "video" : node.type === "audio" ? "audio" : "image";
   const maskCandidateRef =
@@ -578,39 +574,19 @@ export function GenerationPanel({
             showSize
           />
         ) : null}
-        {mode === "image" || mode === "video" || (isConfig && mode === "text") ? (() => {
-          const defaultEngine: AgyEngine =
-            mode === "image"
-              ? comfy.isLocalMode
-                ? "comfyui"
-                : geminiWeb.ready
-                  ? "gemini-web"
-                  : agy.ready
-                    ? "agy"
-                    : "muse"
-              : mode === "video"
-                ? comfy.isLocalMode
-                  ? "comfyui"
-                  : "muse"
-                : "muse";
-          const effectiveEngine = agy.effectiveEngineFor(
-            node.id,
-            defaultEngine,
-            mode === "image" ? geminiWeb.ready : false,
-          );
+        {mode === "image" || mode === "video" ? (() => {
+          const defaultEngine: LocalNodeEngine = comfy.isLocalMode ? "comfyui" : "muse";
+          const effectiveEngine = comfy.effectiveEngineFor(node.id, defaultEngine);
           return (
             <CustomSelect
               ariaLabel="选择生成通道"
               value={effectiveEngine}
-              onChange={(next) => void agy.setNodeEngine(node.id, next as AgyEngine)}
+              onChange={(next) => void comfy.setNodeEngine(node.id, next as LocalNodeEngine)}
               className="h-9 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 text-xs"
               options={buildNodeEngineOptions({
                 mode,
                 comfyLocalMode: comfy.isLocalMode,
                 comfyReady: comfy.ready,
-                agyReady: agy.ready,
-                agyShortModelName: agy.shortModelName,
-                geminiWebReady: geminiWeb.ready,
                 effectiveEngine,
               })}
             />

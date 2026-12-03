@@ -85,7 +85,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "agy", "gemini-web", "comfyui"]).optional(),
+      engine: z.enum(["muse", "comfyui"]).optional(),
       maskMode: z.enum(["remove", "outfit", "face", "custom"]).optional(),
     }),
     response: genResult,
@@ -98,9 +98,9 @@ export const GenerationActions = {
       }
       const target = await forkSiblingForRegen(db, node);
       if (args.engine) {
-        ctx.localAgy?.setNodeEngine(target.id, args.engine);
+        ctx.localNodeEngines?.setNodeEngine(target.id, args.engine);
       } else if (target.id !== node.id) {
-        ctx.localAgy?.copyNodeEngine(node.id, target.id);
+        ctx.localNodeEngines?.copyNodeEngine(node.id, target.id);
       }
       await markWorking(db, target.id, { genKind: "image" });
       const fresh = (await getNodeRow(db, target.id)) ?? target;
@@ -123,7 +123,7 @@ export const GenerationActions = {
       projectId: z.string(),
       nodeId: z.string(),
       duration: z.number().int().min(1).max(30).optional(),
-      engine: z.enum(["muse", "agy", "gemini-web", "comfyui"]).optional(),
+      engine: z.enum(["muse", "comfyui"]).optional(),
     }),
     response: genResult,
     async handler(ctx, args) {
@@ -134,7 +134,7 @@ export const GenerationActions = {
       }
       const target = await forkSiblingForRegen(db, node);
       if (args.engine) {
-        ctx.localAgy?.setNodeEngine(target.id, args.engine);
+        ctx.localNodeEngines?.setNodeEngine(target.id, args.engine);
       }
       await markWorking(db, target.id, {
         genKind: "video",
@@ -181,7 +181,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "agy", "gemini-web", "comfyui"]).optional(),
+      engine: z.enum(["muse", "comfyui"]).optional(),
       maskMode: z.enum(["remove", "outfit", "face", "custom"]).optional(),
     }),
     response: genResult,
@@ -192,7 +192,7 @@ export const GenerationActions = {
         return { status: "failed" as const, error: "配置节点不存" };
       }
       if (args.engine) {
-        ctx.localAgy?.setNodeEngine(node.id, args.engine);
+        ctx.localNodeEngines?.setNodeEngine(node.id, args.engine);
       }
       await markWorking(db, node.id, { genKind: node.genMode ?? "image" });
       const fresh = (await getNodeRow(db, node.id)) ?? node;
@@ -224,7 +224,7 @@ export const GenerationActions = {
           reverseMode: z
             .enum(["concise", "chinese", "detailed", "english", "grid"])
             .optional(),
-          engine: z.enum(["muse", "agy"]).optional(),
+          engine: z.enum(["muse"]).optional(),
         })
         .optional(),
     }),
@@ -246,9 +246,6 @@ export const GenerationActions = {
       const node = await getNodeRow(db, args.nodeId);
       if (!node || node.projectId !== args.projectId || !TOOL_TYPES.has(node.type)) {
         return { status: "failed" as const, error: "工具节点不存" };
-      }
-      if (args.options?.engine) {
-        ctx.localAgy?.setNodeEngine(node.id, args.options.engine);
       }
       await markWorking(db, node.id, { genKind: "tool" });
       const fresh = (await getNodeRow(db, node.id)) ?? node;
@@ -276,7 +273,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "agy", "gemini-web", "comfyui"]).optional(),
+      engine: z.enum(["muse", "comfyui"]).optional(),
     }),
     response: okResponse,
     handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
@@ -290,9 +287,9 @@ export const GenerationActions = {
       }
       const target = await forkSiblingForRegen(db, node);
       if (args.engine) {
-        ctx.localAgy?.setNodeEngine(target.id, args.engine);
+        ctx.localNodeEngines?.setNodeEngine(target.id, args.engine);
       } else if (target.id !== node.id) {
-        ctx.localAgy?.copyNodeEngine(node.id, target.id);
+        ctx.localNodeEngines?.copyNodeEngine(node.id, target.id);
       }
       await db
         .update(schema.canvasNodes)
@@ -345,13 +342,7 @@ export const GenerationActions = {
         .orderBy(asc(schema.canvasNodes.updatedAt));
       const projectRows = await db.select().from(schema.projects);
       const names = new Map(projectRows.map((p) => [p.id, p.name]));
-      const hasQueued = rows.some((n) => n.genStatus === "queued" && !n.genTaskId);
-      const gwebReady = hasQueued
-        ? Boolean(ctx.localGeminiWeb && (await ctx.localGeminiWeb.isReady()))
-        : false;
-      const agyReady = hasQueued
-        ? Boolean(ctx.localAgy && (await ctx.localAgy.isReady()))
-        : false;
+      const comfyDefaults = ctx.localComfyui?.getDefaultEngines?.();
       const resolveRequestEngine = (n: (typeof rows)[number]): GenEngineSource => {
         if (n.genTaskId || n.genStatus === "working") {
           return inferGenerationEngine(n);
@@ -359,12 +350,8 @@ export const GenerationActions = {
         const isImg =
           n.type === "image" || (n.type === "config" && (n.genMode ?? "image") === "image");
         if (isImg) {
-          const def = gwebReady ? "gemini-web" : agyReady ? "agy" : "muse";
-          return ctx.localAgy?.getNodeEngine(n.id, def) ?? def;
-        }
-        if (n.type === "config" && n.genMode === "text") {
-          const picked = ctx.localAgy?.getNodeEngine(n.id, "muse");
-          return picked === "agy" && agyReady ? "agy" : "muse";
+          const def: "muse" | "comfyui" = comfyDefaults?.image === "comfyui" ? "comfyui" : "muse";
+          return ctx.localNodeEngines?.getNodeEngine(n.id, def) ?? def;
         }
         return inferGenerationEngine(n);
       };
@@ -596,11 +583,7 @@ export const GenerationActions = {
             updatedAt: new Date(),
           })
           .where(eq(schema.canvasNodes.id, node.id));
-        if (node.genTaskId?.startsWith("agy-")) {
-          ctx.localAgy?.cancelTask(node.genTaskId);
-        } else if (node.genTaskId?.startsWith("gweb-")) {
-          ctx.localGeminiWeb?.cancelTask(node.genTaskId);
-        } else if (node.genTaskId?.startsWith("cf-")) {
+        if (node.genTaskId?.startsWith("cf-")) {
           ctx.localComfyui?.cancelTask(node.genTaskId);
         }
         await cancelNodeBridgeJobs(db, node.id);

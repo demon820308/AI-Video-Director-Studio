@@ -63,8 +63,8 @@ test('normalizeLlmStore migrates legacy single config and preserves multi-profil
   assert.equal(migrated.profiles[0].model, 'MiniMax-M2.5');
   assert.equal(migrated.activeProfileId, migrated.profiles[0].id);
 
-  assert.equal(isLlmConfigured(DEFAULT_LLM_STORE, null, false), false);
-  assert.equal(isLlmConfigured(DEFAULT_LLM_STORE, null, true), true);
+  assert.equal(isLlmConfigured(DEFAULT_LLM_STORE, false), false);
+  assert.equal(isLlmConfigured(DEFAULT_LLM_STORE, true), true);
 });
 
 test('buildJsonFormatDirective renders nested array item keys for desktop schemas', () => {
